@@ -484,14 +484,12 @@ export async function getTokenCountAsync(str, padding = undefined) {
     let tokenizerType = power_user.tokenizer;
     let modelHash = '';
 
+    if (padding === undefined) {
+        padding = 0;
+    }
+
     if (main_api === 'openai') {
-        if (padding === power_user.token_padding) {
-            // For main "shadow" prompt building
-            tokenizerType = tokenizers.NONE;
-        } else {
-            // For extensions and WI
-            return counterWrapperOpenAIAsync(str);
-        }
+        return (await counterWrapperOpenAIAsync(str)) + padding;
     }
 
     if (tokenizerType === tokenizers.BEST_MATCH) {
@@ -500,10 +498,6 @@ export async function getTokenCountAsync(str, padding = undefined) {
 
     if (tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI) {
         modelHash = getStringHash(getTextGenModel() || online_status).toString();
-    }
-
-    if (padding === undefined) {
-        padding = 0;
     }
 
     const cacheObject = getTokenCacheObject();
@@ -540,14 +534,12 @@ export function getTokenCount(str, padding = undefined) {
     let tokenizerType = power_user.tokenizer;
     let modelHash = '';
 
+    if (padding === undefined) {
+        padding = 0;
+    }
+
     if (main_api === 'openai') {
-        if (padding === power_user.token_padding) {
-            // For main "shadow" prompt building
-            tokenizerType = tokenizers.NONE;
-        } else {
-            // For extensions and WI
-            return counterWrapperOpenAI(str);
-        }
+        return counterWrapperOpenAI(str) + padding;
     }
 
     if (tokenizerType === tokenizers.BEST_MATCH) {
@@ -556,10 +548,6 @@ export function getTokenCount(str, padding = undefined) {
 
     if (tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI) {
         modelHash = getStringHash(getTextGenModel() || online_status).toString();
-    }
-
-    if (padding === undefined) {
-        padding = 0;
     }
 
     const cacheObject = getTokenCacheObject();
@@ -1031,8 +1019,12 @@ export async function getTokenCountsAsync(values, padding = undefined) {
         return counts;
     }
 
-    const validCounts = (main_api === 'openai' && padding !== power_user.token_padding)
-        ? await counterWrapperOpenAIMultiAsync(validValues)
+    if (padding === undefined) {
+        padding = 0;
+    }
+
+    const validCounts = main_api === 'openai'
+        ? (await counterWrapperOpenAIMultiAsync(validValues)).map(count => count + padding)
         : await Promise.all(validValues.map(value => getTokenCountAsync(value, padding)));
 
     for (let i = 0; i < validIndices.length; i++) {
@@ -1384,4 +1376,3 @@ export async function initTokenizers() {
     await loadTokenCache();
     registerDebugFunction('resetTokenCache', 'Reset token cache', 'Purges the calculated token counts. Use this if you want to force a full re-tokenization of all chats or suspect the token counts are wrong.', resetTokenCache);
 }
-

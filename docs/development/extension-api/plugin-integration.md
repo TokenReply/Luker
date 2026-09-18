@@ -74,6 +74,8 @@ Retrieves an API object registered by another extension. Returns `undefined` if 
 
 The most common use case is decoupling: one extension provides a capability, another consumes it, without a hard-coded import dependency. For example, CardApp Studio exposes its editor API via `registerExtensionApi`, and other extensions can call it directly once Studio is ready.
 
+The orchestrator extension follows the same convention — it publishes `'orchestrator'` with `registerOrchestrationTool` / `unregisterOrchestrationTool` / `listExtensionTools` (and SillyTavern-bridge helpers) so any other extension can contribute tools that orchestration agents can call. See [Orchestrator Tools API](./orchestrator-tools.md).
+
 ## Event System
 
 ### eventSource
@@ -115,6 +117,7 @@ All event types are accessed via `context.eventTypes`. The full set covers chat 
 | Chat lifecycle | `CHAT_CHANGED`, `CHAT_LOADED`, `CHAT_BRANCH_CREATED` |
 | Message events | `MESSAGE_SENT`, `MESSAGE_RECEIVED`, `MESSAGE_RENDERED`, `MESSAGE_EDITED`, `MESSAGE_UPDATED`, `MESSAGE_DELETED`, `MESSAGE_SWIPED`, `MESSAGE_SWIPE_DELETED` |
 | Generation hooks | `GENERATION_STARTED`, `GENERATION_CONTEXT_READY`, `GENERATION_BEFORE_WORLD_INFO_SCAN`, `GENERATION_BEFORE_API_REQUEST`, `GENERATION_ENDED`, `GENERATION_STOPPED`, `WORLD_INFO_ACTIVATED` |
+| Image generation | `IMAGE_GENERATION_STARTED`, `IMAGE_GENERATION_ENDED` |
 | App-level | `APP_READY`, `SETTINGS_LOADED_AFTER`, `EXTENSIONS_FIRST_LOAD` |
 
 For full event payload shapes, see [Frontend Plugin Development → Event System](/development/frontend-plugin#event-system).
@@ -198,6 +201,14 @@ context.saveSettingsDebounced(): void
 ```
 
 Debounced persistence trigger. Call after mutating `extensionSettings` or any settings object. Multiple rapid calls coalesce into a single save.
+
+### saveSettings
+
+```ts
+context.saveSettings(loopCounter?: number, options?: object): Promise<void>
+```
+
+Awaitable version of `saveSettingsDebounced`. Bypasses the debounce queue and resolves once the network round-trip completes. Use this when subsequent logic depends on settings already being persisted (rare — almost all call sites should prefer the debounced form).
 
 ### saveMetadataDebounced
 
@@ -378,6 +389,138 @@ shouldSendOnEnter(): boolean
 
 Whether pressing Enter should send (vs. insert a newline) based on the user's preference and platform.
 
+### escapeHtml
+
+```ts
+context.escapeHtml(str: string): string
+```
+
+Escapes `&`, `<`, `>`, `"`, `'` for safe insertion into HTML. Prefer this over hand-rolled escaping when emitting plain text into a template.
+
+### download
+
+```ts
+context.download(content: string | Blob, fileName: string, contentType: string): void
+```
+
+Triggers a browser download with the given filename and MIME type. `content` may be a string or a `Blob`.
+
+### getFileText
+
+```ts
+context.getFileText(file: File): Promise<string>
+```
+
+Reads a `File` (from a `<input type="file">` change event) as text. Rejects on read error.
+
+### getStringHash
+
+```ts
+context.getStringHash(str: string, seed?: number): number
+```
+
+Stable 32-bit FNV-like hash. Useful for cache keys, debounce-by-content identifiers, and "did this change since last time" checks. Not cryptographic.
+
+### createThumbnail
+
+```ts
+context.createThumbnail(dataUrl: string, maxWidth?: number, maxHeight?: number, type?: string): Promise<string>
+```
+
+Decodes a data URL into an image and returns a downsized version as a new data URL. Type defaults to `'image/jpeg'`. Pass `null` for either dimension to constrain by the other only.
+
+### isValidUrl
+
+```ts
+context.isValidUrl(value: string): boolean
+```
+
+Returns `true` iff `value` parses as a URL via `new URL()`. Used for input validation before issuing fetches.
+
+### performFuzzySearch
+
+```ts
+context.performFuzzySearch(
+    type: string,
+    data: object[],
+    keys: Array<string | { name: string, weight?: number }>,
+    searchValue: string,
+    fuzzySearchCaches?: object | null,
+): Array<{ item: object, score: number, refIndex: number }>
+```
+
+Runs a Fuse.js fuzzy match scoped to one of the platform's named indexes (`'characters'`, `'groups'`, `'tags'`, etc.). Returns Fuse-style result objects sorted by relevance. Pass an out-cache object to reuse the built index across calls.
+
+## Lib Bundle
+
+Plugins occasionally need a third-party library that's already bundled into the core (`lib.core.bundle.js`). Rather than re-bundling per plugin or relying on globals, consume them through `context.lib`.
+
+### context.lib
+
+```ts
+context.lib: {
+    DOMPurify,
+    lodash,
+    DiffMatchPatch,
+    showdown,
+    yaml,
+}
+```
+
+| Field | Library |
+|------|------|
+| `DOMPurify` | HTML sanitizer ([DOMPurify](https://github.com/cure53/DOMPurify)) |
+| `lodash` | Utility belt ([lodash](https://lodash.com/)) |
+| `DiffMatchPatch` | Diff/patch engine ([diff-match-patch](https://github.com/google/diff-match-patch)) |
+| `showdown` | Markdown → HTML ([showdown](https://github.com/showdownjs/showdown)) |
+| `yaml` | YAML parse/stringify ([yaml](https://eemeli.org/yaml/)) |
+
+```js
+const ctx = Luker.getContext();
+const safe = ctx.lib.DOMPurify.sanitize(userHtml);
+const md = new ctx.lib.showdown.Converter().makeHtml(text);
+```
+
+## Secrets
+
+For plugins that need to check or list connection-secret state (API keys, credentials). Read-only via the context surface — actual key values live behind the secrets backend.
+
+### context.secrets.KEYS
+
+```ts
+context.secrets.KEYS: Record<string, string>
+```
+
+Catalog of well-known secret-slot identifiers (`OPENAI`, `CLAUDE`, `MISTRALAI`, …). Use as the key into `context.secrets.state`.
+
+### context.secrets.state
+
+```ts
+context.secrets.state: Record<string, boolean>
+```
+
+Live boolean map indicating whether each secret slot is currently populated. Read-only snapshot — mutations are not persisted.
+
+```js
+const ctx = Luker.getContext();
+if (!ctx.secrets.state[ctx.secrets.KEYS.OPENAI]) {
+    toastr.warning('OpenAI API key not set.');
+}
+```
+
+## Embedding Service
+
+### context.embeddingService
+
+```ts
+context.embeddingService: {
+    embed(items: string[], options?: object): Promise<number[][]>,
+    // ...full EmbeddingService surface
+}
+```
+
+Shared vector-embedding service used by the vectors / memory-graph subsystems. Routes through the configured embedding provider. Use when a plugin needs to embed text for similarity search but should not duplicate provider plumbing.
+
 ## Symbols & Constants
 
 ### context.symbols.ignore
@@ -401,6 +544,29 @@ await ctx.writeExtensionField(chid, 'my_field', ctx.constants.unset);  // delete
 await ctx.writeExtensionField(chid, 'my_field', null);                  // sets to null
 ```
 
+### context.constants.promptRoles / promptTypes
+
+```ts
+context.constants.promptRoles: { SYSTEM, USER, ASSISTANT }
+context.constants.promptTypes: { NONE, IN_PROMPT, IN_CHAT, BEFORE_PROMPT }
+```
+
+Numeric enums for `setExtensionPrompt` and related injection paths. `promptRoles` selects the message role of the injected prompt; `promptTypes` selects its insertion slot.
+
+```js
+const ctx = Luker.getContext();
+ctx.setExtensionPrompt(
+    'my-plugin-pre',
+    'Pre-context note.',
+    ctx.constants.promptTypes.BEFORE_PROMPT,
+    0,
+    false,
+    ctx.constants.promptRoles.SYSTEM,
+);
+```
+
+For `wiAnchor` / `wiPosition` see [World Info → Position Constants](/development/extension-api/world-info#position-constants).
+
 ### CONNECT_API_MAP
 
 ```ts
@@ -408,6 +574,14 @@ context.CONNECT_API_MAP: Record<string, ConnectApiEntry>
 ```
 
 Read-only catalog of supported API source identifiers (e.g., `'openai'`, `'claude'`, `'novel'`) and their UI metadata. Useful when populating connection-related dropdowns.
+
+### createModelIcon
+
+```ts
+context.createModelIcon(apiName: string, modelName?: string): string
+```
+
+Returns the inline-SVG markup for a provider's brand icon, sized for embedding alongside a model name in a dropdown or chip. Pass the API identifier (one of `CONNECT_API_MAP`'s keys); the optional `modelName` lets the helper pick a model-specific variant (e.g., Claude vs Claude reasoning).
 
 ### mainApi / maxContext / menuType
 

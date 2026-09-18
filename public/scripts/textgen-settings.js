@@ -18,8 +18,7 @@ import {
 import { deriveTemplatesFromChatTemplate } from './chat-templates.js';
 import { t } from './i18n.js';
 import { autoSelectInstructPreset, selectContextPreset, selectInstructPreset } from './instruct-mode.js';
-import { withRetry } from './request-retry.js';
-import { getMaxRequestRetries } from './extensions/connection-manager/max-retries.js';
+import { withProfileRetry } from './extensions/connection-manager/profile-retry.js';
 import { BIAS_CACHE, createNewLogitBiasEntry, displayLogitBias, getLogitBiasListResult } from './logit-bias.js';
 import { unescapeMacroBracesInRequestData } from './macros/util/escape.js';
 
@@ -28,7 +27,7 @@ import { getActiveManualApiSamplers, loadApiSelectedSamplers, isSamplerManualPri
 import { SECRET_KEYS, writeSecret } from './secrets.js';
 import { getEventSourceStream } from './sse-stream.js';
 import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateOpenRouterProvidersWarning } from './textgen-models.js';
-import { ENCODE_TOKENIZERS, TEXTGEN_TOKENIZERS, TOKENIZER_SUPPORTED_KEY, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
+import { TOKENIZER_SUPPORTED_KEY, getEncodingTokenizerType, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
 import { getSortableDelay, onlyUnique, arraysEqual, isObject } from './utils.js';
 
@@ -420,17 +419,17 @@ function convertPresets(presets) {
 }
 
 function getTokenizerForTokenIds() {
+    const encodingTokenizer = getEncodingTokenizerType();
+    if (encodingTokenizer === tokenizers.NONE) {
+        return tokenizers.NONE;
+    }
+    if (encodingTokenizer !== tokenizers.BEST_MATCH) {
+        return encodingTokenizer;
+    }
+
     const bestMatchTokenizer = getTokenizerBestMatch('textgenerationwebui');
     if (bestMatchTokenizer === tokenizers.API_TEXTGENERATIONWEBUI) {
         return tokenizers.API_CURRENT;
-    }
-
-    if (power_user.tokenizer === tokenizers.API_CURRENT && TEXTGEN_TOKENIZERS.includes(textgenerationwebui_settings.type)) {
-        return tokenizers.API_CURRENT;
-    }
-
-    if (ENCODE_TOKENIZERS.includes(power_user.tokenizer)) {
-        return power_user.tokenizer;
     }
 
     if (textgenerationwebui_settings.type === OPENROUTER) {
@@ -1316,9 +1315,7 @@ function setSettingByName(setting, value, trigger) {
 export async function generateTextGenWithStreaming(generate_data, signal, { onLukerMeta = null } = {}) {
     generate_data.stream = true;
 
-    const maxRetries = getMaxRequestRetries();
-
-    const response = await withRetry(async () => {
+    const response = await withProfileRetry(async () => {
         return await fetch('/api/backends/text-completions/generate', {
             headers: {
                 ...getRequestHeaders(),
@@ -1328,10 +1325,9 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
             signal: signal,
         });
     }, {
-        maxRetries,
         signal,
         label: 'textgen',
-        onAttempt: (attempt) => {
+        onAttempt: (attempt, _err, _delay, maxRetries) => {
             toastr.info(
                 t`Retrying request… (${attempt}/${maxRetries})`,
                 t`Request failed`,
@@ -1364,7 +1360,7 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
         let logprobs = null;
         const swipes = [];
         const toolCalls = [];
-        const state = { reasoning: '' };
+        const state = { reasoning: '', finishReason: null };
         while (true) {
             const { done, value } = await reader.read();
             if (done) return;
@@ -1397,6 +1393,13 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
                 text += newText;
                 logprobs = parseTextgenLogprobs(newText, data.choices?.[0]?.logprobs || data?.completion_probabilities);
                 state.reasoning += data?.choices?.[0]?.reasoning ?? data?.choices?.[0]?.thinking ?? '';
+            }
+
+            // Textgen backends surface finish_reason on the terminal frame; keep the last
+            // non-null value seen so downstream auto-continue-on-truncated can consult it.
+            const rawFinish = data?.choices?.[0]?.finish_reason ?? data?.stop_reason ?? null;
+            if (rawFinish) {
+                state.finishReason = String(rawFinish);
             }
 
             yield { text, swipes, logprobs, toolCalls, state };

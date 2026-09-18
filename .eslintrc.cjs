@@ -5,6 +5,7 @@ module.exports = {
     ],
     plugins: [
         'jsdoc',
+        'luker',
     ],
     env: {
         es6: true,
@@ -15,7 +16,7 @@ module.exports = {
     overrides: [
         {
             // Server-side files (plus this configuration file)
-            files: ['src/**/*.js', './*.js', 'plugins/**/*.js'],
+            files: ['src/**/*.js', './*.js', 'plugins/**/*.js', 'scripts/**/*.js'],
             env: {
                 node: true,
             },
@@ -61,7 +62,23 @@ module.exports = {
                 ePub: 'readonly',
                 pdfjsLib: 'readonly',
                 toastr: 'readonly',
+                Luker: 'readonly',
                 SillyTavern: 'readonly',
+            },
+        },
+        {
+            // Worker scripts use the worker global scope (self, importScripts, postMessage, ...).
+            files: ['public/scripts/workers/**/*.js'],
+            env: {
+                worker: true,
+            },
+        },
+        {
+            // Endpoint handlers must go through storage Repos, not raw fs on
+            // request.user.directories.*. See eslint-rules/no-raw-fs-in-endpoint.cjs.
+            files: ['src/endpoints/**/*.js'],
+            rules: {
+                'luker/no-raw-fs-in-endpoint': 'error',
             },
         },
     ],

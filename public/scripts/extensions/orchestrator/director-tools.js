@@ -5,10 +5,20 @@
  *   1. Loop-inherited tools (chat / lorebook / memory / note / search) —
  *      available to both main and sub-agents, gated by the same
  *      `profile.tools.<ns>.<verb>` nested flag schema loop mode uses.
- *   2. Collaboration tools (dispatch_subagent / await_subagents) —
- *      main agent only.
- *   3. Message-production tools (write_message / apply_message_patches /
- *      finalize) — main agent only.
+ *   2. Collaboration tools (dispatch_subagent / await_subagents /
+ *      cancel_subagent) — main agent only.
+ *   3. Message-production tools:
+ *        - write_message / apply_message_patches — gated by
+ *          `tools.message.<verb>` for BOTH roles (no role-based special-
+ *          casing). Shipping default: main agent has an explicit
+ *          override that enables them (see
+ *          `buildDefaultMainAgentToolsOverride` in director-defaults.js);
+ *          sub-agents inherit the profile default (both off). Either
+ *          role can be flipped in its Tools override panel.
+ *        - finalize — main agent only, unconditional. Sub-agents cannot
+ *          commit / end the turn regardless.
+ *        - get_draft / draft_search — available to both, unconditional
+ *          (read-only, symmetric across roles).
  *
  * The executors are pure async functions that take a handle (or
  * dispatcher) plus parsed args, and return `{ ok, error?, ... }` for
@@ -23,43 +33,84 @@
  * appearing in the LLM tools array would be ambiguous.
  */
 
-import { FINALIZE_TOOL_SCHEMA, getEnabledToolSchemas } from './loop-tools.js';
+import { FINALIZE_TOOL_SCHEMA, getEnabledToolSchemas, resolveToolSource } from './loop-tools.js';
 import { resolveAgentToolFlags } from './persistence.js';
+import { resolveCardFirstPresetName } from './agent-preset-resolver.js';
 import {
     appendText,
     applyPatch,
     EditorOpsError,
-    ensureReasoningSection,
-    appendToReasoningSection,
-    markReasoningSectionStatus,
 } from './editor-ops.js';
-import { isAbortError } from './abort-utils.js';
+import { gatherGrepMatches } from './grep-tool.js';
+import { isAbortError, raceAbortSignal, throwIfAborted } from './abort-utils.js';
+import { canonicalStringifyArgs } from './canonical-stringify.js';
+import {
+    appendRound, appendToSection, ensureSection, setRoundStatus, setSectionStatus, addTokenUsage,
+} from './run-state/store.js';
+import { i18n, i18nFormat } from './i18n.js';
+import { regexAgentPluginOutput } from '../../lib/chat-regex.js';
+import { createFirstChunkBarrier } from './dispatch-barrier.js';
+import { loadOpenNotesBlock } from './open-notes-injection.js';
+
+// Skill-resolution helpers are loaded lazily so the transitive import chain
+// (skill-resolution → skillsApi → script.js → lib.js) stays out of module
+// evaluation. Same pattern as director-runtime.js.
+let _skillResolutionPromise = null;
+async function loadSkillResolution() {
+    if (!_skillResolutionPromise) {
+        _skillResolutionPromise = import('./skill-resolution.js');
+    }
+    return _skillResolutionPromise;
+}
 
 /**
  * Resolve the connection-profile name for a director sub-agent: per-spec
  * setting wins; falls back to the orchestrator's global LLM-node setting
- * (`settings.llmNodeApiPresetName`). Mirrors loop/agenda/spec convention
- * (`resolveOrchestrationAgentApiPresetName` in `agent-resolution.js`) but
- * inlined here because that module transitively imports `extensions.js`
- * → `lib.js`, which can't be loaded under Node test env.
+ * (`settings.llmNodeApiPresetName`). Card-first — an embedded card
+ * preset with the same name overrides a same-named local global preset,
+ * matching the orchestrator's card-first binding rule shared with the
+ * loop / agenda / spec modes.
+ * Delegates to `resolveCardFirstPresetName` so all orchestrator modes
+ * share one resolution path; kept as a local string-returning wrapper
+ * because callers feed the result into `runDispatchInternal` which
+ * threads it straight into `generateTask({apiPresetName, llmPresetName})`.
+ * `resolveByName` + character are pulled from the ctx layer lazily so
+ * this module stays Jest-clean.
  */
 function resolveAgentApiPresetName(settings, agentConfig) {
-    return String(agentConfig?.apiPresetName || '').trim()
-        || String(settings?.llmNodeApiPresetName || '').trim();
+    const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
+    const character = ctx?.characters?.[ctx?.characterId] ?? null;
+    const resolveByName = ctx?.character?.presets?.resolveByName;
+    const resolved = resolveCardFirstPresetName({
+        explicitName: agentConfig?.apiPresetName,
+        fallbackName: settings?.llmNodeApiPresetName,
+        character,
+        resolveByName,
+    });
+    return resolved?.name || '';
 }
 
 /**
- * Mirror of `resolveOrchestrationAgentPromptPresetName` for chat-
- * completion preset names. Per-spec setting wins; falls back to the
- * orchestrator's global LLM-node setting (`settings.llmNodePresetName`).
+ * Mirror of `resolveAgentApiPresetName` for chat-completion prompt
+ * presets. Per-spec setting wins; falls back to
+ * `settings.llmNodePresetName`. Card-first via
+ * `resolveCardFirstPresetName`.
  */
 function resolveAgentPromptPresetName(settings, agentConfig) {
-    return String(agentConfig?.promptPresetName || '').trim()
-        || String(settings?.llmNodePresetName || '').trim();
+    const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
+    const character = ctx?.characters?.[ctx?.characterId] ?? null;
+    const resolveByName = ctx?.character?.presets?.resolveByName;
+    const resolved = resolveCardFirstPresetName({
+        explicitName: agentConfig?.promptPresetName,
+        fallbackName: settings?.llmNodePresetName,
+        character,
+        resolveByName,
+    });
+    return resolved?.name || '';
 }
 
-function loopToolSchemasFor(tools) {
-    const all = getEnabledToolSchemas({ tools });
+function loopToolSchemasFor(tools, customToolRegistry = null) {
+    const all = getEnabledToolSchemas({ tools }, customToolRegistry);
     const loopFinalizeName = FINALIZE_TOOL_SCHEMA?.function?.name || 'finalize';
     return all.filter(s => s?.function?.name !== loopFinalizeName);
 }
@@ -135,7 +186,7 @@ export const APPLY_MESSAGE_PATCHES_TOOL = {
     type: 'function',
     function: {
         name: 'apply_message_patches',
-        description: 'Apply context_replace patches. Each patch finds an exact byte-for-byte substring in the current message and replaces it. The `find` string MUST be unique in the current message body — include enough surrounding context (typically 1–3 lines before and/or after the target) to make it so. If `find` matches multiple locations, the call fails — extend the context until it is unique. No fuzzy / heuristic matching: whitespace, case, indentation, line endings, and Unicode form must all match exactly.',
+        description: 'Apply context_replace patches. Each patch finds an exact byte-for-byte substring in the current message and replaces it. The `oldString` MUST be unique in the current message body — include enough surrounding context (typically 1–3 lines before and/or after the target) to make it so. If `oldString` matches multiple locations, the call fails — extend the context until it is unique. No fuzzy / heuristic matching: whitespace, case, indentation, line endings, and Unicode form must all match exactly.',
         parameters: {
             type: 'object',
             properties: {
@@ -145,10 +196,10 @@ export const APPLY_MESSAGE_PATCHES_TOOL = {
                         type: 'object',
                         properties: {
                             kind: { type: 'string', enum: ['context_replace'] },
-                            find: { type: 'string', description: 'Exact substring (with surrounding context for uniqueness).' },
-                            replaceWith: { type: 'string', description: 'Replacement text.' },
+                            oldString: { type: 'string', description: 'Exact substring (with surrounding context for uniqueness).' },
+                            newString: { type: 'string', description: 'Replacement text.' },
                         },
-                        required: ['kind', 'find', 'replaceWith'],
+                        required: ['kind', 'oldString', 'newString'],
                     },
                 },
             },
@@ -175,6 +226,29 @@ export const GET_DRAFT_TOOL = {
     },
 };
 
+export const DRAFT_SEARCH_TOOL = {
+    type: 'function',
+    function: {
+        name: 'draft_search',
+        description: 'Regex search across the current draft (the in-flight assistant message). Returns grep -n style output: one matched line per result as "{lineno}: {line_content}". Use this for systematic vocabulary scans instead of re-reading the full draft via get_draft — eye-reading misses things.',
+        parameters: {
+            type: 'object',
+            properties: {
+                pattern: {
+                    type: 'string',
+                    description: 'JavaScript RegExp source. To match literal text, escape regex metacharacters (\\. \\[ \\( \\\\). Prefer non-greedy quantifiers (.*?  \\w+?) by default; switch to greedy only when you genuinely need the longest match — greedy can blow up on large corpora.',
+                },
+                flags: {
+                    type: 'string',
+                    description: 'RegExp flags. \'gm\' by default (global + multiline) to mirror grep semantics. Add \'i\' for case-insensitive, \'s\' for dotall. \'g\' is auto-injected if you omit it. Note: scan is line-oriented like grep; multi-line patterns that require literal \\n cannot match.',
+                    default: 'gm',
+                },
+            },
+            required: ['pattern'],
+        },
+    },
+};
+
 export const CANCEL_SUBAGENT_TOOL = {
     type: 'function',
     function: {
@@ -190,7 +264,7 @@ export const CANCEL_SUBAGENT_TOOL = {
     },
 };
 
-export function buildMainAgentToolSchemas({ subAgents, tools }) {
+export function buildMainAgentToolSchemas({ subAgents, tools, customToolRegistry = null }) {
     const hasSubAgents = Array.isArray(subAgents) && subAgents.length > 0;
     // Each dispatcher tool can be turned off via `tools.collab.<verb>` from
     // the main-agent override panel. Missing namespace (or missing key)
@@ -213,18 +287,56 @@ export function buildMainAgentToolSchemas({ subAgents, tools }) {
         ...(dispatchInlineEnabled ? [DISPATCH_INLINE_SUBAGENT_TOOL] : []),
         ...(anyDispatcherEnabled ? [AWAIT_SUBAGENTS_TOOL, CANCEL_SUBAGENT_TOOL] : []),
     ];
-    const messageProduction = [WRITE_MESSAGE_TOOL, APPLY_MESSAGE_PATCHES_TOOL, GET_DRAFT_TOOL, FINALIZE_TOOL];
-    const loop = loopToolSchemasFor(tools);
+    // Message-editing tools (write_message / apply_message_patches) are
+    // gated by `tools.message.<verb>` — the SAME flag namespace sub-
+    // agents use, no role-based special-casing. The shipping default
+    // main agent has an explicit tools override
+    // (see `buildDefaultMainAgentToolsOverride` in director-defaults.js)
+    // that enables both flags, so out-of-the-box behavior is unchanged.
+    // Users who want a pure-orchestrator main agent (sub-agents produce
+    // the message body, main agent only dispatches / commits) can
+    // uncheck these toggles in the main-agent Tools override panel.
+    //
+    // finalize / get_draft / draft_search remain unconditional:
+    // finalize is the main agent's turn-terminator ownership (sub-
+    // agents cannot commit / end the turn regardless); get_draft /
+    // draft_search are read-only and symmetric across roles.
+    const messageFlags = tools && typeof tools === 'object' && tools.message && typeof tools.message === 'object'
+        ? tools.message
+        : {};
+    const messageProduction = [
+        ...(messageFlags.write_message === true ? [WRITE_MESSAGE_TOOL] : []),
+        ...(messageFlags.apply_message_patches === true ? [APPLY_MESSAGE_PATCHES_TOOL] : []),
+        GET_DRAFT_TOOL,
+        DRAFT_SEARCH_TOOL,
+        FINALIZE_TOOL,
+    ];
+    const loop = loopToolSchemasFor(tools, customToolRegistry);
     return [...collab, ...messageProduction, ...loop];
 }
 
-export function buildSubAgentToolSchemas({ tools }) {
-    // Sub-agents always get get_draft (lets analysts read the in-flight
-    // draft) plus whichever loop tools the profile enables. They do NOT
-    // get the message-editing tools or the dispatch/cancel collaboration
-    // tools — only the main agent writes the message and only the main
-    // agent dispatches.
-    return [GET_DRAFT_TOOL, ...loopToolSchemasFor(tools)];
+export function buildSubAgentToolSchemas({ tools, customToolRegistry = null }) {
+    // Sub-agents always get get_draft / draft_search (read-only draft
+    // access) plus whichever loop tools the profile enables. The two
+    // message-editing tools (write_message / apply_message_patches) are
+    // gated by `tools.message.<verb>` — the SAME flag namespace the
+    // main agent uses, no role-based special-casing. Default profile
+    // ships with sub-agent inheritance off (see `buildFullDirectorTools`
+    // in director-defaults.js), so out-of-the-box sub-agents never see
+    // them unless the user explicitly ticks the toggles per sub-agent
+    // or profile-wide.
+    //
+    // Dispatch / cancel / finalize remain main-agent-only regardless of
+    // flag value: sub-agents cannot recurse and cannot commit / end the
+    // turn (that decision belongs to the main agent).
+    const messageFlags = tools && typeof tools === 'object' && tools.message && typeof tools.message === 'object'
+        ? tools.message
+        : {};
+    const optionalMessageTools = [
+        ...(messageFlags.write_message === true ? [WRITE_MESSAGE_TOOL] : []),
+        ...(messageFlags.apply_message_patches === true ? [APPLY_MESSAGE_PATCHES_TOOL] : []),
+    ];
+    return [GET_DRAFT_TOOL, DRAFT_SEARCH_TOOL, ...optionalMessageTools, ...loopToolSchemasFor(tools, customToolRegistry)];
 }
 
 // ── Tool executors ──
@@ -292,19 +404,47 @@ export async function executeGetDraftTool(handle) {
     }
 }
 
+export async function executeDraftSearchTool(handle, args) {
+    try {
+        if (!handle || typeof handle.getText !== 'function') {
+            return { ok: false, error: 'no handle available' };
+        }
+        const pattern = String(args?.pattern ?? '');
+        if (!pattern) {
+            return { ok: false, error: 'draft_search requires a non-empty pattern. To match literal text, escape regex metacharacters.' };
+        }
+        const flags = typeof args?.flags === 'string' && args.flags.length > 0 ? args.flags : 'gm';
+        return gatherGrepMatches([{ prefix: '', content: handle.getText() }], pattern, flags);
+    } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+    }
+}
+
 // ── Sub-agent dispatcher ──
 
 /**
- * Default cap on the sub-agent's own tool-call mini-loop. Independent
- * from the main agent's `maxRounds` — sub-agents are expected to
- * converge in modest rounds (gather context, then emit a final text
- * response). The cap is a runaway safety net; in practice a short
- * critic finishes in 1-3 rounds, and a recall-style sub-agent
- * (memory_scout / memory_curator) doing schema + a few find_by_name +
- * brief + 1-2 drill calls fits in ~10-12 rounds. 16 gives those a
- * comfortable headroom without letting a runaway burn the whole turn.
+ * Default cap on the sub-agent's own tool-call mini-loop. Used when a
+ * sub-agent profile does not pin its own `maxRounds`. Independent from
+ * the main agent's `maxRounds` — sub-agents are expected to converge in
+ * modest rounds (gather context, then emit a final text response). The
+ * cap is a runaway safety net; in practice a short critic finishes in
+ * 1-3 rounds, and a recall-style sub-agent (memory_scout /
+ * memory_curator) doing schema + a few find_by_name + brief + 1-2 drill
+ * calls fits in ~10-12 rounds. 40 gives even long-running recall +
+ * multi-step edit workflows comfortable headroom without letting a
+ * runaway burn the whole turn. Users / AI iteration can override per
+ * sub-agent via `subAgents[].maxRounds` (any integer >= 1 after the
+ * sanitizer); `null` keeps this default.
  */
-const SUB_AGENT_MAX_ROUNDS = 16;
+const SUB_AGENT_MAX_ROUNDS = 40;
+
+// Re-export so the value is a single source of truth. Tests
+// (tests/orchestrator/director/subagent-max-rounds.test.js) and any
+// future consumers that want the "default cap" number should read it
+// from here rather than duplicating the literal — a raise (16→40 in
+// commit 488505cb2 shipped without the test picking it up; export
+// prevents that class of drift).
+export { SUB_AGENT_MAX_ROUNDS };
 
 /**
  * Creates the per-turn sub-agent dispatcher used by director-runtime.
@@ -320,28 +460,40 @@ const SUB_AGENT_MAX_ROUNDS = 16;
  *
  * Tool access (sub-agents): the same enabled loop tools the main agent
  * has (chat / lorebook / memory / note / search, gated by
- * `profile.tools.<ns>.<verb>`). Sub-agents CANNOT call
- * `dispatch_subagent` (no recursion) or the message-editing tools
- * (`write_message` / `apply_message_patches` / `finalize`) — only the
- * main agent owns the message body. `buildSubAgentToolSchemas` enforces
- * this by returning only the loop-tool subset.
+ * `profile.tools.<ns>.<verb>`), plus get_draft / draft_search
+ * unconditionally. Sub-agents CANNOT call `dispatch_subagent`,
+ * `dispatch_inline_subagent`, `await_subagents`, `cancel_subagent`, or
+ * `finalize` — those stay main-agent-only regardless of flag values.
+ * `write_message` and `apply_message_patches` are gated by
+ * `tools.message.<verb>` (same flag namespace the main agent uses) —
+ * default off on every fresh sub-agent profile; a user can flip them
+ * on per sub-agent or profile-wide. `buildSubAgentToolSchemas`
+ * enforces the gating.
  *
  * Deps:
- *   - subAgents: profile.director.subAgents — id → spec lookup.
+ *   - subAgents: profile.subAgents — id → spec lookup.
  *   - limits: { maxTotalSubagentRuns } — budget for the entire turn.
  *   - generateTask: non-streaming fallback (takes opts, returns terminal
  *     result). Always required (used when no stream provider is given,
  *     or as a last resort).
  *   - generateTaskStream: optional streaming provider (takes opts,
- *     returns { stream, result }). When provided, sub-agent text deltas
- *     pipe chunk-by-chunk into the reasoning fold's named section so
- *     the user sees them grow live. When absent, the dispatcher falls
- *     back to generateTask and the section gets each round's text in
- *     one shot.
+ *     returns { stream, result }). Forwarded unconditionally — the
+ *     dispatcher consumes its chunks only when the per-call preset
+ *     opts in (see `isStreamingPresetEnabled`).
+ *   - isStreamingPresetEnabled: optional `(presetName) => boolean`
+ *     probe. Returns true when the named preset's `stream_openai` flag
+ *     enables live chunk delivery for this dispatch. When absent or
+ *     false the dispatcher awaits the terminal `generateTask` result
+ *     and writes the section once.
  *   - handle: MessageEditorHandle for the in-flight assistant message.
- *     Required when live streaming is desired; if omitted, sections are
- *     not surfaced and the inflight promise still resolves to the
- *     terminal output (legacy callers that don't care about visibility).
+ *     Used only for `getText()` (snapshot of the live draft injected
+ *     into the sub-agent's prompt) and as a settle-state probe to bail
+ *     mid-stream when the parent takeover commits/aborts. The dispatcher
+ *     never writes to the chat-message reasoning fold; all live activity
+ *     is routed through RunStateStore.
+ *   - runId: the active director run id (from `startRun` in main.js).
+ *     Required — each sub-agent dispatch gets its own top-level round in
+ *     the store and streams text/reasoning into named sections.
  *   - getContentPayload: () => contentPayload|null callback returning the
  *     cached director content payload (captured at
  *     GENERATE_TAKEOVER_DISPATCH from ST's skeleton-preset assembly).
@@ -357,28 +509,24 @@ const SUB_AGENT_MAX_ROUNDS = 16;
  *     by main.js). Receives the sub-agent's tool calls.
  *   - chat: live chat array, forwarded as `ctx.chat` to executeLoopTool
  *     so chat-reading tools work.
- *   - contextForSession: optional overlay carrying `__memoryGraphSession`
- *     (and anything else `loop-runtime::attachMemoryGraphSession` mounts in
- *     the future). Spread into the per-tool-call context so memory_* tools
- *     find a live session — without this, sub-agents hit MEMORY_DISABLED
- *     even when memory-graph is enabled. Mounted by main.js once per
- *     director turn; shared by reference across every tool call.
  */
 export function createSubagentDispatcher({
     subAgents,
+    directorProfile = null,
     limits,
     settings,
     generateTask,
     generateTaskStream,
+    isStreamingPresetEnabled = null,
     handle,
+    runId = null,
     getContentPayload,
     abortSignal,
     tools,
     executeLoopTool,
     chat,
-    trace,
     contextForNotes,
-    contextForSession,
+    customToolRegistry = null,
 }) {
     const list = Array.isArray(subAgents) ? subAgents : [];
     const byId = new Map(list.map(a => [a.id, a]));
@@ -396,6 +544,19 @@ export function createSubagentDispatcher({
     let nextHandleId = 0;
     let totalRuns = 0;
 
+    // Cache-warmup barrier scoped to this dispatcher's lifetime (one per
+    // director run). When the main agent fan-outs multiple sub-agents in
+    // a single assistant turn (typical pattern: three concurrent
+    // analysis / planning sub-agents), sibling dispatches that share a
+    // resolved connection profile serialize their upstream first-chunk
+    // moment through this barrier: the first arrival becomes lead and
+    // streams normally, followers await the lead's first upstream chunk
+    // before firing their own request so the provider's prompt cache is
+    // warmed and they hit cache-read instead of racing cold cache-writes.
+    // See dispatch-barrier.js for the full contract (fail-open on
+    // release, follower.release is no-op, etc.).
+    const firstChunkBarrier = createFirstChunkBarrier();
+
     const maxTotalSubagentRuns = Number.isFinite(limits?.maxTotalSubagentRuns)
         ? Number(limits.maxTotalSubagentRuns)
         : 16;
@@ -404,90 +565,67 @@ export function createSubagentDispatcher({
         return `subagent-${nextHandleId++}`;
     }
 
-    function sectionLabel(handleId, subagentId) {
-        return `${handleId}: ${subagentId}`;
+    function roundIdFor(handleId, subagentId) {
+        // Flat naming: one top-level round per sub-agent dispatch,
+        // id `sub-<subagentId>-<handleId-tail>` so the panel can show each
+        // dispatch as a sibling of the main rounds. The handleId tail (the
+        // numeric suffix of `subagent-N`) keeps the round id unique when
+        // the same sub-agent is dispatched multiple times in a turn.
+        const tail = String(handleId || '').replace(/^subagent-/, '');
+        return `sub-${subagentId}-${tail}`;
     }
 
-    function safeEnsureSection(label) {
-        if (!handle) return;
-        try { ensureReasoningSection(handle, label); }
-        catch (e) { console.debug('[orchestrator-director] ensureReasoningSection failed:', e); }
+    function roundLabelFor(subagentId, handleId) {
+        const tail = String(handleId || '').replace(/^subagent-/, '');
+        return i18nFormat('Sub-agent ${0} · dispatch ${1}', subagentId, tail);
     }
 
-    function safeAppendToSection(label, delta) {
-        if (!handle) return;
-        try { appendToReasoningSection(handle, label, delta); }
-        catch (e) { console.debug('[orchestrator-director] appendToReasoningSection failed:', e); }
+    // Per-dispatch round/section bookkeeping. The dispatch promise lives
+    // on its own micro-task chain; when it tries to write into the store
+    // we have to defend against the run already being cleared (e.g. the
+    // user navigated away, the next run started). All store calls below
+    // are wrapped in try/catch so a cleared store cannot crash the
+    // sub-agent's mini-loop.
+    function panelEnsureRound(handleId, subagentId) {
+        if (!runId) return null;
+        const roundId = roundIdFor(handleId, subagentId);
+        try {
+            appendRound({ runId, round: { id: roundId, label: roundLabelFor(subagentId, handleId) } });
+        } catch (_) { /* store may be cleared, or round already exists */ }
+        return roundId;
     }
 
-    function safeMarkSectionStatus(label, status) {
-        if (!handle) return;
-        try { markReasoningSectionStatus(handle, label, status); }
-        catch (e) { console.debug('[orchestrator-director] markReasoningSectionStatus failed:', e); }
+    function panelEnsureSection(roundId, sectionId, kind, title, meta) {
+        if (!runId || !roundId) return null;
+        try {
+            ensureSection({
+                runId,
+                roundId,
+                section: { id: sectionId, kind, title, meta: meta == null ? null : meta },
+            });
+            return sectionId;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function panelAppendToSection(roundId, sectionId, delta) {
+        if (!runId || !roundId || !sectionId) return;
+        if (delta == null || String(delta).length === 0) return;
+        try { appendToSection({ runId, roundId, sectionId, delta: String(delta) }); } catch (_) { /* store may be cleared */ }
+    }
+
+    function panelSetSectionStatus(roundId, sectionId, status, meta) {
+        if (!runId || !roundId || !sectionId) return;
+        try { setSectionStatus({ runId, roundId, sectionId, status, meta }); } catch (_) { /* store may be cleared */ }
+    }
+
+    function panelSetRoundStatus(roundId, status) {
+        if (!runId || !roundId) return;
+        try { setRoundStatus({ runId, roundId, status }); } catch (_) { /* store may be cleared */ }
     }
 
     // ── Trace recording helpers ──
-    // Each dispatch (preconfigured or inline) is recorded as one entry
-    // in trace.director.subagents the moment it starts. The entry's
-    // `conversation.messages` aliases the live subMessages array so the
-    // trace popup can render the sub-agent's full mini-loop conversation
-    // when it's opened. Finish updates status + outputText / error.
-    function recordSubagentStart({ handleId, subagentId, isInline, task, systemPrompt, subMessages }) {
-        if (!trace || typeof trace !== 'object') return null;
-        if (!trace.director || typeof trace.director !== 'object') return null;
-        if (!Array.isArray(trace.director.subagents)) {
-            trace.director.subagents = [];
-        }
-        const entry = {
-            handleId: String(handleId || ''),
-            subagentId: String(subagentId || ''),
-            isInline: Boolean(isInline),
-            task: String(task || ''),
-            systemPromptPreview: isInline ? String(systemPrompt || '').slice(0, 240) : '',
-            status: 'running',
-            startedAt: new Date().toISOString(),
-            finishedAt: '',
-            outputText: '',
-            reasoningText: '',
-            error: '',
-            conversation: { messages: subMessages },
-        };
-        trace.director.subagents.push(entry);
-        return entry;
-    }
-
-    function recordSubagentFinish(entry, { status, outputText, error, reasoningText }) {
-        if (!entry) return;
-        entry.status = String(status || 'completed');
-        entry.finishedAt = new Date().toISOString();
-        if (typeof outputText === 'string') entry.outputText = outputText;
-        if (typeof error === 'string') entry.error = error;
-        if (typeof reasoningText === 'string') entry.reasoningText = reasoningText;
-    }
-
-    function recordSubagentSyntheticFailure({ handleId, subagentId, isInline, task, status, error }) {
-        if (!trace || typeof trace !== 'object') return;
-        if (!trace.director || typeof trace.director !== 'object') return;
-        if (!Array.isArray(trace.director.subagents)) {
-            trace.director.subagents = [];
-        }
-        const now = new Date().toISOString();
-        trace.director.subagents.push({
-            handleId: String(handleId || ''),
-            subagentId: String(subagentId || ''),
-            isInline: Boolean(isInline),
-            task: String(task || ''),
-            systemPromptPreview: '',
-            status: String(status || 'failed'),
-            startedAt: now,
-            finishedAt: now,
-            outputText: '',
-            reasoningText: '',
-            error: String(error || ''),
-            conversation: { messages: [] },
-        });
-    }
-
     function makeChildAbort() {
         const ctrl = new AbortController();
         if (abortSignal) {
@@ -503,37 +641,67 @@ export function createSubagentDispatcher({
         return ctrl;
     }
 
-    async function runOneRound(subMessages, sectionLabelForChunks, baseOpts, subToolSchemas) {
+    async function runOneRound(subMessages, panelCtx, baseOpts, subToolSchemas, onFirstChunk = null) {
         const callOpts = {
             ...baseOpts,
             taskMessages: subMessages,
             tools: subToolSchemas,
             toolChoice: subToolSchemas.length > 0 ? 'auto' : undefined,
         };
+        const { roundId, textSectionId, reasoningSectionId } = panelCtx || {};
         // Transport-error retry honors `settings.toolCallRetryMax` —
         // same convention as `requestToolCallsWithRetry` (loop / agenda /
         // spec). User-initiated aborts re-throw without retry.
-        const transportRetries = Math.max(0, Math.min(10, Math.floor(Number(settings?.toolCallRetryMax) || 0)));
+        const transportRetries = Math.max(0, Math.floor(Number(settings?.toolCallRetryMax) || 0));
         let transportAttempt = 0;
         while (true) {
             let roundText = '';
             let roundReasoning = '';
             let roundResult;
+            // First-chunk callback: fired ONCE per successful streaming
+            // attempt on the first delta of any type. Non-streaming
+            // path doesn't fire it — barrier callers must skip barrier
+            // acquisition for non-streaming presets (see
+            // dispatch-barrier.js). Retries reset firstChunkFired so a
+            // fresh attempt can re-fire the signal (idempotent on the
+            // barrier side).
+            let firstChunkFired = false;
+            const maybeFireFirstChunk = () => {
+                if (firstChunkFired) return;
+                firstChunkFired = true;
+                if (typeof onFirstChunk === 'function') {
+                    try { onFirstChunk(); } catch (cbErr) {
+                        console.warn('[orchestrator-director] onFirstChunk threw', cbErr);
+                    }
+                }
+            };
             try {
-                if (typeof generateTaskStream === 'function') {
+                const streamChunks = typeof generateTaskStream === 'function'
+                    && typeof isStreamingPresetEnabled === 'function'
+                    && isStreamingPresetEnabled(callOpts?.llmPresetName || '');
+                if (streamChunks) {
                     const { stream, result } = generateTaskStream(callOpts);
                     for await (const chunk of stream) {
+                        // Bail the moment the takeover handle has settled
+                        // (user pressed stop, parent committed, etc.). The
+                        // upstream stream may keep yielding chunks for a
+                        // few hundred ms after — without this guard each
+                        // chunk would keep firing store writes after the
+                        // run has been finalized, which is wasted work
+                        // (the writes are best-effort no-ops at that
+                        // point anyway).
+                        if (handle && typeof handle.isSettled === 'function' && handle.isSettled()) {
+                            break;
+                        }
                         if (!chunk || typeof chunk !== 'object') continue;
                         if (typeof chunk.delta !== 'string') continue;
+                        maybeFireFirstChunk();
                         if (chunk.type === 'text') {
                             roundText += chunk.delta;
-                            safeAppendToSection(sectionLabelForChunks, chunk.delta);
+                            panelAppendToSection(roundId, textSectionId, chunk.delta);
                         } else if (chunk.type === 'reasoning') {
-                            // Reasoning is captured for the trace popup only,
-                            // not the message reasoning fold. The labeled
-                            // section in the fold keeps only the sub-agent's
-                            // assistant output, free of interleaved thinking.
                             roundReasoning += chunk.delta;
+                            panelAppendToSection(roundId, reasoningSectionId, chunk.delta);
                         }
                     }
                     roundResult = await result;
@@ -541,7 +709,8 @@ export function createSubagentDispatcher({
                     roundResult = await generateTask(callOpts);
                     roundText = String(roundResult?.assistantText ?? '');
                     roundReasoning = String(roundResult?.reasoning ?? '');
-                    if (roundText) safeAppendToSection(sectionLabelForChunks, roundText);
+                    if (roundText) panelAppendToSection(roundId, textSectionId, roundText);
+                    if (roundReasoning) panelAppendToSection(roundId, reasoningSectionId, roundReasoning);
                 }
             } catch (transportErr) {
                 if (isAbortError(transportErr, baseOpts?.abortSignal)) throw transportErr;
@@ -550,116 +719,150 @@ export function createSubagentDispatcher({
                 console.warn(`[orchestrator-director] sub-agent transport attempt ${transportAttempt}/${transportRetries + 1} failed; retrying:`, transportErr);
                 continue;
             }
+            if (runId && roundResult?.usage) {
+                try { addTokenUsage({ runId, usage: roundResult.usage }); } catch (_) { /* store may have been cleared */ }
+            }
             const roundToolCalls = Array.isArray(roundResult?.toolCalls)
                 ? roundResult.toolCalls.filter(tc => String(tc?.name || '').trim().length > 0)
                 : [];
             const roundAssistantText = String(roundResult?.assistantText ?? roundText);
             const roundReasoningText = roundReasoning || String(roundResult?.reasoning ?? '');
-            return { roundAssistantText, roundToolCalls, roundReasoningText };
+            const roundReasoningBlocks = Array.isArray(roundResult?.reasoningBlocks) && roundResult.reasoningBlocks.length > 0
+                ? roundResult.reasoningBlocks
+                : null;
+            const roundReasoningDetails = Array.isArray(roundResult?.reasoningDetails) && roundResult.reasoningDetails.length > 0
+                ? roundResult.reasoningDetails
+                : null;
+            return { roundAssistantText, roundToolCalls, roundReasoningText, roundReasoningBlocks, roundReasoningDetails };
         }
     }
 
     async function dispatch({ subagentId, task, __parentMessages }) {
         const handleId = newHandleId();
-        const label = sectionLabel(handleId, subagentId);
         if (totalRuns >= maxTotalSubagentRuns) {
-            safeEnsureSection(label);
-            safeMarkSectionStatus(label, `error: budget exhausted (max=${maxTotalSubagentRuns})`);
+            const roundId = panelEnsureRound(handleId, subagentId);
+            const sectionId = panelEnsureSection(roundId, 'sub_agent', 'sub_agent', i18n('Sub-agent'));
             const errMsg = `subagent budget exhausted (maxTotalSubagentRuns=${maxTotalSubagentRuns})`;
+            panelSetSectionStatus(roundId, sectionId, 'failed', { err: errMsg });
+            panelSetRoundStatus(roundId, 'failed');
             inflight.set(handleId, Promise.resolve({
                 handleId,
                 subagentId,
                 error: errMsg,
             }));
             completionNotifications.push({ handleId, subagentId, status: 'failed', summary: errMsg });
-            recordSubagentSyntheticFailure({ handleId, subagentId, isInline: false, task, status: 'failed', error: errMsg });
             return handleId;
         }
         const spec = byId.get(subagentId);
         if (!spec) {
-            safeEnsureSection(label);
+            const roundId = panelEnsureRound(handleId, subagentId);
+            const sectionId = panelEnsureSection(roundId, 'sub_agent', 'sub_agent', i18n('Sub-agent'));
             const errMsg = `unknown sub-agent id: ${subagentId}`;
-            safeMarkSectionStatus(label, `error: ${errMsg}`);
+            panelSetSectionStatus(roundId, sectionId, 'failed', { err: errMsg });
+            panelSetRoundStatus(roundId, 'failed');
             inflight.set(handleId, Promise.resolve({
                 handleId,
                 subagentId,
                 error: errMsg,
             }));
             completionNotifications.push({ handleId, subagentId, status: 'failed', summary: errMsg });
-            recordSubagentSyntheticFailure({ handleId, subagentId, isInline: false, task, status: 'failed', error: errMsg });
             return handleId;
         }
         return runDispatchInternal({
             handleId,
             displayId: subagentId,
             isInline: false,
-            label,
             systemPrompt: String(spec.systemPrompt || ''),
             apiPresetName: resolveAgentApiPresetName(settings, spec),
             promptPresetName: resolveAgentPromptPresetName(settings, spec),
             task,
             parentMessages: Array.isArray(__parentMessages) ? __parentMessages : null,
             agentTools: spec?.tools ?? null,
+            agentMaxRounds: Number.isFinite(Number(spec?.maxRounds)) && Number(spec.maxRounds) > 0
+                ? Math.floor(Number(spec.maxRounds))
+                : null,
+            // Pass the sub-agent spec through so the dispatcher can resolve
+            // per-agent skill visibility (its `skills` field layered on
+            // top of the mode-level default in `directorProfile.skills`).
+            agentConfig: spec,
         });
     }
 
     async function dispatchInline({ systemPrompt, task, apiPresetName, promptPresetName, __parentMessages }) {
         const handleId = newHandleId();
-        // For inline (ad-hoc) dispatches we tag the section label as
+        // For inline (ad-hoc) dispatches we tag the round / display id as
         // `(inline)` rather than a profile-configured sub-agent id, so
         // the user can tell at a glance which dispatches are reusable
         // roles vs. one-off scratchpads.
         const displayId = '(inline)';
-        const label = sectionLabel(handleId, displayId);
         if (totalRuns >= maxTotalSubagentRuns) {
-            safeEnsureSection(label);
-            safeMarkSectionStatus(label, `error: budget exhausted (max=${maxTotalSubagentRuns})`);
+            const roundId = panelEnsureRound(handleId, displayId);
+            const sectionId = panelEnsureSection(roundId, 'sub_agent', 'sub_agent', i18n('Sub-agent'));
             const errMsg = `subagent budget exhausted (maxTotalSubagentRuns=${maxTotalSubagentRuns})`;
+            panelSetSectionStatus(roundId, sectionId, 'failed', { err: errMsg });
+            panelSetRoundStatus(roundId, 'failed');
             inflight.set(handleId, Promise.resolve({
                 handleId,
                 subagentId: displayId,
                 error: errMsg,
             }));
             completionNotifications.push({ handleId, subagentId: displayId, status: 'failed', summary: errMsg });
-            recordSubagentSyntheticFailure({ handleId, subagentId: displayId, isInline: true, task, status: 'failed', error: errMsg });
             return handleId;
         }
         const trimmedPrompt = String(systemPrompt || '').trim();
         if (!trimmedPrompt) {
-            safeEnsureSection(label);
+            const roundId = panelEnsureRound(handleId, displayId);
+            const sectionId = panelEnsureSection(roundId, 'sub_agent', 'sub_agent', i18n('Sub-agent'));
             const errMsg = 'dispatch_inline_subagent requires non-empty systemPrompt';
-            safeMarkSectionStatus(label, `error: ${errMsg}`);
+            panelSetSectionStatus(roundId, sectionId, 'failed', { err: errMsg });
+            panelSetRoundStatus(roundId, 'failed');
             inflight.set(handleId, Promise.resolve({
                 handleId,
                 subagentId: displayId,
                 error: errMsg,
             }));
             completionNotifications.push({ handleId, subagentId: displayId, status: 'failed', summary: errMsg });
-            recordSubagentSyntheticFailure({ handleId, subagentId: displayId, isInline: true, task, status: 'failed', error: errMsg });
             return handleId;
         }
         return runDispatchInternal({
             handleId,
             displayId,
             isInline: true,
-            label,
             systemPrompt: trimmedPrompt,
             apiPresetName: resolveAgentApiPresetName(settings, { apiPresetName }),
             promptPresetName: resolveAgentPromptPresetName(settings, { promptPresetName }),
             task,
             parentMessages: Array.isArray(__parentMessages) ? __parentMessages : null,
             agentTools: null,
+            agentMaxRounds: null,
+            // Inline sub-agents have no profile-stored `skills` config —
+            // they inherit the mode-level default.
+            agentConfig: null,
         });
     }
 
-    async function runDispatchInternal({ handleId, displayId, isInline, label, systemPrompt, apiPresetName, promptPresetName, task, parentMessages, agentTools }) {
+    async function runDispatchInternal({ handleId, displayId, isInline, systemPrompt, apiPresetName, promptPresetName, task, parentMessages, agentTools, agentMaxRounds, agentConfig = null }) {
         totalRuns++;
-        safeEnsureSection(label);
+        // Flat naming: one top-level round per sub-agent dispatch.
+        // Inside that round we anchor a `reasoning` section and a `text`
+        // section — same shape the main agent uses for its rounds, so the
+        // panel renders both with the same component.
+        const roundId = panelEnsureRound(handleId, displayId);
+        const reasoningSectionId = panelEnsureSection(roundId, 'reasoning', 'reasoning', i18n('Reasoning'), { isInline, task });
+        const textSectionId = panelEnsureSection(roundId, 'text', 'text', i18n('Text'), { isInline });
+        // Effective per-dispatch round cap: per-agent override if pinned,
+        // otherwise the module-level default. Already floored at 1
+        // by the sanitizer for configured agents and by the inline-dispatch
+        // tool schema for inline ones; the > 0 guard keeps a defensive
+        // floor in case a caller passes 0 / negative.
+        const effectiveMaxRounds = Number.isFinite(Number(agentMaxRounds)) && Number(agentMaxRounds) > 0
+            ? Math.floor(Number(agentMaxRounds))
+            : SUB_AGENT_MAX_ROUNDS;
 
         // Per-dispatch tool schemas: agent's own tools override (object)
         // wins; null/undefined falls back to profile.tools default.
         const resolvedTools = resolveAgentToolFlags(agentTools, tools);
-        const subToolSchemas = buildSubAgentToolSchemas({ tools: resolvedTools || {} });
+        const subToolSchemas = buildSubAgentToolSchemas({ tools: resolvedTools || {}, customToolRegistry });
 
         // Splice the takeover-captured messages verbatim between
         // <story_context> open/close system messages. Director hard-codes
@@ -672,10 +875,13 @@ export function createSubagentDispatcher({
         const payloadMessages = Array.isArray(contentPayload?.messages) ? contentPayload.messages : [];
 
         // Main-agent digest reflects rounds that happened AFTER the
-        // shared prefix. Main agent's `parentMessages` starts with
-        // [system_open, ...payload, system_close] (same shape we build
-        // below for the sub) then its tool-using rounds — so the prefix
-        // we ask `renderMainAgentDigest` to skip is
+        // shared prefix. The sub-agent prefix (before this change) was
+        // [system_open, ...payload, system_close]. With the
+        // <orchestration_role> wrapper now sitting BEFORE the
+        // story_context, the prefix length grew by 2 (META_FRAME +
+        // <orchestration_role>). Main agent's parentMessages still uses
+        // the old [system_open, ...payload, system_close+role] shape —
+        // so the prefix we ask `renderMainAgentDigest` to skip is still
         // `payload.length + 1` (the +1 accounts for the </story_context>
         // close; the open is the first system message that
         // renderMainAgentDigest already skips via its built-in
@@ -684,31 +890,126 @@ export function createSubagentDispatcher({
             ? renderMainAgentDigest(parentMessages, payloadMessages.length + 1)
             : null;
 
-        // Augment sub-agent system prompt with the "## Open Notes"
-        // block (mirrors loop-runtime). Re-read on every dispatch so
-        // notes written by earlier sub-agents in this session show up
-        // for later ones. No-op when the adapter isn't mounted.
-        const baseSystemPrompt = await renderSubSystemPromptWithNotes(systemPrompt, contextForNotes);
+        // Read the per-dispatch open-notes block. Notes flip status as
+        // earlier sub-agents call note_open / note_close in this director
+        // session, so this is re-read on every dispatch and lives in the
+        // trailing `<runtime_state>` user message instead of being
+        // concatenated into the orchestration-role system prompt. Empty
+        // when no adapter is mounted or all notes are closed.
+        const openNotesBlock = await loadSubAgentOpenNotesBlock(contextForNotes);
+
+        // Resolve visible skills for this sub-agent. Mode-level default
+        // lives on `directorProfile.skills`; per-sub-agent `skills` (when
+        // present on `agentConfig`) layers via the `+` inheritance idiom.
+        // Failure falls back to an empty list — the agent runs without a
+        // catalog and any skill_* tool call rejects (the exec requires a
+        // populated __visibleSkillsForAgent).
+        let visibleSkillsForSubAgent = [];
+        let availableSkillsBlock = '';
+        if (directorProfile) {
+            try {
+                const skillRes = await loadSkillResolution();
+                visibleSkillsForSubAgent = await skillRes.resolveAgentVisibleSkills({
+                    modeProfile: directorProfile,
+                    agentConfig,
+                    runtimeContext: skillRes.buildSkillRuntimeContext(
+                        contextForNotes || null,
+                        agentConfig,
+                        { mode: 'director', name: String(directorProfile?.name || '').trim() },
+                    ),
+                });
+                availableSkillsBlock = skillRes.buildAvailableSkillsBlock(visibleSkillsForSubAgent) || '';
+            } catch (e) {
+                console.warn('[orchestrator-director] sub-agent skill resolution failed:', e?.message || e);
+            }
+        }
+
+        // Frame the sub-agent's prompt so it knows where its identity
+        // ends and the roleplay material begins. Without this anti-RP
+        // framing the model sometimes drifts into in-character prose
+        // because the <story_context> block looks like a roleplay setup
+        // and the role description (which used to be concatenated onto
+        // the </story_context> close tag, unwrapped) read like another
+        // scenario line rather than a meta-instruction.
+        //
+        // Order — identity-last so recency bias keeps the agent's role
+        // fresh right before <task>. The payload's chat-completion
+        // preset typically renders its own "You are {{char}}…" system
+        // message inside <story_context>; placing <orchestration_role>
+        // AFTER </story_context> lets it act as the corrective —
+        // model reads the RP setup, then immediately reads "but you
+        // are an orchestration agent", then executes the task. The
+        // top-of-prompt meta-frame still tells the model where to
+        // look for identity / task; it sets the frame, not the order.
+        //
+        // Defense against long story_context: when the chat-completion
+        // payload is large (multi-thousand-token character cards, world
+        // info, chat history), the META_FRAME at index 0 gets pushed
+        // out of the model's recency window before it reaches the task.
+        // META_REMINDER bridges </story_context> and <orchestration_role>
+        // — a short anti-RP reset that reads "the story is over, you
+        // are NOT a character in it, write a report TO the main agent".
+        //
+        //   1. META_FRAME — full anti-RP framing + termination protocol
+        //      (story_context is read-only, identity is in
+        //      <orchestration_role>, work is in <task>, terminate with
+        //      a no-tool-call round that contains your final report).
+        //   2. <story_context> ... </story_context> — chat history,
+        //      character card, world info, last user turn (whatever
+        //      the user's preset assembled).
+        //   3. META_REMINDER — short anti-RP reset, fresh right after
+        //      the RP material so recency bias works in our favor.
+        //   4. <orchestration_role> — agent's persona / job
+        //      description (stable across dispatches; volatile per-
+        //      dispatch context moves to the trailing runtime_state).
+        //   5. <task> — what to do (changes every dispatch by design).
+        //   6. <runtime_state> (user role, optional) — Open Notes,
+        //      available skills catalog, main-agent digest, current
+        //      draft snapshot. All four are per-dispatch volatile, so
+        //      they're packed into one user message at the tail to keep
+        //      everything above byte-identical across dispatches for
+        //      prompt-cache reuse.
+        const META_FRAME = [
+            'You are an orchestration agent embedded inside a roleplay session. The <story_context> block below is READ-ONLY narrative material — DO NOT continue the roleplay, do NOT emit any in-character prose, dialogue, or narration, and do NOT write "leaving the scene now"-style sign-offs. Your identity is defined inside <orchestration_role>; the specific work you must do is inside <task>. Volatile per-dispatch context (open notes, available skills catalog, main-agent digest, current draft snapshot) is delivered in a trailing <runtime_state> user message. Treat story_context only as background that informs how you carry out the task.',
+            '',
+            'Your reply is a structured report / analysis / recommendation written TO the main orchestration agent — never in-character prose. When the task is complete, write the report as your final assistant text and emit no tool calls; that text is what the runtime returns to the main agent. While you still need more information, call the appropriate read tools — the loop continues until you produce a no-tool-call round.',
+        ].join('\n');
+
+        const META_REMINDER = 'Reminder: the <story_context> above is reference material, not a scene to continue. You are an orchestration agent operating ON the story, not a character IN it. Your reply is a structured report written TO the main orchestration agent — not in-character prose, dialogue, or narration.';
+
+        // Snapshot the in-flight assistant draft at dispatch time so sub-
+        // agents that analyze the draft (critics, image_director,
+        // notes_curator, memory_curator) can see it on round 1 without a
+        // wasted get_draft round-trip. Empty draft → omitted from the
+        // runtime_state block; sub-agents can still call get_draft to
+        // read live state if the main agent mutates between dispatch and
+        // their first round.
+        const draftAtDispatch = handle && typeof handle.getText === 'function' ? handle.getText() : '';
+        const currentDraftBlock = draftAtDispatch
+            ? '<current_draft note="snapshot at dispatch; call get_draft to re-read if needed">\n' + draftAtDispatch + '\n</current_draft>'
+            : '';
+        const mainAgentDigestBlock = mainRoundsDigest
+            ? '<main_agent_digest>\n' + mainRoundsDigest + '\n</main_agent_digest>'
+            : '';
+        const runtimeStateBody = [
+            openNotesBlock,
+            availableSkillsBlock,
+            mainAgentDigestBlock,
+            currentDraftBlock,
+        ].filter(Boolean).join('\n\n');
 
         const subMessages = [
+            { role: 'system', content: META_FRAME },
             { role: 'system', content: '<story_context>' },
             ...payloadMessages,
-            { role: 'system', content: '</story_context>' + (baseSystemPrompt ? '\n\n' + baseSystemPrompt : '') },
-            ...(mainRoundsDigest ? [{ role: 'system', content: '<main_agent_digest>\n' + mainRoundsDigest + '\n</main_agent_digest>' }] : []),
+            { role: 'system', content: '</story_context>' },
+            { role: 'system', content: META_REMINDER },
+            { role: 'system', content: '<orchestration_role>\n' + (systemPrompt || '') + '\n</orchestration_role>' },
             { role: 'system', content: '<task>\n' + String(task || '') + '\n</task>' },
+            ...(runtimeStateBody
+                ? [{ role: 'user', content: '<runtime_state>\n' + runtimeStateBody + '\n</runtime_state>' }]
+                : []),
         ];
-
-        // Record the dispatch in the trace BEFORE kicking off the
-        // background promise — the trace popup can show "running"
-        // entries as soon as it's opened.
-        const traceEntry = recordSubagentStart({
-            handleId,
-            subagentId: displayId,
-            isInline,
-            task,
-            systemPrompt: baseSystemPrompt,
-            subMessages,
-        });
 
         const childCtrl = makeChildAbort();
         childAborts.set(handleId, childCtrl);
@@ -725,27 +1026,85 @@ export function createSubagentDispatcher({
         };
 
         const promise = (async () => {
-            // Declared outside the try so the catch arm can include any
-            // reasoning the sub-agent emitted before the throw — without
-            // this, a transport / abort error after the first round
-            // tripped a ReferenceError in the catch's recordSubagentFinish
-            // call (try-block `let` is not visible in catch).
-            let aggregatedReasoning = '';
+            // Panel context for runOneRound — the dispatch round and
+            // its reasoning + text sections were ensured at the top of
+            // runDispatchInternal. We pass these ids per call so chunks
+            // stream into the right slot even though the dispatch may be
+            // pumping rounds in a loop.
+            const panelCtx = { roundId, textSectionId, reasoningSectionId };
+            // Cache-warmup barrier acquisition — skipped when the
+            // preset isn't streaming (there's no first-chunk signal to
+            // wait on, so followers would just block until the whole
+            // response completes — worse than the pre-barrier baseline)
+            // OR when there's no resolved apiPresetName (nothing to
+            // group by; falsy keys are opt-out in the barrier by design).
+            //
+            // Only round 0 gates on the barrier: subsequent rounds are
+            // this sub-agent's own iteration and can't cache-race
+            // siblings — the sibling's cache slot was warmed on round 0
+            // already, or the sibling has moved past it.
+            const streamEnabledForBarrier = typeof isStreamingPresetEnabled === 'function'
+                && typeof generateTaskStream === 'function'
+                && isStreamingPresetEnabled(baseOpts.llmPresetName || '');
+            const barrierKey = streamEnabledForBarrier ? String(apiPresetName || '').trim() : '';
+            const barrierSlot = firstChunkBarrier.acquire(barrierKey);
             try {
                 let finalText = '';
                 let converged = false;
-                for (let r = 0; r < SUB_AGENT_MAX_ROUNDS; r++) {
+                for (let r = 0; r < effectiveMaxRounds; r++) {
                     if (childSignal.aborted) {
                         break;
                     }
-                    const { roundAssistantText, roundToolCalls, roundReasoningText } = await runOneRound(subMessages, label, baseOpts, subToolSchemas);
-                    if (roundReasoningText) {
-                        if (aggregatedReasoning) aggregatedReasoning += '\n\n';
-                        aggregatedReasoning += roundReasoningText;
+                    if (r === 0 && barrierSlot.role === 'follower') {
+                        // Wait for the lead's upstream first chunk before
+                        // firing. `wait` never rejects — a lead that
+                        // errors or aborts still resolves us so we
+                        // proceed cold (identical to the pre-barrier
+                        // baseline, no regression).
+                        try { await barrierSlot.wait; } catch { /* wait cannot reject */ }
+                        if (childSignal.aborted) break;
                     }
+                    const onFirstChunk = r === 0 && barrierSlot.role === 'lead'
+                        ? barrierSlot.signalFirstChunk
+                        : null;
+                    const { roundAssistantText, roundToolCalls, roundReasoningText, roundReasoningBlocks, roundReasoningDetails } = await runOneRound(subMessages, panelCtx, baseOpts, subToolSchemas, onFirstChunk);
                     if (roundToolCalls.length === 0) {
-                        finalText = roundAssistantText;
+                        // Apply user-authored plugin-scoped AI_OUTPUT
+                        // regex to the sub-agent's output before it
+                        // crosses back to the parent through the
+                        // `await_subagents` tool_result envelope.
+                        // Without this pass the same rule that already
+                        // scrubs an agent's own next-round view (via
+                        // `applyPluginLaneRegex` on the
+                        // `role:'assistant'` history) would silently
+                        // miss the sub-agent → parent hand-off, because
+                        // that hand-off travels as a JSON-serialized
+                        // `role:'tool'` payload the plugin-regex lane
+                        // does not (and should not) reach into. The
+                        // run-panel section still shows the raw text —
+                        // `subMessages.push` below and the streamed
+                        // panel deltas both use `roundAssistantText`
+                        // unmodified — so authors keep transparent
+                        // visibility into what the model actually said.
+                        finalText = regexAgentPluginOutput(roundAssistantText);
                         converged = true;
+                        // The terminator round has no tool calls and no
+                        // assistant push (the runtime contract says final
+                        // text returns to the main agent, not the
+                        // conversation). Stamp `_round` on a synthetic
+                        // assistant entry so the round-card renderer
+                        // surfaces the final reply + reasoning under
+                        // `Round r`. Without this, the user sees
+                        // (rounds-1) cards even though the agent did r
+                        // rounds.
+                        subMessages.push({
+                            role: 'assistant',
+                            content: roundAssistantText || '',
+                            reasoning: roundReasoningText || '',
+                            ...(roundReasoningBlocks ? { reasoning_blocks: roundReasoningBlocks } : {}),
+                            ...(roundReasoningDetails ? { reasoning_details: roundReasoningDetails } : {}),
+                            _round: r,
+                        });
                         break;
                     }
                     // Reshape `{name, args, raw}` → OpenAI-compatible
@@ -757,6 +1116,9 @@ export function createSubagentDispatcher({
                     // name, breaking pairing and triggering 400
                     // "unexpected tool_use_id" from Anthropic. Same fix
                     // as the main-agent loop in director-runtime.js.
+                    // `source` tags each call with the dispatch layer so
+                    // the simulation-review popup can render a layer chip
+                    // (builtin / extension / profile / st-bridge).
                     const assistantToolCallEntries = roundToolCalls.map(tc => ({
                         id: String(tc?.raw?.id || tc?.id || makeSubagentToolCallId()),
                         type: 'function',
@@ -764,29 +1126,121 @@ export function createSubagentDispatcher({
                             name: String(tc?.name || ''),
                             arguments: safeStringifyArgs(tc?.args),
                         },
+                        source: resolveToolSource(String(tc?.name || ''), { __customToolRegistry: customToolRegistry }),
                     }));
                     subMessages.push({
                         role: 'assistant',
                         content: roundAssistantText || null,
+                        reasoning: roundReasoningText || '',
+                        ...(roundReasoningBlocks ? { reasoning_blocks: roundReasoningBlocks } : {}),
+                        ...(roundReasoningDetails ? { reasoning_details: roundReasoningDetails } : {}),
                         tool_calls: assistantToolCallEntries,
+                        _round: r,
                     });
                     for (let i = 0; i < roundToolCalls.length; i += 1) {
+                        // Mirror the main-agent loop's abort discipline:
+                        // throw between tool iterations so a stop click
+                        // unwinds this sub-agent's tool stream instead of
+                        // running every queued tool to completion before
+                        // the next round-boundary check. The parent
+                        // signal is chained into childSignal at dispatch
+                        // time, so this also catches main-level aborts.
+                        throwIfAborted(childSignal);
                         const call = roundToolCalls[i];
                         const callId = assistantToolCallEntries[i].id;
                         const name = String(call?.name || '');
                         const args = call?.args;
+                        // Record each sub-agent tool invocation as a
+                        // section in this dispatch's round so the panel
+                        // can show the same "tool: X" / "tool result: X"
+                        // breakdown the main agent's rounds have. Section
+                        // ids include round + tool index to keep them
+                        // unique across the mini-loop's multi-round
+                        // tool-call history.
+                        const callSource = assistantToolCallEntries[i].source;
+                        const toolCallSectionId = panelEnsureSection(
+                            roundId,
+                            `tool-${r}-${i}`,
+                            'tool_call',
+                            i18nFormat('Tool: ${0}', name),
+                            { args, source: callSource },
+                        );
+                        panelAppendToSection(roundId, toolCallSectionId, stringifyForSection(args));
                         let toolResult;
                         if (name === 'get_draft') {
                             toolResult = await executeGetDraftTool(handle);
+                        } else if (name === 'draft_search') {
+                            toolResult = await executeDraftSearchTool(handle, args);
+                        } else if (name === 'write_message') {
+                            // Only reachable when tools.message.write_message
+                            // is enabled — buildSubAgentToolSchemas gates the
+                            // schema on the same flag. Reuses the same
+                            // executor as the main agent, so both roles
+                            // mutate the shared draft via the same handle.
+                            toolResult = await executeWriteMessageTool(handle, args);
+                        } else if (name === 'apply_message_patches') {
+                            // Same gating as write_message. Roll-back-on-
+                            // failure semantics are inherited from
+                            // executeApplyPatchesTool.
+                            toolResult = await executeApplyPatchesTool(handle, args);
                         } else if (typeof executeLoopTool === 'function') {
                             try {
-                                const raw = await executeLoopTool(name, args, {
-                                    ...(contextForSession || {}),
-                                    ...(contextForNotes || {}),
-                                    chat,
-                                });
+                                // Inherit from `contextForNotes` so
+                                // prototype-resolved methods (e.g.
+                                // `updateChatState`, needed by Layer-2
+                                // tools that lazily open chat-scoped
+                                // state) survive on the dispatched ctx.
+                                // See director-runtime.js's main-agent
+                                // path for the matching pattern.
+                                const toolCtx = Object.create(contextForNotes || null);
+                                toolCtx.chat = chat;
+                                toolCtx.__customToolRegistry = customToolRegistry;
+                                // Mirror director-runtime.js main-agent path:
+                                // thread per-run lorebookFilter into the sub-
+                                // agent's tool ctx so the 5 lorebook exec
+                                // functions suppress filtered books/entries at
+                                // source. wiFinalizedPayload stays null —
+                                // director's takeover fires after WI join, so
+                                // force_activate cleanly hits NO_PAYLOAD.
+                                toolCtx.__lukerRun = {
+                                    lorebookFilter: directorProfile?.lorebookFilter || { bookPattern: '', entryPattern: '' },
+                                    activatedEntryKeys: new Set(),
+                                    wiFinalizedPayload: null,
+                                };
+                                // Mirror director-runtime.js main-agent path:
+                                // give custom tools a stable sync way to read
+                                // the in-flight draft body without round-tripping
+                                // through the built-in `get_draft` tool.
+                                toolCtx.director = {
+                                    getDraft() {
+                                        try {
+                                            if (handle && typeof handle.getText === 'function') return handle.getText();
+                                        } catch (_) { /* fall through */ }
+                                        return '';
+                                    },
+                                };
+                                // Sub-agent scoped skill visibility — see
+                                // director-runtime.js main-agent path for
+                                // matching wiring.
+                                toolCtx.__visibleSkillsForAgent = visibleSkillsForSubAgent;
+                                // Race against childSignal so a hanging
+                                // tool can't pin this sub-agent open
+                                // after stop. Same pattern + reasoning
+                                // as the main-agent loop.
+                                const raw = await raceAbortSignal(
+                                    executeLoopTool(name, args, toolCtx),
+                                    childSignal,
+                                );
                                 toolResult = { ok: true, result: raw };
                             } catch (err) {
+                                // Let abort errors propagate to the
+                                // outer try / catch which routes the
+                                // sub-agent into the `cancelled` status
+                                // exit; swallowing them here would mask
+                                // the cancel as a generic tool failure
+                                // in the messages stream and let the
+                                // round loop charge ahead.
+                                if (isAbortError(err, childSignal)) throw err;
                                 toolResult = { ok: false, error: String(err?.message || err) };
                             }
                         } else {
@@ -796,42 +1250,67 @@ export function createSubagentDispatcher({
                             role: 'tool',
                             tool_call_id: callId,
                             content: JSON.stringify(toolResult),
+                            _round: r,
                         });
+                        // Pair the tool-call section with a tool-result
+                        // section so the panel renders both halves the
+                        // same way the main agent's rounds render them.
+                        const toolResultSectionId = panelEnsureSection(
+                            roundId,
+                            `tool-result-${r}-${i}`,
+                            'tool_result',
+                            i18nFormat('Tool result: ${0}', name),
+                            { ok: !!toolResult?.ok, err: toolResult?.error || null },
+                        );
+                        panelAppendToSection(roundId, toolResultSectionId, stringifyForSection(toolResult));
+                        panelSetSectionStatus(roundId, toolResultSectionId, toolResult?.ok ? 'done' : 'failed');
+                        panelSetSectionStatus(roundId, toolCallSectionId, toolResult?.ok ? 'done' : 'failed');
                     }
                 }
                 if (childSignal.aborted && !converged) {
                     const msg = 'cancelled';
-                    safeMarkSectionStatus(label, `error: ${msg}`);
+                    panelSetSectionStatus(roundId, reasoningSectionId, 'failed', { err: msg });
+                    panelSetSectionStatus(roundId, textSectionId, 'failed', { err: msg });
+                    panelSetRoundStatus(roundId, 'failed');
                     completionNotifications.push({ handleId, subagentId: displayId, status: 'cancelled', summary: msg });
-                    recordSubagentFinish(traceEntry, { status: 'cancelled', error: msg, reasoningText: aggregatedReasoning });
                     return { handleId, subagentId: displayId, error: msg };
                 }
                 if (!converged) {
-                    const msg = `did not converge within ${SUB_AGENT_MAX_ROUNDS} rounds`;
-                    safeMarkSectionStatus(label, `error: ${msg}`);
+                    const msg = `did not converge within ${effectiveMaxRounds} rounds`;
+                    panelSetSectionStatus(roundId, reasoningSectionId, 'failed', { err: msg });
+                    panelSetSectionStatus(roundId, textSectionId, 'failed', { err: msg });
+                    panelSetRoundStatus(roundId, 'failed');
                     completionNotifications.push({ handleId, subagentId: displayId, status: 'failed', summary: msg });
-                    recordSubagentFinish(traceEntry, { status: 'failed', error: msg, reasoningText: aggregatedReasoning });
                     return { handleId, subagentId: displayId, error: msg };
                 }
-                safeMarkSectionStatus(label, '');
+                panelSetSectionStatus(roundId, reasoningSectionId, 'done');
+                panelSetSectionStatus(roundId, textSectionId, 'done');
+                panelSetRoundStatus(roundId, 'done');
                 completionNotifications.push({
                     handleId,
                     subagentId: displayId,
                     status: 'completed',
                     summary: `output: ${finalText.length} chars`,
                 });
-                recordSubagentFinish(traceEntry, { status: 'completed', outputText: finalText, reasoningText: aggregatedReasoning });
                 return { handleId, subagentId: displayId, outputText: finalText };
             } catch (err) {
                 const isAbort = err?.name === 'AbortError' || childSignal.aborted;
                 const status = isAbort ? 'cancelled' : 'failed';
                 const msg = isAbort ? 'cancelled' : String(err?.message || err);
-                safeMarkSectionStatus(label, `error: ${msg}`);
+                panelSetSectionStatus(roundId, reasoningSectionId, 'failed', { err: msg });
+                panelSetSectionStatus(roundId, textSectionId, 'failed', { err: msg });
+                panelSetRoundStatus(roundId, 'failed');
                 completionNotifications.push({ handleId, subagentId: displayId, status, summary: msg });
-                recordSubagentFinish(traceEntry, { status, error: msg, reasoningText: aggregatedReasoning });
                 return { handleId, subagentId: displayId, error: msg };
             } finally {
                 childAborts.delete(handleId);
+                // Release the barrier slot so a subsequent batch of
+                // sibling dispatches on the same preset can elect a
+                // fresh lead. Lead release resolves any still-waiting
+                // followers (fail-open) — safe to call after every
+                // exit path (success, converge failure, abort, throw).
+                // Follower release is a no-op by contract.
+                try { barrierSlot.release(); } catch { /* barrier release must never throw */ }
             }
         })();
         inflight.set(handleId, promise);
@@ -877,11 +1356,13 @@ function makeSubagentToolCallId() {
 }
 
 function safeStringifyArgs(value) {
-    try {
-        return JSON.stringify(value && typeof value === 'object' ? value : {});
-    } catch {
-        return '{}';
-    }
+    return canonicalStringifyArgs(value);
+}
+
+function stringifyForSection(value) {
+    if (value == null) return '';
+    if (typeof value === 'string') return value;
+    try { return JSON.stringify(value, null, 2); } catch { return String(value); }
 }
 
 /**
@@ -906,23 +1387,45 @@ function safeStringifyArgs(value) {
  * @internal exported for tests; consumers should call through the
  *           dispatcher's system_close assembly path.
  */
+/**
+ * Read the open-notes block for a sub-agent dispatch. Returns an empty
+ * string when no notes adapter is mounted, the adapter throws, or the
+ * filtered list is empty so callers can compose it into a runtime-state
+ * body without conditional guards. Format matches the loop-runtime and
+ * main-agent renderers (`- [id] text` per entry) so the same close-by-id
+ * contract applies everywhere notes appear in the prompt stack.
+ *
+ * Closed entries (status === 'closed') are filtered out — only open
+ * threads are surfaced. Legacy entries without a status field default
+ * to open (matching loop-runtime's `(status ?? 'open') === 'open'`
+ * semantics).
+ *
+ * Called on every dispatch (not cached) so notes written by earlier
+ * sub-agents in the same director session show up for later ones.
+ *
+ * @internal exported for tests; consumers should call through the
+ *           dispatcher's runtime-state assembly path.
+ */
+export async function loadSubAgentOpenNotesBlock(contextForNotes) {
+    // Canonical implementation lives in `open-notes-injection.js` so all
+    // four orchestration modes render an identical Open Notes block.
+    // Kept as a named export because tests import this symbol directly.
+    return loadOpenNotesBlock(contextForNotes);
+}
+
+/**
+ * Back-compat wrapper around `loadSubAgentOpenNotesBlock` kept for tests
+ * that still target the prior "concat into systemPrompt" shape. New call
+ * sites should use `loadSubAgentOpenNotesBlock` and place the block in a
+ * trailing `<runtime_state>` user message instead.
+ *
+ * @internal exported for tests; consumers should call through the
+ *           dispatcher's runtime-state assembly path.
+ */
 export async function renderSubSystemPromptWithNotes(systemPrompt, contextForNotes) {
-    const fs = contextForNotes && contextForNotes.__floorStateForNotes;
-    if (!fs || typeof fs.listAcrossFloors !== 'function') return systemPrompt;
-    let all;
-    try {
-        all = await fs.listAcrossFloors();
-    } catch (_) {
-        return systemPrompt;
-    }
-    if (!Array.isArray(all) || all.length === 0) return systemPrompt;
-    const open = all.filter(e => e && typeof e === 'object' && (e.status ?? 'open') === 'open');
-    if (open.length === 0) return systemPrompt;
-    const lines = ['', '## Open Notes (your plot-author threads — close with note_close when deployed)'];
-    for (const e of open) {
-        lines.push(`- [${String(e.id || '')}] ${String(e.text || '')}`);
-    }
-    return `${systemPrompt}${lines.join('\n')}`;
+    const block = await loadSubAgentOpenNotesBlock(contextForNotes);
+    if (!block) return systemPrompt;
+    return `${systemPrompt}\n\n${block}`;
 }
 
 /**
@@ -967,7 +1470,7 @@ export function renderMainAgentDigest(parentMessages, chatHistoryLength) {
 
     const lines = [];
     lines.push('## Main agent context (background, not dialogue)');
-    lines.push("The following is the main orchestrating agent's reasoning and tool-result history up to the moment it dispatched you. This is BACKGROUND for understanding your task — not a conversation you are continuing. Your actual task is in the next message.");
+    lines.push('The following is the main orchestrating agent\'s reasoning and tool-result history up to the moment it dispatched you. This is BACKGROUND for understanding your task — not a conversation you are continuing. Your actual task is in the next message.');
     lines.push('');
 
     for (const msg of rounds) {

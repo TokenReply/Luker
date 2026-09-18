@@ -81,7 +81,7 @@ echo "==> Validating Luker"
   cd "${LUKER_DIR}"
   node --check public/scripts/user.js
   node --check public/scripts/request-inspector.js
-  node --check public/scripts/ws-fetch-proxy.js
+  node --check public/scripts/ws-delivery.js
   node --check src/util.js
   node --check src/user-backup-chunks.js
   node --check src/users.js
@@ -89,7 +89,8 @@ echo "==> Validating Luker"
   node --check src/endpoints/users-public.js
   node --check src/server-main.js
   node --check src/endpoints/files.js
-  node --check src/ws-proxy.js
+  node --check src/ws-delivery.js
+  node --check src/ws-ticket-router.js
   node --check src/endpoints/backends/luker-generation.js
   if [[ "${SKIP_LINT:-0}" != "1" ]]; then
     npx eslint \
@@ -101,7 +102,8 @@ echo "==> Validating Luker"
       src/endpoints/users-public.js \
       src/server-main.js \
       src/endpoints/files.js \
-      src/ws-proxy.js \
+      src/ws-delivery.js \
+      src/ws-ticket-router.js \
       src/endpoints/backends/luker-generation.js
   fi
 )

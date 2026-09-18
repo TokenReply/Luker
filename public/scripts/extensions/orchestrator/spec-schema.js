@@ -27,14 +27,17 @@
  * with the spec schema.
  */
 
-import { extension_settings } from '../../extensions.js';
+const extension_settings = Luker.getContext().extensionSettings;
 import {
     ORCH_NODE_TYPE_REVIEW,
     ORCH_NODE_TYPE_WORKER,
     defaultSpec,
 } from './defaults.js';
 import { ORCH_EXECUTION_MODE_DIRECTOR, sanitizeDirectorProfile } from './director-defaults.js';
-import { sanitizeOptionalAgentToolFlags } from './persistence.js';
+import { sanitizeAgentToolFlags, sanitizeOptionalAgentToolFlags, seedDefaultLayer2Customs } from './persistence.js';
+import { sanitizeCustomTools } from './custom-tools-sanitize.js';
+import { seedDefaultCustomToolsIfNeeded } from './seed-default-custom-tools.js';
+import { sanitizeLorebookFilter } from './lorebook-filter.js';
 
 const MODULE_NAME = 'orchestrator';
 
@@ -74,7 +77,7 @@ export function normalizeNodeSpec(node) {
 
     const id = String(node?.id || node?.node || node?.preset || '').trim();
     const preset = String(node?.preset || id).trim();
-    return {
+    const out = {
         id: id || preset,
         preset,
         type: normalizeNodeType(node?.type),
@@ -84,6 +87,15 @@ export function normalizeNodeSpec(node) {
         // missing flags fall to their default-off disposition.
         tools: sanitizeOptionalAgentToolFlags(node?.tools),
     };
+    // Per-node skills (opt-in). Same shape as elsewhere; left undefined
+    // when absent so the resolver knows to inherit the mode default.
+    if (node && typeof node === 'object' && node.skills && typeof node.skills === 'object') {
+        out.skills = {
+            visible: Array.isArray(node.skills.visible) ? node.skills.visible.slice() : [],
+            deny: Array.isArray(node.skills.deny) ? node.skills.deny.slice() : [],
+        };
+    }
+    return out;
 }
 
 export function sanitizeSpec(spec) {
@@ -121,6 +133,13 @@ export function sanitizeSpec(spec) {
                     if (!compact.preset && compact.id) {
                         compact.preset = compact.id;
                     }
+                    // Per-node skills (opt-in). Mirror normalizeNodeSpec.
+                    if (node.skills && typeof node.skills === 'object') {
+                        compact.skills = {
+                            visible: Array.isArray(node.skills.visible) ? node.skills.visible.slice() : [],
+                            deny: Array.isArray(node.skills.deny) ? node.skills.deny.slice() : [],
+                        };
+                    }
                     return compact.id ? compact : null;
                 }
                 return null;
@@ -134,14 +153,54 @@ export function sanitizeSpec(spec) {
         };
     }).filter(stage => Array.isArray(stage.nodes) && stage.nodes.length > 0);
 
-    return {
+    const out = {
         stages: normalizedStages.length > 0 ? normalizedStages : structuredClone(defaultSpec.stages),
         // null = no profile-level default. An object = canonical tool
         // flags applied to any node whose own `tools` is null. The runtime
         // resolver picks node.tools first, then this, then mode's all-off
         // built-in default.
-        defaultTools: sanitizeOptionalAgentToolFlags(spec.defaultTools),
+        //
+        // Fresh profile (defaultTools key missing) gets the Layer-2
+        // customs seed so memory + search ship enabled out of the box.
+        // Explicit null is preserved as-is.
+        defaultTools: sanitizeSpecProfileDefaultTools(spec),
+        ...(() => {
+            const seeded = seedDefaultCustomToolsIfNeeded(spec, sanitizeCustomTools(spec.customTools));
+            return {
+                customTools: seeded.customTools,
+                seededDefaultCustomTools: seeded.seededDefaultCustomTools,
+            };
+        })(),
     };
+    out.lorebookFilter = sanitizeLorebookFilter(spec.lorebookFilter);
+    // Mode-level skills: ensure the runtime always reads a canonical
+    // `{ visible, deny }` shape. Inline normalizer (see director-defaults.js
+    // for rationale on not importing from skill-resolution.js).
+    if (spec.skills && typeof spec.skills === 'object') {
+        out.skills = {
+            visible: Array.isArray(spec.skills.visible) ? spec.skills.visible.slice() : ['*'],
+            deny: Array.isArray(spec.skills.deny) ? spec.skills.deny.slice() : [],
+        };
+    } else {
+        out.skills = { visible: ['*'], deny: [] };
+    }
+    return out;
+}
+
+function sanitizeSpecProfileDefaultTools(spec) {
+    const hasKey = spec && Object.prototype.hasOwnProperty.call(spec, 'defaultTools');
+    if (!hasKey) {
+        const seeded = seedDefaultLayer2Customs({});
+        return sanitizeAgentToolFlags(seeded);
+    }
+    const raw = spec.defaultTools;
+    if (raw === null) return null;
+    if (raw === undefined) {
+        const seeded = seedDefaultLayer2Customs({});
+        return sanitizeAgentToolFlags(seeded);
+    }
+    const seeded = seedDefaultLayer2Customs(raw);
+    return sanitizeAgentToolFlags(seeded);
 }
 
 export function isReviewNodeSpec(nodeSpec) {
@@ -156,10 +215,10 @@ export function getStageRuntimeMode(stage) {
 
 export function getNodeIterationMaxRounds(settings = null) {
     const source = settings && typeof settings === 'object' ? settings : extension_settings[MODULE_NAME];
-    return Math.max(1, Math.min(20, Math.floor(Number(source?.nodeIterationMaxRounds) || 0)));
+    return Math.max(1, Math.floor(Number(source?.nodeIterationMaxRounds) || 0));
 }
 
 export function getReviewRerunMaxRounds(settings = null) {
     const source = settings && typeof settings === 'object' ? settings : extension_settings[MODULE_NAME];
-    return Math.max(0, Math.min(20, Math.floor(Number(source?.reviewRerunMaxRounds) || 0)));
+    return Math.max(0, Math.floor(Number(source?.reviewRerunMaxRounds) || 0));
 }

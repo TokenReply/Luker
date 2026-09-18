@@ -23,10 +23,12 @@ import { serverDirectory } from './server-directory.js';
 import { getAdminSettings, getEffectiveUserQuotaBytes, getDirectorySizeBytes } from './admin-settings.js';
 import { filterValidIpPatterns, getIpFromRequest } from './express-common.js';
 import { extensionsEnabledFeatureGuard } from './endpoints/extensions.js';
+import { getStorageEngine } from './storage/index.js';
+import { ENGINE_META_ENTRY, ENGINE_DUMP_ENTRY } from './storage/engine-backup-entries.js';
 
 export const KEY_PREFIX = 'user:';
 const AVATAR_PREFIX = 'avatar:';
-const ENABLE_ACCOUNTS = getConfigValue('enableUserAccounts', false, 'boolean');
+export const ENABLE_ACCOUNTS = getConfigValue('enableUserAccounts', false, 'boolean');
 const AUTHELIA_AUTH = getConfigValue('sso.autheliaAuth', false, 'boolean');
 const AUTHENTIK_AUTH = getConfigValue('sso.authentikAuth', false, 'boolean');
 const SSO_SHARED_SECRET = String(getConfigValue('sso.sharedSecret', '', null) || '');
@@ -51,6 +53,7 @@ const QUOTA_ENFORCED_PATH_PREFIXES = [
     '/api/characters/import',
     '/api/characters/duplicate',
     '/api/characters/state/set',
+    '/api/characters/state/patch',
     '/api/presets/state/patch',
     '/api/settings/save',
     '/api/settings/patch',
@@ -68,7 +71,7 @@ const TRUSTED_PROXIES = filterValidIpPatterns(getConfigValue('sso.trustedProxies
  * @type {Map<string, UserDirectoryList>}
  */
 const DIRECTORIES_CACHE = new Map();
-const PUBLIC_USER_AVATAR = '/img/default-user.png';
+const PUBLIC_USER_AVATAR = '/img/user-default.png';
 const COOKIE_SECRET_PATH = 'cookie-secret.txt';
 
 const STORAGE_KEYS = {
@@ -108,10 +111,11 @@ export const USER_BACKUP_SELECTION_DEFAULTS = Object.freeze({
  * @property {string} handle - The user's short handle. Used for directories and other references
  * @property {string} name - The user's name. Displayed in the UI
  * @property {string} avatar - The user's avatar image
- * @property {boolean} [admin] - Whether the user is an admin (can manage other users)
+ * @property {boolean} [admin] - Whether the user is an admin
  * @property {boolean} password - Whether the user is password protected
  * @property {boolean} [enabled] - Whether the user is enabled
- * @property {number} [created] - The timestamp when the user was created
+ * @property {number} [created] - When the user was created
+ * @property {string[]} [oauthProviders] - OAuth providers bound to this account (login page uses this to route OAuth-only accounts to the provider flow instead of the password form)
  */
 
 /**
@@ -1083,6 +1087,51 @@ async function syncSessionWithTrustedSso(request) {
 }
 
 /**
+ * Walks the basic-auth credential list without touching the request session.
+ * Returns the matching user's profile + directories on success, or null when
+ * the credentials do not resolve to an enabled account. I/O errors from the
+ * underlying user store still propagate to the caller — the helper does not
+ * mask infrastructure faults as auth misses.
+ * @param {import('express').Request} request Request object
+ * @returns {Promise<{ profile: User, directories: UserDirectoryList } | null>}
+ */
+export async function resolveUserFromBasicAuth(request) {
+    const authHeader = request.headers?.authorization;
+
+    if (!authHeader) {
+        return null;
+    }
+
+    const [scheme, credentials] = authHeader.split(' ');
+
+    if (scheme !== 'Basic' || !credentials) {
+        return null;
+    }
+
+    const decoded = Buffer.from(credentials, 'base64').toString('utf8');
+    const colonIndex = decoded.indexOf(':');
+    if (colonIndex === -1) {
+        return null;
+    }
+    const username = decoded.slice(0, colonIndex);
+    const password = decoded.slice(colonIndex + 1);
+
+    const userHandles = await getAllUserHandles();
+    for (const userHandle of userHandles) {
+        if (username !== userHandle) continue;
+        const user = await storage.getItem(toKey(userHandle));
+        if (user && user.enabled && user.password && user.password === getPasswordHash(password, user.salt)) {
+            return {
+                profile: user,
+                directories: getUserDirectories(userHandle),
+            };
+        }
+    }
+
+    return null;
+}
+
+/**
  * Tries auto-login with basic auth username.
  * @param {import('express').Request} request Request object
  * @returns {Promise<boolean>} Whether auto-login was performed
@@ -1092,37 +1141,14 @@ async function basicUserLogin(request) {
         return false;
     }
 
-    const authHeader = request.headers.authorization;
-
-    if (!authHeader) {
+    const resolved = await resolveUserFromBasicAuth(request);
+    if (!resolved) {
         return false;
     }
 
-    const [scheme, credentials] = authHeader.split(' ');
-
-    if (scheme !== 'Basic' || !credentials) {
-        return false;
-    }
-
-    const [username, ...passwordParts] = Buffer.from(credentials, 'base64')
-        .toString('utf8')
-        .split(':');
-    const password = passwordParts.join(':');
-
-    const userHandles = await getAllUserHandles();
-    for (const userHandle of userHandles) {
-        if (username === userHandle) {
-            const user = await storage.getItem(toKey(userHandle));
-            // Verify pass again here just to be sure
-            if (user && user.enabled && user.password && user.password === getPasswordHash(password, user.salt)) {
-                request.session.handle = userHandle;
-                request.session.version = getAccountVersion(user);
-                return true;
-            }
-        }
-    }
-
-    return false;
+    request.session.handle = resolved.profile.handle;
+    request.session.version = getAccountVersion(resolved.profile);
+    return true;
 }
 
 /**
@@ -1399,6 +1425,19 @@ export function requireAdminMiddleware(request, response, next) {
 }
 
 /**
+ * Returns true when the request belongs to an admin, or when user accounts are disabled
+ * (single-user mode is implicitly admin).
+ * @param {import('express').Request} request Request
+ * @returns {boolean}
+ */
+export function isRequestAdmin(request) {
+    if (!ENABLE_ACCOUNTS) {
+        return true;
+    }
+    return Boolean(request?.user?.profile?.admin);
+}
+
+/**
  * Normalizes a backup category selection object.
  * @param {Record<string, boolean|string|number>|null|undefined} selectionInput Selection payload from the client
  * @returns {Record<string, boolean>} Normalized selection
@@ -1591,6 +1630,31 @@ export async function createBackupArchive(handle, response, selectionInput = und
     };
 
     archive.append(JSON.stringify(manifest, null, 2), { name: 'manifest.json' });
+
+    // When the storage engine is anything other
+    // than `fs`, the on-disk file tree is NOT the full backup — repo data
+    // lives in a database the user can't ship as files. Capture it as an
+    // opaque dump alongside a meta descriptor so the restore side can
+    // validate engine kind before consuming. fs mode early-returns null from
+    // dumpUser and we skip both entries entirely, leaving the legacy ZIP
+    // shape unchanged.
+    const engine = getStorageEngine();
+    if (engine.kind !== 'fs') {
+        const dumpStream = await engine.dumpUser(handle);
+        if (dumpStream != null) {
+            const engineMeta = {
+                engineKind: engine.kind,
+                schemaVersion: 1,
+                createdAt: new Date().toISOString(),
+                handle,
+            };
+            // _engine_meta.json MUST be appended before _engine_dump.bin so
+            // restoreUserBackupArchive's analyze pass observes the meta entry
+            // first when walking the central directory in order.
+            archive.append(JSON.stringify(engineMeta, null, 2), { name: ENGINE_META_ENTRY });
+            archive.append(dumpStream, { name: ENGINE_DUMP_ENTRY });
+        }
+    }
 
     for (const filePath of targets.files) {
         if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {

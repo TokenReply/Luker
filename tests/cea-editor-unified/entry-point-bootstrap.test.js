@@ -15,20 +15,39 @@
 
 import { jest } from '@jest/globals';
 
-// Stub the lib.js boundary the iteration-library helpers reach for lodash through.
-jest.unstable_mockModule('../../public/lib.js', async () => {
-    const { default: lodash } = await import('lodash');
-    return { lodash };
-});
+// public/lib.js is handled by the global moduleNameMapper (→ tests/util/lib-stub.js).
+
+// popup.js + popup-utils must be mocked BEFORE we touch lib/edits/index.js,
+// since conflict-ui.js → popup.js → power-user.js → textgen-models.js
+// touches `document` at module-load. Register popup mock first so the
+// dynamic `import('../../public/scripts/lib/edits/index.js')` below
+// (used to forward the real applyEdits into the iteration-library mock)
+// doesn't pull the SillyTavern DOM shell.
+jest.unstable_mockModule('../../public/scripts/popup.js', () => ({
+    Popup: class {
+        constructor() {}
+        show() { return Promise.resolve('ok'); }
+        completeAffirmative() {}
+        dlg = { close: () => {} };
+    },
+    POPUP_TYPE: { DISPLAY: 'display' },
+    POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 2, CANCELLED: 0 },
+}));
+
+// Forward the REAL edits engine through the iteration-library umbrella so
+// the studio's applyEdits/inverseEdit calls do real work. Other surfaces
+// stay stubbed (they need DOM and are out of scope for this test).
+const realEdits = await import('../../public/scripts/lib/edits/index.js');
 
 // Mock the iteration-library/index umbrella. The bootstrap test doesn't
 // exercise the runner, edits, or shared UI — it only needs these to load
 // cleanly so the studio module can import.
 jest.unstable_mockModule('../../public/scripts/iteration-library/index.js', () => ({
-    applyEdits: (edits, live) => ({ newLive: live, clean: edits, conflicts: [], alreadyDone: [] }),
-    inverseEdit: () => null,
-    registerOp: () => {},
-    BUILT_IN_OPS: {},
+    proposalBus: {},
+    applyEdits: realEdits.applyEdits,
+    inverseEdit: realEdits.inverseEdit,
+    registerOp: realEdits.registerOp,
+    BUILT_IN_OPS: realEdits.BUILT_IN_OPS,
     showConflictResolution: async () => ({}),
     render: {
         ensureMarkdownDeps: async () => true,
@@ -48,6 +67,7 @@ jest.unstable_mockModule('../../public/scripts/iteration-library/index.js', () =
         ensureUiStylesheetInjected: () => {},
     },
     bindIterWorkspaceResizer: () => () => {},
+    createRenderScheduler: () => ({ schedule: () => {} }),
 }));
 
 // Spies for the two main.js bootstrap helpers. The unified popup must call
@@ -73,16 +93,6 @@ jest.unstable_mockModule('../../public/scripts/extensions/character-editor-assis
     readLegacyCharIterPopupSessions: async () => [],
 }));
 
-jest.unstable_mockModule('../../public/scripts/popup.js', () => ({
-    Popup: class {
-        constructor() {}
-        show() { return Promise.resolve('ok'); }
-        completeAffirmative() {}
-        dlg = { close: () => {} };
-    },
-    POPUP_TYPE: { DISPLAY: 'display' },
-}));
-
 let studio;
 beforeAll(async () => {
     studio = await import('../../public/scripts/extensions/character-editor-assistant/editor-iteration/studio.js');
@@ -102,6 +112,15 @@ function makeContext() {
         characterId: 0,
         characters: [],
         saveSettingsDebounced: () => {},
+        // The session-store factory now requires both sidecar helpers
+        // (per-character history backend). These are minimal no-ops — the
+        // bootstrap path doesn't actually read or write the sidecar, only
+        // the constructor sanity check needs them present.
+        getCharacterState: async () => null,
+        updateCharacterState: async (_a, _ns, updater) => {
+            await updater(null, { attempt: 0 });
+            return { ok: true, state: null, updated: false };
+        },
     };
 }
 

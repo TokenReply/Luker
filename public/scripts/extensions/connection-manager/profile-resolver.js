@@ -30,6 +30,7 @@ function getChatModelSettingBySource() {
             [chat_completion_sources.AZURE_OPENAI]: 'azure_openai_model',
             [chat_completion_sources.ZAI]: 'zai_model',
             [chat_completion_sources.SILICONFLOW]: 'siliconflow_model',
+            [chat_completion_sources.OPENAI_RESPONSES]: 'openai_responses_model',
         };
     }
     return _chatModelSettingBySource;
@@ -63,6 +64,7 @@ function getApiAliasToChatSource() {
             azure_openai: chat_completion_sources.AZURE_OPENAI,
             zai: chat_completion_sources.ZAI,
             siliconflow: chat_completion_sources.SILICONFLOW,
+            openai_responses: chat_completion_sources.OPENAI_RESPONSES,
         };
     }
     return _apiAliasToChatSource;
@@ -154,7 +156,23 @@ function parseProfileInteger(value) {
         return null;
     }
 
-    return Math.min(Math.max(Math.round(numeric), 1), 10);
+    return Math.max(1, Math.round(numeric));
+}
+
+function parseProfileStringList(value) {
+    if (Array.isArray(value)) {
+        return value.map(item => String(item));
+    }
+    const raw = String(value ?? '').trim();
+    if (!raw) {
+        return [];
+    }
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map(item => String(item)) : null;
+    } catch {
+        return null;
+    }
 }
 
 function buildApiSettingsOverrideFromProfile(profile, fallbackSource = '') {
@@ -183,6 +201,8 @@ function buildApiSettingsOverrideFromProfile(profile, fallbackSource = '') {
             overrides.vertexai_region = apiUrlValue;
         } else if (resolvedSource === chat_completion_sources.ZAI) {
             overrides.zai_endpoint = apiUrlValue;
+        } else if (resolvedSource === chat_completion_sources.OPENAI_RESPONSES) {
+            overrides.responses_url = apiUrlValue;
         }
     }
 
@@ -245,6 +265,53 @@ function buildApiSettingsOverrideFromProfile(profile, fallbackSource = '') {
         const value = parseProfileBoolean(profile['gemini-enable-system-prompt-cache']);
         if (value !== null) {
             overrides.gemini_enable_system_prompt_cache = value;
+        }
+    }
+
+    if (Object.hasOwn(profile, 'gemini-enable-history-cache')) {
+        const value = parseProfileBoolean(profile['gemini-enable-history-cache']);
+        if (value !== null) overrides.gemini_enable_history_cache = value;
+    }
+    if (Object.hasOwn(profile, 'gemini-cache-keep-recent-turns')) {
+        const turns = Number(profile['gemini-cache-keep-recent-turns']);
+        if (!Number.isInteger(turns) || turns < 1) {
+            throw new Error('Gemini history cache: uncached turns must be a positive integer.');
+        }
+        overrides.gemini_cache_keep_recent_turns = turns;
+    }
+
+    if (Object.hasOwn(profile, 'openrouter-providers')) {
+        const parsed = parseProfileStringList(profile['openrouter-providers']);
+        if (parsed !== null) {
+            overrides.openrouter_providers = parsed;
+        }
+    }
+
+    if (Object.hasOwn(profile, 'openrouter-quantizations')) {
+        const parsed = parseProfileStringList(profile['openrouter-quantizations']);
+        if (parsed !== null) {
+            overrides.openrouter_quantizations = parsed;
+        }
+    }
+
+    if (Object.hasOwn(profile, 'openrouter-allow-fallbacks')) {
+        const value = parseProfileBoolean(profile['openrouter-allow-fallbacks']);
+        if (value !== null) {
+            overrides.openrouter_allow_fallbacks = value;
+        }
+    }
+
+    if (Object.hasOwn(profile, 'openrouter-use-fallback')) {
+        const value = parseProfileBoolean(profile['openrouter-use-fallback']);
+        if (value !== null) {
+            overrides.openrouter_use_fallback = value;
+        }
+    }
+
+    if (Object.hasOwn(profile, 'openrouter-middleout')) {
+        const raw = String(profile['openrouter-middleout'] ?? '').trim().toLowerCase();
+        if (['auto', 'on', 'off'].includes(raw)) {
+            overrides.openrouter_middleout = raw;
         }
     }
 

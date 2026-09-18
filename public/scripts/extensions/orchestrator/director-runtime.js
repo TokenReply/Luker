@@ -29,9 +29,14 @@
  */
 
 import { ORCH_EXECUTION_MODE_DIRECTOR } from './director-defaults.js';
-import { isAbortError } from './abort-utils.js';
+import { isAbortError, raceAbortSignal, throwIfAborted } from './abort-utils.js';
 import { resolveAgentToolFlags } from './persistence.js';
-import { createMessageEditorHandle } from '../../message-takeover.js';
+// Resolved lazily inside `handleDirectorDispatch` so test environments
+// can import this module without first installing a SillyTavern global —
+// the loop body (`runMainAgentLoop`) and pure helpers do not need it.
+function getCreateMessageEditorHandle() {
+    return Luker.getContext().createMessageEditorHandle;
+}
 import {
     buildMainAgentToolSchemas,
     createSubagentDispatcher,
@@ -39,41 +44,84 @@ import {
     executeApplyPatchesTool,
     executeFinalizeTool,
     executeGetDraftTool,
+    executeDraftSearchTool,
 } from './director-tools.js';
+import { buildPerRunCustomToolRegistry } from './per-run-custom-tools.js';
+import { canonicalStringifyArgs } from './canonical-stringify.js';
+import { resolveToolSource } from './loop-tools.js';
+import { resolveCardFirstPresetName } from './agent-preset-resolver.js';
 import {
-    appendToReasoningSection,
-    ensureReasoningSection,
-    markReasoningSectionStatus,
-} from './editor-ops.js';
+    appendRound, appendToSection, ensureSection,
+    finishRun, setRoundStatus, setSectionStatus, addTokenUsage,
+} from './run-state/store.js';
+import { i18n, i18nFormat } from './i18n.js';
+
+// Skill-resolution helpers are loaded lazily inside the dispatch path so the
+// transitive import chain (skill-resolution → skillsApi → script.js → lib.js)
+// stays out of module evaluation. Unit tests that exercise pure helpers
+// (`buildAgentTaskMessages`, sanitizer contracts) never call the dispatcher
+// and therefore never trigger the dynamic import — the lib.js dependency
+// remains test-friendly.
+let _skillResolutionPromise = null;
+async function loadSkillResolution() {
+    if (!_skillResolutionPromise) {
+        _skillResolutionPromise = import('./skill-resolution.js');
+    }
+    return _skillResolutionPromise;
+}
 
 /**
  * Resolve the connection-profile name for a director agent: per-agent
  * setting wins; falls back to the orchestrator's global LLM-node setting
- * (`settings.llmNodeApiPresetName`). Mirrors loop/agenda/spec convention
- * (`resolveOrchestrationAgentApiPresetName` in `agent-resolution.js`) but
- * inlined here because the agent-resolution module transitively imports
- * `extensions.js` → `lib.js`, which can't be loaded under Node test env.
+ * (`settings.llmNodeApiPresetName`). Card-first — an embedded card
+ * preset with the same name overrides a same-named local global preset,
+ * matching the orchestrator's card-first binding rule shared with the
+ * loop / agenda / spec modes.
+ * Delegates to `resolveCardFirstPresetName` so all orchestrator modes
+ * share one resolution path; kept as a local string-returning wrapper
+ * because the surrounding call sites feed the result straight into
+ * `generateTaskStreamForMainAgent({apiPresetName, llmPresetName})`
+ * which expects a bare name (or empty string to inherit runtime
+ * defaults). `resolveByName` + character are pulled from the ctx layer
+ * lazily so this module stays Jest-clean when the loop / tools tests
+ * import it transitively.
  */
 function resolveAgentApiPresetName(settings, agentConfig) {
-    return String(agentConfig?.apiPresetName || '').trim()
-        || String(settings?.llmNodeApiPresetName || '').trim();
+    const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
+    const character = ctx?.characters?.[ctx?.characterId] ?? null;
+    const resolveByName = ctx?.character?.presets?.resolveByName;
+    const resolved = resolveCardFirstPresetName({
+        explicitName: agentConfig?.apiPresetName,
+        fallbackName: settings?.llmNodeApiPresetName,
+        character,
+        resolveByName,
+    });
+    return resolved?.name || '';
 }
 
 /**
- * Mirror of `resolveOrchestrationAgentPromptPresetName` for chat-
- * completion preset names. Per-agent setting wins; falls back to the
- * orchestrator's global LLM-node setting (`settings.llmNodePresetName`).
+ * Mirror of `resolveAgentApiPresetName` for chat-completion prompt
+ * presets. Per-agent setting wins; falls back to
+ * `settings.llmNodePresetName`. Card-first via
+ * `resolveCardFirstPresetName`.
  */
 function resolveAgentPromptPresetName(settings, agentConfig) {
-    return String(agentConfig?.promptPresetName || '').trim()
-        || String(settings?.llmNodePresetName || '').trim();
+    const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
+    const character = ctx?.characters?.[ctx?.characterId] ?? null;
+    const resolveByName = ctx?.character?.presets?.resolveByName;
+    const resolved = resolveCardFirstPresetName({
+        explicitName: agentConfig?.promptPresetName,
+        fallbackName: settings?.llmNodePresetName,
+        character,
+        resolveByName,
+    });
+    return resolved?.name || '';
 }
-// Note: we intentionally do NOT import from `runtime-trace.js` directly.
-// That module transitively pulls in `defaults.js` → `script.js` →
-// `lib.js`, which is a browser-only bundle and breaks Node test
-// environments that exercise the director runtime in isolation. The
-// caller (main.js) wires `deps.finalizeTrace` to the real
-// `finalizeOrchestrationRuntimeTrace`; tests pass a no-op or a mock.
+// Note: director writes process state through the RunStateStore (panel
+// + simulation review popup read from there). For backward compat the
+// loop still accepts optional `deps.trace` + `deps.finalizeTrace` hooks
+// — they let a caller post-process a trace-shaped record if one is
+// supplied, but no in-tree caller does so anymore.
 
 const SUPPORTED_TYPES = new Set(['normal', 'regenerate', 'swipe', 'continue']);
 
@@ -131,6 +179,7 @@ export async function handleDirectorDispatch(eventData, deps) {
     // responsible for mirroring text/reasoning back into chat[slot]
     // plus repainting the DOM. Tests install their own adapter.
     const slot = chat && Number.isInteger(messageId) ? chat[messageId] : null;
+    const createMessageEditorHandle = getCreateMessageEditorHandle();
     const handle = createMessageEditorHandle({
         generationType: eventData.type,
         originalText: String(slot?.mes ?? ''),
@@ -184,16 +233,11 @@ export async function handleDirectorDispatch(eventData, deps) {
                 }
             }
             if (!handle.complete._settled) {
-                // Append a marker into the reasoning fold so the user can
-                // see the turn ended unnaturally (vs. a clean finalize).
-                try {
-                    const current = handle.getReasoning();
-                    const sep = current ? '\n\n' : '';
-                    const marker = userAborted
-                        ? '### [aborted]'
-                        : `### [error]\n${String(err?.message || err)}`;
-                    handle.setReasoning(`${current}${sep}${marker}`);
-                } catch (_) { /* reasoning append is best-effort */ }
+                // Reasoning-fold markers used to be appended here so the user
+                // could see the turn ended unnaturally (vs. a clean finalize),
+                // but live progress now lives in RunStateStore. The
+                // chat-message reasoning fold stays untouched on abort/error
+                // so the original seeded reasoning is preserved.
                 try {
                     if (userAborted) {
                         // User stop: preserve partial output but signal
@@ -221,72 +265,70 @@ export async function handleDirectorDispatch(eventData, deps) {
                 }
             }
         } finally {
-            // Finalize the runtime trace with the resolved handle status
-            // so the trace popup shows a terminal state instead of
-            // "running" forever. Trace creation is optional (caller may
-            // not have supplied one), so guard. The actual finalize
-            // function is injected via deps to avoid a hard import of
-            // runtime-trace.js (which transitively breaks the node test
-            // environment).
-            if (deps?.trace && typeof deps?.finalizeTrace === 'function') {
-                let traceStatus = 'completed';
-                try {
-                    const outcome = await handle.complete;
-                    const handleStatus = String(outcome?.status || '');
-                    if (handleStatus === 'committed') traceStatus = 'completed';
-                    else if (handleStatus === 'aborted') traceStatus = 'cancelled';
-                    else if (handleStatus === 'discarded') traceStatus = 'cancelled';
-                    else traceStatus = handleStatus || 'completed';
-                } catch (_) {
-                    traceStatus = 'failed';
+            // Finalize the runtime trace AND the run-panel store with the
+            // resolved handle status so both back-ends settle into a
+            // terminal state instead of staying "running". Trace creation
+            // is optional (caller may not have supplied one), so guard.
+            // The finalize function is injected via deps so director-
+            // runtime stays agnostic to the caller's trace shape.
+            let resolvedStatus = 'completed';
+            let resolvedFinalText = null;
+            let resolvedError = null;
+            try {
+                const outcome = await handle.complete;
+                const handleStatus = String(outcome?.status || '');
+                if (handleStatus === 'committed') {
+                    resolvedStatus = 'committed';
+                    resolvedFinalText = String(outcome?.finalText ?? '');
+                } else if (handleStatus === 'aborted') {
+                    resolvedStatus = 'aborted';
+                } else if (handleStatus === 'discarded') {
+                    resolvedStatus = 'aborted';
+                } else {
+                    resolvedStatus = handleStatus || 'completed';
                 }
+            } catch (handleErr) {
+                resolvedStatus = 'error';
+                resolvedError = String(handleErr?.message || handleErr);
+            }
+            if (deps?.trace && typeof deps?.finalizeTrace === 'function') {
+                const traceStatus = resolvedStatus === 'committed' ? 'completed'
+                    : resolvedStatus === 'aborted' ? 'cancelled'
+                        : resolvedStatus === 'error' ? 'failed'
+                            : resolvedStatus;
                 try {
                     deps.finalizeTrace(deps.trace, traceStatus);
                 } catch (_) { /* trace is best-effort */ }
+            }
+            if (deps?.runId) {
+                try {
+                    finishRun({
+                        runId: deps.runId,
+                        status: resolvedStatus,
+                        finalText: resolvedFinalText,
+                        error: resolvedError,
+                    });
+                } catch (_) { /* store may already be cleared */ }
             }
         }
     })();
 }
 
 /**
- * Read open notes from a `contextForNotes` adapter for prepending to
- * the main agent's system prompt. Mirrors the loop-runtime and sub-
- * agent renderer semantics: an entry without an explicit `status`
- * field is treated as open (legacy data shape from before the
- * open/closed state machine landed). Returns `[]` for any unhappy
- * path — missing adapter, adapter without `listAcrossFloors`,
- * thrown listAcrossFloors, non-array return — so callers can blindly
- * pass the result to `renderMainAgentSystemPromptWithOpenNotes`
- * without further null-checking.
- *
- * @internal exported for tests.
- *
- * @param {object|null|undefined} contextForNotes
- * @returns {Promise<Array<{id: string, text: string}>>}
+ * Back-compat re-export: canonical implementation lives in
+ * `open-notes-injection.js` (shared across all four orchestration
+ * modes so visibility is uniform). Tests still import these names
+ * from director-runtime; new call sites should import from
+ * `open-notes-injection.js` directly.
  */
-export async function readOpenNotesFromContextForNotes(contextForNotes) {
-    const fs = contextForNotes && contextForNotes.__floorStateForNotes;
-    if (!fs || typeof fs.listAcrossFloors !== 'function') return [];
-    let all;
-    try {
-        all = await fs.listAcrossFloors();
-    } catch (_) {
-        return [];
-    }
-    if (!Array.isArray(all)) return [];
-    return all
-        .filter(e => e && typeof e === 'object' && (e.status ?? 'open') === 'open')
-        .map(e => ({ id: String(e.id || ''), text: String(e.text || '') }));
-}
+export { readOpenNotes as readOpenNotesFromContextForNotes, renderOpenNotesBlock } from './open-notes-injection.js';
+import { readOpenNotes as readOpenNotesFromContextForNotesImpl, renderOpenNotesBlock as renderOpenNotesBlockImpl } from './open-notes-injection.js';
 
 /**
- * Prepend a "## Open Notes" block to the main agent's system prompt
- * when there are any open notes. Empty (or null/undefined) list →
- * the prompt is returned unchanged so the boundary is invisible to
- * the model when there's nothing to surface. Format mirrors the
- * loop-runtime and sub-agent renderers (`- [id] text` per entry) so
- * the same close-by-id contract applies everywhere notes appear in
- * the prompt stack.
+ * Back-compat wrapper kept for tests that still target the prior
+ * "concat into systemPrompt" shape. New call sites should use
+ * `renderOpenNotesBlock` and place the block in a trailing
+ * `<runtime_state>` user message instead — see `buildAgentTaskMessages`.
  *
  * @internal exported for tests.
  *
@@ -295,13 +337,8 @@ export async function readOpenNotesFromContextForNotes(contextForNotes) {
  * @returns {string}
  */
 export function renderMainAgentSystemPromptWithOpenNotes(systemPrompt, openNotes) {
-    const open = Array.isArray(openNotes) ? openNotes : [];
-    if (open.length === 0) return systemPrompt;
-    const lines = ['## Open Notes (your plot-author threads — close with note_close when deployed)'];
-    for (const n of open) {
-        lines.push(`- [${String(n.id || '')}] ${String(n.text || '')}`);
-    }
-    const block = lines.join('\n');
+    const block = renderOpenNotesBlockImpl(openNotes);
+    if (!block) return systemPrompt;
     return systemPrompt ? `${systemPrompt}\n\n${block}` : block;
 }
 
@@ -310,7 +347,7 @@ export function renderMainAgentSystemPromptWithOpenNotes(systemPrompt, openNotes
  *
  * Tools:
  *   - `dispatch_subagent` / `await_subagents`: routed through the dispatcher
- *     created from `profile.director.subAgents`.
+ *     created from `profile.subAgents`.
  *   - `write_message` / `apply_message_patches` / `finalize`: routed through
  *     the director-tools executors.
  *   - Other tool names: delegated to `deps.executeLoopTool` (the central
@@ -331,16 +368,22 @@ export function renderMainAgentSystemPromptWithOpenNotes(systemPrompt, openNotes
  * legitimate way to exit; `maxRounds` is just the upper bound.
  */
 export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
-    const director = profile?.director || {};
+    // Profile shape post-flatten: top-level mainAgent / subAgents / limits.
+    // Legacy callers may still pass `{ mode, director: {...} }`; auto-detect
+    // so both shapes round-trip cleanly during the migration window.
+    const safeProfile = profile && typeof profile === 'object' ? profile : {};
+    const director = safeProfile.director && typeof safeProfile.director === 'object'
+        ? safeProfile.director
+        : safeProfile;
     const limits = {
-        maxRounds: Number(director.maxRounds) > 0 ? Number(director.maxRounds) : 20,
+        maxRounds: Number(director.maxRounds) > 0 ? Number(director.maxRounds) : 40,
         maxConcurrentSubagents: Number(director.maxConcurrentSubagents) > 0 ? Number(director.maxConcurrentSubagents) : 4,
         maxTotalSubagentRuns: Number(director.maxTotalSubagentRuns) > 0 ? Number(director.maxTotalSubagentRuns) : 16,
     };
     // Same range/parsing as tool-calling.js so user-facing semantics of
     // "Tool-call retries (on invalid/missing)" are uniform across
     // orchestrator modes. 0 = no retry (one shot, then throw).
-    const maxNoToolRetries = Math.max(0, Math.min(10, Math.floor(Number(deps?.settings?.toolCallRetryMax) || 0)));
+    const maxNoToolRetries = Math.max(0, Math.floor(Number(deps?.settings?.toolCallRetryMax) || 0));
     // Empty systemPrompt sends an empty instruction — defaults are
     // materialized into the profile at creation/reset time (see
     // `createDefaultDirectorProfile` in director-defaults.js and the
@@ -349,6 +392,13 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
     // really wants an empty instruction, not a hidden fallback.
     const systemPrompt = String(director.mainAgent?.systemPrompt || '');
 
+    // Layer-3 custom tools live on the profile root. Built once per
+    // director run and threaded into both the main agent (its tool
+    // schemas + per-call executeLoopTool ctx) and every sub-agent
+    // dispatch (via createSubagentDispatcher's deps bag, which forwards
+    // it into the sub-agent's tool schemas + ctx the same way).
+    const customToolRegistry = buildPerRunCustomToolRegistry(safeProfile, deps?.trace, deps?.recordTraceEvent);
+
     const toolSchemas = buildMainAgentToolSchemas({
         subAgents: director.subAgents || [],
         // Main agent tools: per-agent override (object) wins; null falls
@@ -356,6 +406,7 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
         // uses, just rooted at director.mainAgent.tools instead of
         // subAgents[i].tools.
         tools: resolveAgentToolFlags(director.mainAgent?.tools, director.tools) || {},
+        customToolRegistry,
     });
 
     // Resolve the cached content payload (captured by
@@ -373,33 +424,48 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
 
     const dispatcher = createSubagentDispatcher({
         subAgents: director.subAgents || [],
+        // Mode profile carried for sub-agent skill resolution. The
+        // dispatcher reads `directorProfile.skills` to seed the
+        // mode-level visibility default; per-sub-agent overrides
+        // (subAgents[i].skills) layer via the `+` inheritance idiom.
+        directorProfile: director,
         limits,
         settings: deps?.settings,
         generateTask: deps?.generateTask,
-        // When the main.js wiring passed a streaming provider, sub-agent
-        // output streams chunk-by-chunk into its own named section of
-        // the reasoning fold (so parallel sub-agents are visible live
-        // without character-level interleaving). Without it, the
-        // dispatcher falls back to non-streaming and the section gets
-        // the terminal text in one shot.
+        // Streaming provider is always forwarded; the dispatcher decides
+        // per dispatch whether to consume chunks by probing
+        // `isStreamingPresetEnabled(presetName)` against the sub-agent's
+        // resolved `llmPresetName`. When the preset enables streaming
+        // chunks pipe into the RunStateStore section live; otherwise the
+        // dispatcher awaits the terminal result and writes the section
+        // once.
         generateTaskStream: deps?.generateTaskStream,
+        isStreamingPresetEnabled: deps?.isStreamingPresetEnabled,
         handle,
+        // The active director run id — each sub-agent dispatch opens its
+        // own top-level round (`sub-<agentName>-<n>`) in the store so
+        // every panel subscriber sees its activity in real time. Null
+        // (legacy tests that don't open a run) makes the dispatcher's
+        // store calls no-op — the inflight promise still resolves and
+        // the sub-agent's mini-loop runs to completion, the activity
+        // just isn't surfaced to the run panel.
+        runId: deps?.runId || null,
         getContentPayload,
         abortSignal: eventData?.abortSignal,
         // Sub-agents run their own tool-call mini-loop using the same
         // loop tools the main agent has access to (chat / lorebook /
         // memory / note / search — gated by the same profile.tools
-        // flags). Message-editing tools and dispatch_subagent are NOT
-        // exposed to sub-agents; only the main agent owns the message
-        // body, and sub-agents cannot recurse.
+        // flags), plus get_draft / draft_search unconditionally.
+        // Dispatch_subagent / dispatch_inline_subagent / await_subagents /
+        // cancel_subagent / finalize are NOT exposed to sub-agents; only
+        // the main agent dispatches and commits. Write_message /
+        // apply_message_patches are gated by `tools.message.<verb>` for
+        // BOTH roles (same flag namespace) — default off on every fresh
+        // sub-agent profile; a user can flip them on per sub-agent or
+        // profile-wide.
         tools: director.tools || {},
         executeLoopTool: deps?.executeLoopTool,
         chat: deps?.chat,
-        // Runtime trace, optional. When present the dispatcher records
-        // each subagent dispatch (handleId, role, task, status, output,
-        // conversation alias) into trace.director.subagents — the trace
-        // popup reads from there.
-        trace: deps?.trace,
         // Notes adapter context (same shape loop-runtime mounts on its
         // own context for the note_open / note_close tools). When
         // provided:
@@ -412,47 +478,61 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
         // — mirrors loop-runtime's behavior so the curator / pickup-
         // scout pipeline sees the same surface as the loop agent does.
         contextForNotes: deps?.contextForNotes,
-        // Memory-graph session overlay merged into the per-tool-call
-        // context the sub-agent dispatcher hands to executeLoopTool.
-        // Carries `__memoryGraphSession` so memory_* tools find a live
-        // session instead of throwing MEMORY_DISABLED. Mounted once per
-        // director turn by main.js; shared by reference across every
-        // sub-agent's tool calls.
-        contextForSession: deps?.contextForSession,
+        // Layer-3 customTools registry compiled once at the top of this
+        // run. The dispatcher forwards it into each sub-agent's tool
+        // schemas (`buildSubAgentToolSchemas`) and into the ctx passed
+        // to `executeLoopTool` for each sub-agent tool call.
+        customToolRegistry,
     });
 
-    // Prepend an `## Open Notes` block to the main agent's system
-    // prompt when the notes adapter carries any open entries. Mirrors
-    // the sub-agent renderer (`renderSubSystemPromptWithNotes`) and
-    // the loop runtime so the same notes surface — same id-prefixed
-    // format, same filter-on-open semantics — is visible whether the
-    // turn runs through loop, director main, or a director sub-agent.
-    // Empty list → systemPrompt unchanged.
-    const openNotesForMain = await readOpenNotesFromContextForNotes(deps?.contextForNotes);
-    const systemPromptWithOpenNotes = renderMainAgentSystemPromptWithOpenNotes(systemPrompt, openNotesForMain);
+    // Per-dispatch runtime state (open notes + available skills catalog)
+    // is delivered in a trailing user `<runtime_state>` block instead of
+    // being concatenated into the main agent's system prompt. The notes
+    // adapter flips status as note_open / note_close fire mid-run, and
+    // the skills catalog mutates when skills are installed / removed —
+    // either change used to invalidate the entire system prefix and
+    // every cache breakpoint downstream of it. The system prompt now
+    // stays byte-identical across dispatches so the upstream prompt
+    // cache holds.
+    const openNotesForMain = await readOpenNotesFromContextForNotesImpl(deps?.contextForNotes);
+    const openNotesBlock = renderOpenNotesBlockImpl(openNotesForMain);
+
+    // Resolve visible skills for the main agent. The resolver loads the
+    // inventory lazily so test environments that never reach this branch
+    // (the orchestrator tests stub `runMainLoop`) don't pay the import
+    // cost. Visible skills also get threaded into each tool-call's ctx
+    // below so skill_list / skill_read / skill_search see the scoped
+    // visibility instead of the fail-open global fallback.
+    let visibleSkillsForMain = [];
+    let availableSkillsBlock = '';
+    try {
+        const skillRes = await loadSkillResolution();
+        visibleSkillsForMain = await skillRes.resolveAgentVisibleSkills({
+            modeProfile: director,
+            agentConfig: director.mainAgent || null,
+            runtimeContext: skillRes.buildSkillRuntimeContext(
+                deps?.contextForNotes || null,
+                director.mainAgent || null,
+                { mode: 'director', name: String(director?.name || '').trim() },
+            ),
+        });
+        availableSkillsBlock = skillRes.buildAvailableSkillsBlock(visibleSkillsForMain) || '';
+    } catch (e) {
+        // Resolution failure must not abort the agent run. Fall back to
+        // an empty visible list (tools resolve via global fallback) and
+        // skip the catalog block.
+        console.warn('[orchestrator-director] skill resolution failed:', e?.message || e);
+    }
+
+    const runtimeStateBlock = [openNotesBlock, availableSkillsBlock].filter(Boolean).join('\n\n');
 
     const messages = buildAgentTaskMessages(
-        { systemPrompt: systemPromptWithOpenNotes },
+        { systemPrompt },
         contentPayload,
+        runtimeStateBlock,
     );
 
-    // Alias the live messages array onto the director trace so the
-    // trace popup can render the main agent's running conversation.
-    // Mutations to `messages` below show up in the popup at open time
-    // (the alias is by reference). Append per-round records to the
-    // structured rounds list as well — those give a stable view even
-    // if the messages array shape changes between rounds.
-    const trace = deps?.trace || null;
-    if (trace?.director?.mainAgent && typeof trace.director.mainAgent === 'object') {
-        if (!trace.director.mainAgent.conversation || typeof trace.director.mainAgent.conversation !== 'object') {
-            trace.director.mainAgent.conversation = { messages };
-        } else {
-            trace.director.mainAgent.conversation.messages = messages;
-        }
-        if (!Array.isArray(trace.director.mainAgent.rounds)) {
-            trace.director.mainAgent.rounds = [];
-        }
-    }
+    const panelRunId = deps?.runId || null;
 
     for (let round = 0; round < limits.maxRounds; round++) {
         if (eventData?.abortSignal?.aborted) {
@@ -495,12 +575,11 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                 content: `[Runtime] sub-agent ${n.handleId} (${n.subagentId}) ${tail}`,
             });
         }
-        // Anchor a named section for this round's main-agent output so
-        // text chunks can flow into the reasoning fold as they arrive,
-        // not at round-end. Unique per round (`main-0`, `main-1`, …) so
-        // multiple rounds don't collide on the same section header —
-        // they need to read top-to-bottom in arrival order alongside any
-        // sub-agent sections that get dispatched mid-round.
+        // Anchor a named section for this round's main-agent output. Live
+        // chunks flow into the run-panel store (the run-panel renders
+        // them); the chat message reasoning fold is no longer touched
+        // by the director runtime, so chat persistence stays untouched
+        // until the final commit writes `mes`.
         // No-tool-call retry inner loop. Each round MUST produce a
         // tool call; an empty toolCalls list means the model balked
         // and we discard that attempt entirely — not pushed into
@@ -509,17 +588,23 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
         let result;
         let toolCalls;
         let noToolRetries = 0;
-        let mainSectionId;
-        // Reasoning is captured for the trace popup only (per user's
+        // Reasoning is captured for the run-panel only (per user's
         // request). It is NOT forwarded into the message reasoning fold
-        // — that channel stays text-only so the user still sees agent
+        // — that channel stays untouched so the user still sees agent
         // output without internal thinking interleaved.
         let reasoningAccum = '';
+        let panelRoundId = null;
+        let panelTextSectionId = null;
+        let panelReasoningSectionId = null;
+        if (panelRunId) {
+            panelRoundId = `main-${round}`;
+            try {
+                appendRound({ runId: panelRunId, round: { id: panelRoundId, label: i18nFormat('Director · round ${0}', round + 1) } });
+                panelReasoningSectionId = ensureSection({ runId: panelRunId, roundId: panelRoundId, section: { id: 'reasoning', kind: 'reasoning', title: i18n('Reasoning') } });
+                panelTextSectionId = ensureSection({ runId: panelRunId, roundId: panelRoundId, section: { id: 'text', kind: 'text', title: i18n('Text') } });
+            } catch (_) { /* store may have been cleared */ }
+        }
         while (true) {
-            mainSectionId = noToolRetries === 0
-                ? `main-${round}`
-                : `main-${round}-r${noToolRetries}`;
-            ensureReasoningSection(handle, mainSectionId, { status: 'running' });
             let chunkReceived = false;
             reasoningAccum = '';
             // Transport-error retry honors `settings.toolCallRetryMax` —
@@ -528,7 +613,7 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
             // that wrapper (it needs onChunk for live UI), so we replicate
             // the retry semantics inline. User-initiated aborts re-throw
             // without retry.
-            const transportRetries = Math.max(0, Math.min(10, Math.floor(Number(deps?.settings?.toolCallRetryMax) || 0)));
+            const transportRetries = Math.max(0, Math.floor(Number(deps?.settings?.toolCallRetryMax) || 0));
             let transportAttempt = 0;
             while (true) {
                 try {
@@ -546,9 +631,18 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                         onChunk: (chunk) => {
                             if (chunk?.type === 'text' && typeof chunk.delta === 'string' && chunk.delta.length > 0) {
                                 chunkReceived = true;
-                                appendToReasoningSection(handle, mainSectionId, chunk.delta);
+                                if (panelRunId && panelTextSectionId) {
+                                    try {
+                                        appendToSection({ runId: panelRunId, roundId: panelRoundId, sectionId: panelTextSectionId, delta: chunk.delta });
+                                    } catch (_) { /* store may have been cleared */ }
+                                }
                             } else if (chunk?.type === 'reasoning' && typeof chunk.delta === 'string' && chunk.delta.length > 0) {
                                 reasoningAccum += chunk.delta;
+                                if (panelRunId && panelReasoningSectionId) {
+                                    try {
+                                        appendToSection({ runId: panelRunId, roundId: panelRoundId, sectionId: panelReasoningSectionId, delta: chunk.delta });
+                                    } catch (_) { /* store may have been cleared */ }
+                                }
                             }
                         },
                     });
@@ -560,14 +654,18 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                     console.warn(`[orchestrator-director] main agent transport attempt ${transportAttempt}/${transportRetries + 1} failed; retrying:`, transportErr);
                 }
             }
+            if (panelRunId && result?.usage) {
+                try { addTokenUsage({ runId: panelRunId, usage: result.usage }); } catch (_) { /* store may have been cleared */ }
+            }
             if (!chunkReceived) {
-                // Non-streaming transport or tool-only stream: section
-                // header is in place but body is empty. Append the
-                // assembled assistantText so the fold still reflects
-                // what the model said this attempt.
+                // Non-streaming transport or tool-only stream: append the
+                // assembled assistantText so the panel's text section
+                // reflects what the model said this attempt.
                 const text = String(result?.assistantText || '');
-                if (text) {
-                    appendToReasoningSection(handle, mainSectionId, text);
+                if (text && panelRunId && panelTextSectionId) {
+                    try {
+                        appendToSection({ runId: panelRunId, roundId: panelRoundId, sectionId: panelTextSectionId, delta: text });
+                    } catch (_) { /* store may have been cleared */ }
                 }
             }
             const rawToolCalls = Array.isArray(result?.toolCalls) ? result.toolCalls : [];
@@ -577,44 +675,39 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
             // entries, and semantically they aren't actionable.
             toolCalls = rawToolCalls.filter(tc => String(tc?.name || '').trim().length > 0);
             if (toolCalls.length > 0) {
-                try { markReasoningSectionStatus(handle, mainSectionId, ''); } catch (_) { /* non-fatal */ }
+                if (panelRunId && panelTextSectionId) {
+                    try {
+                        setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: panelTextSectionId, status: 'done' });
+                    } catch (_) { /* store may have been cleared */ }
+                }
+                if (panelRunId && panelReasoningSectionId) {
+                    try {
+                        setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: panelReasoningSectionId, status: 'done' });
+                    } catch (_) { /* store may have been cleared */ }
+                }
                 break;
             }
-            try { markReasoningSectionStatus(handle, mainSectionId, 'failed: no tool call'); } catch (_) { /* non-fatal */ }
+            if (panelRunId && panelTextSectionId) {
+                try {
+                    setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: panelTextSectionId, status: 'failed', meta: { err: 'no tool call' } });
+                } catch (_) { /* store may have been cleared */ }
+            }
             noToolRetries++;
             if (noToolRetries > maxNoToolRetries) {
-                // Push the exhausted round to the trace BEFORE throwing.
-                // The success-path push at the bottom of the round-for-loop
-                // never runs once we throw, so without this the trace shows
-                // zero rounds even though `### [main-N] (failed: no tool call)`
-                // sections were appended to the reasoning fold. `status` lets
-                // consumers distinguish from the success path (where the
-                // bottom-of-loop push omits the field).
-                if (trace?.director?.mainAgent?.rounds) {
-                    trace.director.mainAgent.rounds.push({
-                        round,
-                        startedAt: new Date().toISOString(),
-                        assistantText: String(result?.assistantText || ''),
-                        reasoningText: reasoningAccum || String(result?.reasoning || ''),
-                        toolCalls: [],
-                        status: 'failed-no-tool-call',
-                    });
-                }
+                // No-tool-call exhaustion: the assistant turn was
+                // deliberately NOT pushed into `messages` (the retry
+                // contract requires the next round see the same
+                // history). RunStateStore already captured the failure
+                // via `setSectionStatus({status:'failed', meta:{err:'no tool call'}})`
+                // above, so the run-panel and the simulation review popup
+                // both have the evidence of the failed round.
                 throw new Error(`Main agent produced no tool call after ${maxNoToolRetries + 1} attempt(s) (toolCallRetryMax=${maxNoToolRetries}).`);
             }
         }
-        // Record this round in the trace (structured view, independent
-        // of the messages-array alias) so the popup can show a per-round
-        // breakdown of what the main agent said and what tools it called.
-        if (trace?.director?.mainAgent?.rounds) {
-            trace.director.mainAgent.rounds.push({
-                round,
-                startedAt: new Date().toISOString(),
-                assistantText: String(result?.assistantText || ''),
-                reasoningText: reasoningAccum || String(result?.reasoning || ''),
-                toolCalls: Array.isArray(toolCalls) ? structuredClone(toolCalls) : [],
-            });
-        }
+        // Successful round — the assistant turn (with reasoning + _round)
+        // and each tool_result will be pushed onto `messages` below; the
+        // renderer reconstructs the per-round breakdown from there. No
+        // parallel rounds[] write is needed.
         // text already streamed into the reasoning fold via onChunk;
         // no extra reasoning append needed here.
         // Reshape the toolCalls from generateTask's `{name, args, raw}`
@@ -636,30 +729,75 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                 name: String(tc?.name || ''),
                 arguments: safeStringifyArgs(tc?.args),
             },
+            source: resolveToolSource(String(tc?.name || ''), { __customToolRegistry: customToolRegistry }),
         }));
         // Push assistant turn with reshaped tool-call records so the
         // next round's history is well-formed.
         messages.push({
             role: 'assistant',
             content: result.assistantText || null,
+            reasoning: reasoningAccum || String(result?.reasoning || ''),
+            ...(Array.isArray(result?.reasoningBlocks) && result.reasoningBlocks.length > 0 ? { reasoning_blocks: result.reasoningBlocks } : {}),
+            ...(Array.isArray(result?.reasoningDetails) && result.reasoningDetails.length > 0 ? { reasoning_details: result.reasoningDetails } : {}),
             tool_calls: assistantToolCallEntries,
+            _round: round,
         });
 
         let finalized = false;
         for (let i = 0; i < toolCalls.length; i += 1) {
+            // Abort discipline between tool iterations. The round-start
+            // check at the top of this for-of-rounds loop catches signal
+            // abort across rounds; this inner check catches it BETWEEN
+            // tools within a single round so we don't keep dispatching
+            // sub-agents / firing executeLoopTool calls after the user
+            // hit stop. `throwIfAborted` propagates an AbortError that
+            // the outer wrapper recognises as `userAborted` and routes
+            // through `handle.abort()` — the handle is also already in
+            // its `aborted` terminal state via the message-takeover
+            // auto-abort listener, so any builtin tools that try to
+            // mutate it (write_message, apply_message_patches, …) would
+            // throw on their own. Throwing here gives us the same
+            // unwind path uniformly for tools that don't touch the
+            // handle (executeLoopTool, dispatch_subagent, …).
+            throwIfAborted(eventData?.abortSignal);
             const call = toolCalls[i];
             const callId = assistantToolCallEntries[i].id;
             const name = String(call?.name || '');
             const args = call?.args;
+            const callSource = assistantToolCallEntries[i].source;
+            let panelToolCallSectionId = null;
+            if (panelRunId && panelRoundId) {
+                try {
+                    panelToolCallSectionId = ensureSection({
+                        runId: panelRunId, roundId: panelRoundId,
+                        section: { id: `tool-${i}`, kind: 'tool_call', title: i18nFormat('Tool: ${0}', name), meta: { args, source: callSource } },
+                    });
+                    appendToSection({ runId: panelRunId, roundId: panelRoundId, sectionId: panelToolCallSectionId, delta: stringifyForSection(args) });
+                } catch (_) { /* store may have been cleared */ }
+            }
             let toolResult;
             if (name === 'dispatch_subagent') {
-                const h = await dispatcher.dispatch({ ...(args || {}), __parentMessages: parentMessagesForRound });
+                const h = await raceAbortSignal(
+                    dispatcher.dispatch({ ...(args || {}), __parentMessages: parentMessagesForRound }),
+                    eventData?.abortSignal,
+                );
                 toolResult = { ok: true, handle: h };
             } else if (name === 'dispatch_inline_subagent') {
-                const h = await dispatcher.dispatchInline({ ...(args || {}), __parentMessages: parentMessagesForRound });
+                const h = await raceAbortSignal(
+                    dispatcher.dispatchInline({ ...(args || {}), __parentMessages: parentMessagesForRound }),
+                    eventData?.abortSignal,
+                );
                 toolResult = { ok: true, handle: h };
             } else if (name === 'await_subagents') {
-                const results = await dispatcher.awaitAll(args?.handles || []);
+                // Race the awaitAll against the user-side signal so a
+                // stop unblocks the main loop even when a sub-agent's
+                // transport is stuck ignoring its (chained) child
+                // signal. The sub-agent promise keeps running in the
+                // background; we just stop waiting on it.
+                const results = await raceAbortSignal(
+                    dispatcher.awaitAll(args?.handles || []),
+                    eventData?.abortSignal,
+                );
                 toolResult = { ok: true, results };
                 // No reasoning-fold surfacing here on purpose: the
                 // dispatcher already streamed each sub-agent's chunks
@@ -672,6 +810,8 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                 toolResult = await executeApplyPatchesTool(handle, args);
             } else if (name === 'get_draft') {
                 toolResult = await executeGetDraftTool(handle);
+            } else if (name === 'draft_search') {
+                toolResult = await executeDraftSearchTool(handle, args);
             } else if (name === 'cancel_subagent') {
                 toolResult = dispatcher.cancel(args?.handle);
             } else if (name === 'finalize') {
@@ -679,21 +819,67 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                 finalized = !!toolResult.ok;
             } else if (typeof deps?.executeLoopTool === 'function') {
                 try {
-                    // Spread the same per-feature overlays the dispatcher
-                    // gives sub-agents (`contextForSession` carries
-                    // `__memoryGraphSession`; `contextForNotes` carries
-                    // `__floorStateForNotes`) so memory_* / note_* tools
-                    // invoked by the MAIN agent reach the live adapters
-                    // instead of throwing MEMORY_DISABLED / silently
-                    // losing the floor-state writer. Mirrors
-                    // director-tools.js's sub-agent tool-exec context.
-                    const raw = await deps.executeLoopTool(name, args, {
-                        ...(deps?.contextForSession || {}),
-                        ...(deps?.contextForNotes || {}),
-                        chat: deps.chat,
-                    });
+                    // Inherit from `contextForNotes` (which itself inherits
+                    // from the SillyTavern context via `Object.create`) so
+                    // prototype-resolved methods like `updateChatState` —
+                    // needed by Layer-2 tools that lazily open chat-scoped
+                    // state, e.g. memory-graph's session — remain reachable.
+                    // Spread would drop them; `Object.create` preserves the
+                    // chain. The own-property overlays below carry the
+                    // per-call notes adapter, chat slice, and custom-tool
+                    // registry.
+                    const toolCtx = Object.create(deps?.contextForNotes || null);
+                    toolCtx.chat = deps.chat;
+                    toolCtx.__customToolRegistry = customToolRegistry;
+                    // Thread the per-run lorebookFilter onto every tool
+                    // call. Director runs in the takeover handler that
+                    // fires AFTER the WI payload is baked into the prompt,
+                    // so we don't have the payload to attach — only the
+                    // filter, which the 5 lorebook exec functions use to
+                    // suppress filtered books/entries at source. Empty
+                    // filter default keeps existing behavior for profiles
+                    // that never set one.
+                    toolCtx.__lukerRun = {
+                        lorebookFilter: director?.lorebookFilter || { bookPattern: '', entryPattern: '' },
+                        activatedEntryKeys: new Set(),
+                        wiFinalizedPayload: null,
+                    };
+                    // Custom tools in director mode often want to inspect the
+                    // in-flight draft (e.g. a pre-finalize skeleton check). The
+                    // built-in `get_draft` tool returns `handle.getText()`, so
+                    // expose the same path here as `ctx.director.getDraft()` so
+                    // Layer-3 tool bodies have a stable, sync, no-tool-roundtrip
+                    // way to read the live message body. Sub-agents inherit a
+                    // separate handle and get their own director.getDraft below.
+                    toolCtx.director = {
+                        getDraft() {
+                            try {
+                                if (handle && typeof handle.getText === 'function') return handle.getText();
+                            } catch (_) { /* fall through */ }
+                            return '';
+                        },
+                    };
+                    // Thread the resolved visible-skills list onto the
+                    // ctx so any skill_list / skill_read / skill_search
+                    // calls dispatched through this loop see the agent's
+                    // scoped visibility. The skill_* execs reject calls
+                    // whose ctx omits this field — they never see the
+                    // global skill inventory.
+                    toolCtx.__visibleSkillsForAgent = visibleSkillsForMain;
+                    // Race the tool against the signal so a hanging
+                    // tool (network stalls, recursive sub-orchestration
+                    // that ignores its own signal) can't pin the loop
+                    // open after the user clicked stop.
+                    const raw = await raceAbortSignal(
+                        deps.executeLoopTool(name, args, toolCtx),
+                        eventData?.abortSignal,
+                    );
                     toolResult = { ok: true, result: raw };
                 } catch (err) {
+                    // Don't swallow abort — let the outer wrapper handle
+                    // it as a user-initiated cancel rather than reporting
+                    // it as a per-tool failure in the messages stream.
+                    if (isAbortError(err, eventData?.abortSignal)) throw err;
                     toolResult = { ok: false, error: String(err?.message || err) };
                 }
             } else {
@@ -703,7 +889,38 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                 role: 'tool',
                 tool_call_id: callId,
                 content: JSON.stringify(toolResult),
+                _round: round,
             });
+            if (panelRunId && panelRoundId) {
+                try {
+                    const resultSectionId = ensureSection({
+                        runId: panelRunId, roundId: panelRoundId,
+                        section: { id: `tool-result-${i}`, kind: 'tool_result', title: i18nFormat('Tool result: ${0}', name), meta: { ok: !!toolResult?.ok, err: toolResult?.error || null } },
+                    });
+                    appendToSection({ runId: panelRunId, roundId: panelRoundId, sectionId: resultSectionId, delta: stringifyForSection(toolResult) });
+                    setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: resultSectionId, status: toolResult?.ok ? 'done' : 'failed' });
+                    if (panelToolCallSectionId) {
+                        setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: panelToolCallSectionId, status: toolResult?.ok ? 'done' : 'failed' });
+                    }
+                } catch (_) { /* store may have been cleared */ }
+            }
+            // Post-execute abort check: surface user abort immediately
+            // instead of waiting for the next tool-loop iteration (or
+            // worse, the next round's top-of-loop check after another
+            // full LLM round). Cheap: single `.aborted` read + throw on
+            // the common path. Placed AFTER the messages.push + panel
+            // status update so the tool result that already ran is
+            // preserved in the transcript / visible in the panel — only
+            // the *next* tool / round is suppressed. Mirrors the
+            // post-execute checks in loop-runtime / spec-runtime /
+            // agenda-runtime (see commit 2b228b93b — director was
+            // missed).
+            throwIfAborted(eventData?.abortSignal, 'Orchestration aborted.');
+        }
+        if (panelRunId && panelRoundId) {
+            try {
+                setRoundStatus({ runId: panelRunId, roundId: panelRoundId, status: 'done' });
+            } catch (_) { /* store may have been cleared */ }
         }
         if (finalized) return;
     }
@@ -718,11 +935,13 @@ function makeDirectorToolCallId() {
 }
 
 function safeStringifyArgs(value) {
-    try {
-        return JSON.stringify(value && typeof value === 'object' ? value : {});
-    } catch {
-        return '{}';
-    }
+    return canonicalStringifyArgs(value);
+}
+
+function stringifyForSection(value) {
+    if (value == null) return '';
+    if (typeof value === 'string') return value;
+    try { return JSON.stringify(value, null, 2); } catch { return String(value); }
 }
 
 /**
@@ -749,15 +968,20 @@ function safeStringifyArgs(value) {
  * @param {object|null} contentPayload - cached payload, or null if missing
  * @returns {Array<{role: string, content: string}>}
  */
-export function buildAgentTaskMessages(agentProfile, contentPayload) {
+export function buildAgentTaskMessages(agentProfile, contentPayload, runtimeStateBlock = '') {
     const instruction = String(agentProfile?.systemPrompt || '');
     const messagesIn = Array.isArray(contentPayload?.messages) ? contentPayload.messages : [];
 
     const closeContent = '</story_context>' + (instruction ? '\n\n' + instruction : '');
+    const runtimeState = String(runtimeStateBlock || '').trim();
 
-    return [
+    const out = [
         { role: 'system', content: '<story_context>' },
         ...messagesIn,
         { role: 'system', content: closeContent },
     ];
+    if (runtimeState) {
+        out.push({ role: 'user', content: '<runtime_state>\n' + runtimeState + '\n</runtime_state>' });
+    }
+    return out;
 }

@@ -75,7 +75,7 @@ import { chat_completion_sources, MINIMAX_ENDPOINT, oai_settings, promptManager,
 import { user_avatar } from './personas.js';
 import { addEphemeralStoppingString, chat_styles, context_presets, flushEphemeralStoppingStrings, playMessageSound, power_user } from './power-user.js';
 import { SERVER_INPUTS, textgen_types, textgenerationwebui_settings } from './textgen-settings.js';
-import { decodeTextTokens, getAvailableTokenizers, getFriendlyTokenizerName, getTextTokens, getTokenCountAsync, selectTokenizer } from './tokenizers.js';
+import { decodeTextTokens, getAvailableTokenizers, getFriendlyTokenizerName, getTextTokens, getTokenCountAsync, selectTokenizer, tokenizer_settings } from './tokenizers.js';
 import { debounce, delay, equalsIgnoreCaseAndAccents, findChar, getCharIndex, isFalseBoolean, isTrueBoolean, onlyUnique, regexFromString, showFontAwesomePicker, stringToRange, trimToEndSentence, trimToStartSentence, waitUntilCondition } from './utils.js';
 import { registerVariableCommands, resolveVariable } from './variables.js';
 import { registerActionLoaderSlashCommands } from './action-loader-slashcommands.js';
@@ -3181,6 +3181,16 @@ export function initDefaultSlashCommands() {
         name: 'tokenizer',
         callback: selectTokenizerCallback,
         returns: t`current tokenizer`,
+        namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({
+                name: 'target',
+                description: t`tokenizer setting to update`,
+                typeList: [ARGUMENT_TYPE.STRING],
+                defaultValue: tokenizer_settings.BOTH,
+                enumList: [tokenizer_settings.COUNTING, tokenizer_settings.ENCODING, tokenizer_settings.BOTH],
+                forceEnum: true,
+            }),
+        ],
         unnamedArgumentList: [
             SlashCommandArgument.fromProps({
                 description: t`tokenizer name`,
@@ -3191,7 +3201,13 @@ export function initDefaultSlashCommands() {
         ],
         helpString: `
             <div>
-                ${t`Selects tokenizer by name. Gets the current tokenizer if no name is provided.`}
+                ${t`Selects the counting and/or encoding tokenizer by name. Gets the current counting tokenizer if no name is provided.`}
+            </div>
+            <div>
+                ${t`Use <code>target=counting</code>, <code>target=encoding</code>, or <code>target=both</code> to choose which setting to update.`}
+            </div>
+            <div>
+                ${t`When setting <code>target=both</code>, provide one tokenizer name to apply to both settings.`}
             </div>
             <div>
                 <strong>${t`Available tokenizers:`}</strong>
@@ -3994,7 +4010,7 @@ async function trimTokensCallback(arg, value) {
         return value;
     }
 
-    const { tokenizerName, tokenizerId } = getFriendlyTokenizerName(main_api);
+    const { tokenizerName, tokenizerId } = getFriendlyTokenizerName(main_api, { target: tokenizer_settings.ENCODING });
     console.debug('Requesting tokenization for /trimtokens command', tokenizerName);
 
     try {
@@ -5448,8 +5464,10 @@ async function updateCharacterCallback(args) {
             }
         }
 
-        // Refresh the character data
-        await getOneCharacter(character.avatar);
+        // Refresh the character data (data-field update only — keep the
+        // live chat pointer: the merge never touches chat, so restoring
+        // the card's persisted value could clobber an unpersisted one).
+        await getOneCharacter(character.avatar, { preserveChat: true });
 
         await eventSource.emit(event_types.CHARACTER_EDITED, { detail: { id: characterIndex, character: characters[characterIndex] } });
 
@@ -6268,6 +6286,7 @@ function getModelOptions(quiet) {
         { id: 'llamacpp_model', api: 'textgenerationwebui', type: textgen_types.LLAMACPP },
         { id: 'featherless_model', api: 'textgenerationwebui', type: textgen_types.FEATHERLESS },
         { id: 'model_openai_select', api: 'openai', type: chat_completion_sources.OPENAI },
+        { id: 'model_responses_select', api: 'openai', type: chat_completion_sources.OPENAI_RESPONSES },
         { id: 'model_claude_select', api: 'openai', type: chat_completion_sources.CLAUDE },
         { id: 'model_openrouter_select', api: 'openai', type: chat_completion_sources.OPENROUTER },
         { id: 'model_ai21_select', api: 'openai', type: chat_completion_sources.AI21 },
@@ -6363,6 +6382,31 @@ function modelCallback(args, model) {
     model = String(model || '').trim();
 
     if (!model) {
+        // Reverse-proxy capable sources (OpenAI/Claude/Makersuite/VertexAI/
+        // Mistral/DeepSeek/XAI/Moonshot/ZAI) render the model id as a
+        // free-form text input backed by a sibling <select> picker; the
+        // input is the source of truth (see INPUT_BASED_MODEL_BINDINGS
+        // and syncSourceModelInputs in openai.js). When the input holds
+        // an id absent from the picker's option list, the input handler
+        // and syncSourceModelInputs both set selectedIndex = -1 — making
+        // <select>.value === '' — which used to drop the id from
+        // readProfileFromCommands snapshots (profile Update silently
+        // kept the old model). Fall back to the sibling text input for
+        // those sources, keyed by the naming convention
+        //   <select id="model_<src>_select">  <->  <input id="<src>_model_id">
+        // Non-input-driven sources (openrouter/cohere/perplexity/... —
+        // where the select IS the source of truth) match the regex but
+        // have no sibling input, so getElementById returns null and we
+        // fall through to the original select.value.
+        if (modelSelectControl instanceof HTMLSelectElement) {
+            const siblingInputMatch = /^model_(.+)_select$/.exec(modelSelectControl.id || '');
+            if (siblingInputMatch) {
+                const inputEl = document.getElementById(`${siblingInputMatch[1]}_model_id`);
+                if (inputEl instanceof HTMLInputElement) {
+                    return String(inputEl.value || '').trim();
+                }
+            }
+        }
         return modelSelectControl.value;
     }
 
@@ -6382,9 +6426,6 @@ function modelCallback(args, model) {
 
     let newSelectedOption = null;
 
-    const fuse = new Fuse(options, { keys: ['text', 'value'] });
-    const fuzzySearchResult = fuse.search(model);
-
     const exactValueMatch = options.find(x => x.value.trim().toLowerCase() === model.trim().toLowerCase());
     const exactTextMatch = options.find(x => x.text.trim().toLowerCase() === model.trim().toLowerCase());
 
@@ -6392,8 +6433,37 @@ function modelCallback(args, model) {
         newSelectedOption = exactValueMatch;
     } else if (exactTextMatch) {
         newSelectedOption = exactTextMatch;
-    } else if (fuzzySearchResult.length) {
-        newSelectedOption = fuzzySearchResult[0].item;
+    } else {
+        // NO FUZZY FALLBACK. Historically Fuse was used here to be forgiving
+        // about typos in interactive `/model` calls, but that same fallback
+        // also fires during connection-profile apply — where the caller
+        // passed an EXACT model id straight from stored settings. If the
+        // remote model list hasn't finished loading yet (or the id was
+        // recently renamed by the provider), Fuse would pick options[0]
+        // (e.g. claude-opus-4-7, the first datalist entry for Claude) and
+        // silently clobber the user's chosen model, then persist that wrong
+        // value via the select→input→oai_settings write chain.
+        //
+        // Instead, when the caller passes a value that doesn't match, treat
+        // it as a legitimate "unknown-to-us" model id — append it to the
+        // dropdown as a custom entry and select it. This mirrors the
+        // behavior of `reconcileModelSelection()` in openai.js for sources
+        // that already fetch a dynamic list. The API request will still be
+        // made with the user-provided id; if the provider rejects it, that
+        // failure surfaces on the actual request instead of being hidden by
+        // a silent substitution here.
+        const selectEl = modelSelectControl instanceof HTMLSelectElement ? modelSelectControl : null;
+        if (selectEl) {
+            const option = document.createElement('option');
+            option.value = model;
+            option.text = `${model} (custom)`;
+            option.setAttribute('data-user-model', '1');
+            selectEl.appendChild(option);
+            newSelectedOption = { value: model, text: option.text };
+        } else {
+            !quiet && toastr.warning(t`No model found with name "${model}"`);
+            return '';
+        }
     }
 
     if (newSelectedOption) {
@@ -6596,6 +6666,26 @@ async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false'
         return url;
     }
 
+    const isCurrentlyResponsesOpenai = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES;
+    if (api === chat_completion_sources.OPENAI_RESPONSES || (!api && isCurrentlyResponsesOpenai)) {
+        if (!url) {
+            return oai_settings.responses_url ?? '';
+        }
+
+        if (!isCurrentlyResponsesOpenai && autoConnect) {
+            toastr.warning(t`OpenAI Responses API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
+            return '';
+        }
+
+        $('#responses_url_text').val(url).trigger('input');
+
+        if (autoConnect) {
+            $('#api_button_openai').trigger('click');
+        }
+
+        return url;
+    }
+
     const isCurrentlyZAI = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.ZAI;
     if (api === chat_completion_sources.ZAI || (!api && isCurrentlyZAI)) {
         if (!url) {
@@ -6771,9 +6861,9 @@ async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false'
     return textgenerationwebui_settings.server_urls[type] ?? '';
 }
 
-async function selectTokenizerCallback(_, name) {
+async function selectTokenizerCallback({ target = tokenizer_settings.BOTH }, name) {
     if (!name) {
-        return getAvailableTokenizers().find(tokenizer => tokenizer.tokenizerId === power_user.tokenizer)?.tokenizerKey ?? '';
+        return getAvailableTokenizers().find(tokenizer => tokenizer.tokenizerId === power_user.counting_tokenizer)?.tokenizerKey ?? '';
     }
 
     const tokenizers = getAvailableTokenizers();
@@ -6787,7 +6877,7 @@ async function selectTokenizerCallback(_, name) {
 
     /** @type {import('./tokenizers.js').Tokenizer} */
     const foundTokenizer = result[0].item;
-    selectTokenizer(foundTokenizer.tokenizerId);
+    selectTokenizer(foundTokenizer.tokenizerId, { target });
 
     return foundTokenizer.tokenizerKey;
 }

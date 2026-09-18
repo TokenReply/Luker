@@ -1,32 +1,37 @@
-import fs from 'node:fs';
-import path from 'node:path';
-
 import express from 'express';
-import sanitize from 'sanitize-filename';
-import { sync as writeFileAtomicSync } from 'write-file-atomic';
+import { InvalidArgumentError } from '../storage/errors.js';
+import { getNamedDocRepo } from '../storage/index.js';
+import { assertSafeRepoName } from '../storage/name-validation.js';
 
 export const router = express.Router();
 
-router.post('/save', (request, response) => {
-    if (!request.body || !request.body.name) {
-        return response.sendStatus(400);
+router.post('/save', async (request, response) => {
+    if (!request.body || !request.body.name) return response.sendStatus(400);
+    let safeName;
+    try {
+        safeName = assertSafeRepoName(request.body.name);
+    } catch (err) {
+        if (err instanceof InvalidArgumentError) {
+            return response.status(400).send({ error: err.message });
+        }
+        throw err;
     }
-
-    const filename = path.join(request.user.directories.quickreplies, sanitize(`${request.body.name}.json`));
-    writeFileAtomicSync(filename, JSON.stringify(request.body, null, 4), 'utf8');
-
-    return response.sendStatus(200);
+    try {
+        await getNamedDocRepo().save(request.user.profile.handle, 'quickReplies', safeName, request.body);
+        return response.sendStatus(200);
+    } catch (err) {
+        console.error('Error saving quick-reply preset:', err);
+        return response.sendStatus(500);
+    }
 });
 
-router.post('/delete', (request, response) => {
-    if (!request.body || !request.body.name) {
-        return response.sendStatus(400);
+router.post('/delete', async (request, response) => {
+    if (!request.body || !request.body.name) return response.sendStatus(400);
+    try {
+        await getNamedDocRepo().delete(request.user.profile.handle, 'quickReplies', request.body.name);
+        return response.sendStatus(200);
+    } catch (err) {
+        console.error('Error deleting quick-reply preset:', err);
+        return response.sendStatus(500);
     }
-
-    const filename = path.join(request.user.directories.quickreplies, sanitize(`${request.body.name}.json`));
-    if (fs.existsSync(filename)) {
-        fs.unlinkSync(filename);
-    }
-
-    return response.sendStatus(200);
 });

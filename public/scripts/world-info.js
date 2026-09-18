@@ -1,6 +1,6 @@
 import { Fuse } from '../lib.js';
 
-import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, name1, buildObjectPatchOperations, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getOneCharacter, select_selected_character } from '../script.js';
+import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, name1, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getOneCharacter, select_selected_character } from '../script.js';
 import { areLookupNamesEqual, download, debounce, findCanonicalIndexInList, findCanonicalNameInList, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml } from './utils.js';
 import { extension_settings, getContext, writeExtensionField } from './extensions.js';
 import { NOTE_MODULE_NAME, metadata_keys, shouldWIAddPrompt } from './authors-note.js';
@@ -30,7 +30,7 @@ import {
 } from './world-info-bulk-edit.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { getOrCreatePersonaDescriptor, setPersonaDescription, user_avatar } from './personas.js';
-import { initActionableSingleSelect } from './select2-actionable-single.js';
+import { initActionableSingleSelect, refreshOpenDropdown } from './select2-actionable-single.js';
 import { showUndoToast } from './undo-toast.js';
 
 function buildWorldInfoDragHelper(item) {
@@ -230,13 +230,13 @@ export let world_info_budget_cap = 0;
 export let world_info_max_recursion_steps = 0;
 function normalizeWorldInfoSaveOptions(options = null) {
     return {
-        asyncDiff: options?.asyncDiff !== false,
+        refreshEditor: options?.refreshEditor === true,
     };
 }
 
 function mergeWorldInfoSaveOptions(baseOptions = null, overrideOptions = null) {
     return {
-        asyncDiff: overrideOptions?.asyncDiff ?? baseOptions?.asyncDiff ?? true,
+        refreshEditor: Boolean(overrideOptions?.refreshEditor) || Boolean(baseOptions?.refreshEditor),
     };
 }
 
@@ -1815,9 +1815,12 @@ export async function getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanD
     worldInfoAfterEntries = Array.isArray(activatedWorldInfo.worldInfoAfterEntries) ? activatedWorldInfo.worldInfoAfterEntries : [];
     const worldInfoString = [...worldInfoBeforeEntries, ...worldInfoAfterEntries].join('\n');
 
-    if (!isDryRun && activatedWorldInfo.allActivatedEntries && activatedWorldInfo.allActivatedEntries.size > 0) {
-        const arg = Array.from(activatedWorldInfo.allActivatedEntries.values());
-        await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, arg);
+    const activatedEntriesList = activatedWorldInfo.allActivatedEntries instanceof Set
+        ? Array.from(activatedWorldInfo.allActivatedEntries.values())
+        : [];
+
+    if (!isDryRun && activatedEntriesList.length > 0) {
+        await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, activatedEntriesList);
     }
 
     return {
@@ -1831,6 +1834,11 @@ export async function getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanD
         anBefore: activatedWorldInfo.ANBeforeEntries ?? [],
         anAfter: activatedWorldInfo.ANAfterEntries ?? [],
         outletEntries: activatedWorldInfo.outletEntries ?? {},
+        // Per-entry attribution (book / comment / position) for consumers
+        // that need to surface which lorebook fired which entry. Existing
+        // consumers ignore this; new consumers (simulation-review popup)
+        // read it via st-context.resolveWorldInfoForMessages.
+        activatedEntries: activatedEntriesList,
     };
 }
 
@@ -1974,16 +1982,6 @@ export function setWorldInfoSettings(settings, data) {
         if (!hasWorldInfoName(updatedName)) {
             await updateWorldInfoList();
         }
-
-        // Avoid interrupting direct in-editor typing flow from the world editor itself.
-        const activeElement = document.activeElement;
-        const isEditorInputFocused = activeElement instanceof HTMLElement
-            && activeElement.closest('#WorldInfo.openDrawer #world_popup') instanceof HTMLElement;
-        if (isEditorInputFocused) {
-            return;
-        }
-
-        reloadEditor(updatedName);
     });
 
     eventSource.on(event_types.WORLDINFO_FORCE_ACTIVATE, (entries) => {
@@ -2568,9 +2566,10 @@ function registerWorldInfoSlashCommands() {
         wiUids: (/** @type {import('./slash-commands/SlashCommandExecutor.js').SlashCommandExecutor} */ executor) => {
             const file = executor.namedArgumentList.find(it => it.name == 'file')?.value;
             if (file instanceof SlashCommandClosure) throw new Error('Argument \'file\' does not support closures');
-            // Try find world from cache
-            if (!worldInfoCache.has(file)) return [];
-            const world = worldInfoCache.get(file);
+            // Try find world from cache (cache keys are trimmed; see `cacheWorldInfoData`)
+            const cacheKey = String(file || '').trim();
+            if (!cacheKey || !worldInfoCache.has(cacheKey)) return [];
+            const world = worldInfoCache.get(cacheKey);
             if (!world) return [];
             return Object.entries(world.entries).map(([uid, data]) =>
                 new SlashCommandEnumValue(uid, `${data.comment ? `${data.comment}: ` : ''}${data.key.join(', ')}${data.keysecondary?.length ? ` [${Object.entries(world_info_logic).find(([_, value]) => value == data.selectiveLogic)[0]}] ${data.keysecondary.join(', ')}` : ''} [${getWiPositionString(data)}]`,
@@ -3148,9 +3147,15 @@ export async function updateWorldInfoList() {
         _suppressLegacySelectSync = false;
 
         const nextEditorIndex = editorSelected ? world_names.indexOf(editorSelected) : -1;
-        $('#world_editor_select').val(nextEditorIndex === -1 ? '' : String(nextEditorIndex));
-        if ($('#world_editor_select').data('select2')) {
-            $('#world_editor_select').trigger('change.select2');
+        const $editorSelect = $('#world_editor_select');
+        $editorSelect.val(nextEditorIndex === -1 ? '' : String(nextEditorIndex));
+        if ($editorSelect.data('select2')) {
+            const isOpen = $editorSelect.next('.select2-container').hasClass('select2-container--open');
+            if (isOpen) {
+                refreshOpenDropdown($editorSelect[0]);
+            } else {
+                $editorSelect.trigger('change.select2');
+            }
         }
 
         if (Array.isArray(data)) {
@@ -3168,8 +3173,16 @@ export async function updateWorldInfoList() {
 }
 
 function cacheWorldInfoData(name, data, { invalidateSearch = false } = {}) {
-    worldInfoCache.set(name, data);
-    rememberWorldInfoSnapshot(name, data);
+    // Cache keys are trimmed so writes from raw card-supplied names match
+    // reads from `loadWorldInfoBatch` (which always trims) — otherwise an
+    // import of a book whose name has trailing whitespace splits the cache
+    // and the editor opens against an unrelated entry.
+    const key = String(name || '').trim();
+    if (!key) {
+        return;
+    }
+    worldInfoCache.set(key, data);
+    rememberWorldInfoSnapshot(key, data);
     if (invalidateSearch) {
         invalidateWorldInfoManagerEntrySearch();
     }
@@ -7760,7 +7773,11 @@ export async function getWorldEntry(name, data, entry) {
         countTokensDebounced(counter, contentInput.val());
 
         applyWorldInfoEditorDisplaySettings(editTemplate);
-        editTemplate.find('.inline-drawer-content').css('display', 'none');
+        // The advanced editor block is flattened on desktop by CSS. Do not
+        // give it an inline `display: none`, otherwise that state cannot be
+        // overridden without `!important`; the optional matching-sources
+        // drawer still starts closed as before.
+        editTemplate.find('.inline-drawer-content').not('.wi-entry-advanced-content').css('display', 'none');
         editOutlet.append(editTemplate);
     }
 
@@ -8054,9 +8071,7 @@ async function saveWorldInfoInternal(name, data, options = {}) {
     const normalizedOptions = normalizeWorldInfoSaveOptions(options);
 
     if (canPatch) {
-        const operations = normalizedOptions.asyncDiff
-            ? await buildObjectPatchOperationsAsync(previousSnapshot, payload, { maxOperations: 16000 })
-            : buildObjectPatchOperations(previousSnapshot, payload, { maxOperations: 16000 });
+        const operations = await buildObjectPatchOperationsAsync(previousSnapshot, payload, { maxOperations: 16000 });
         if (operations.length === 0) {
             saved = true;
         } else {
@@ -8082,6 +8097,13 @@ async function saveWorldInfoInternal(name, data, options = {}) {
 
     cacheWorldInfoData(name, payload, { invalidateSearch: true });
     await eventSource.emit(event_types.WORLDINFO_UPDATED, name, payload);
+
+    if (normalizedOptions.refreshEditor) {
+        if (!hasWorldInfoName(name)) {
+            await updateWorldInfoList();
+        }
+        reloadEditor(name);
+    }
 }
 
 async function _save(name, data, options = {}) {
@@ -8134,15 +8156,21 @@ export async function saveWorldInfo(name, data, immediately = false, options = {
         return;
     }
 
+    // Trim so eager cache writes match the trimmed reads in `loadWorldInfoBatch`.
+    const normalizedName = String(name).trim();
+    if (!normalizedName) {
+        return;
+    }
+
     // Update cache immediately, so any future call can pull from this
-    worldInfoCache.set(name, data);
+    worldInfoCache.set(normalizedName, data);
     const normalizedOptions = normalizeWorldInfoSaveOptions(options);
 
     if (immediately) {
-        return await _save(name, data, normalizedOptions);
+        return await _save(normalizedName, data, normalizedOptions);
     }
 
-    saveWorldDebounced(name, data, normalizedOptions);
+    saveWorldDebounced(normalizedName, data, normalizedOptions);
 }
 
 async function renameWorldInfo(name, data) {
@@ -8243,7 +8271,10 @@ async function updateWorldInfoLinks(oldName, newName) {
                 }
 
                 // used to update the data in the browser's memory
-                await getOneCharacter(character.avatar);
+                // (lorebook-link update only — keep the live chat pointer:
+                // the merge never touches chat, so restoring the card's
+                // persisted value could clobber an unpersisted one).
+                await getOneCharacter(character.avatar, { preserveChat: true });
 
                 // Flag if the currently open character was affected
                 if (String(chid) === String(this_chid)) {
@@ -9593,7 +9624,6 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
     buffer.resetExternalEffects();
     timedEffects.cleanUp();
 
-    console.log(`[WI] ${isDryRun ? 'Hypothetically adding' : 'Adding'} ${allActivatedEntries.size} entries to prompt`, Array.from(allActivatedEntries.values()));
     console.debug(`[WI] --- DONE${isDryRun ? ' (DRY RUN)' : ''} ---`);
 
     return {
@@ -9951,6 +9981,14 @@ export function convertCharacterBook(characterBook) {
         if (entry.id === undefined) {
             entry.id = index;
         }
+        // `originalData.entries[*]` is looked up by `uid` everywhere else
+        // (deleteWIOriginalDataValue, setWIOriginalDataValue,
+        // restoreDeletedWorldInfoEntries). Without this, deletes silently fail
+        // to clean the originalData copy and the deleted entry resurfaces in
+        // exported world JSON.
+        if (entry.uid === undefined) {
+            entry.uid = entry.id;
+        }
 
         result.entries[entry.id] = {
             ...newWorldInfoEntryTemplate,
@@ -10093,7 +10131,7 @@ export async function importPresetLinkedLorebookPayload(payload) {
         return false;
     }
 
-    await saveWorldInfo(normalized.name, normalized.data, true, { asyncDiff: true });
+    await saveWorldInfo(normalized.name, normalized.data, true);
     await updateWorldInfoList();
     activateLinkedLorebookForPreset(normalized.name);
     return true;
@@ -10284,9 +10322,31 @@ export async function importEmbeddedWorldInfo(skipPopup = false) {
 
     const convertedBook = convertCharacterBook(characters[chid].data.character_book);
 
-    await saveWorldInfo(bookName, convertedBook, true, { asyncDiff: true });
+    await saveWorldInfo(bookName, convertedBook, true);
     await updateWorldInfoList();
+    // Persist the binding into the in-memory character data BEFORE the
+    // visible select fires its change handler. The legacy code only set
+    // `$('#character_world').val(bookName)` — that updates the dropdown
+    // text but does NOT touch `characters[chid].data.extensions.world`.
+    // Any subsequent `saveCharacterDebounced()` -> `/edit` would then
+    // POST the OLD value of `extensions.world` (e.g. empty for a freshly
+    // replaced card) and silently wipe the binding on disk. That's the
+    // bug behind "I imported the embedded book, button briefly lit up,
+    // then went gray again and reload showed nothing bound". Persist
+    // the new binding via writeExtensionField so the on-disk state
+    // matches the visible select.
+    if (characters[chid] && typeof characters[chid].data === 'object') {
+        if (!characters[chid].data.extensions || typeof characters[chid].data.extensions !== 'object') {
+            characters[chid].data.extensions = {};
+        }
+        characters[chid].data.extensions.world = bookName;
+    }
     $('#character_world').val(bookName).trigger('change');
+    try {
+        await writeExtensionField(chid, 'world', bookName);
+    } catch (error) {
+        console.warn('importEmbeddedWorldInfo: failed to persist character world binding via writeExtensionField', error);
+    }
 
     toastr.success(t`The world '${bookName}' has been imported and linked to the character successfully.`, t`World/Lorebook imported`);
 
@@ -10470,11 +10530,34 @@ export async function importWorldInfo(file) {
  */
 export function openWorldInfoEditor(worldName) {
     console.log(`Opening lorebook for ${worldName}`);
-    if (!$('#WorldInfo').is(':visible')) {
-        $('#WIDrawerIcon').trigger('click');
+    const worldInfo = $('#WorldInfo');
+    const selectWorld = () => {
+        const index = world_names.indexOf(worldName);
+        $('#world_editor_select').val(index).trigger('change');
+    };
+
+    if (worldInfo.is(':visible')) {
+        selectWorld();
+        return;
     }
-    const index = world_names.indexOf(worldName);
-    $('#world_editor_select').val(index).trigger('change');
+
+    $('#WIDrawerIcon').trigger('click');
+
+    // Opening the drawer and changing the selected book happen in separate
+    // event handlers. Wait for the drawer to have a real layout before
+    // rendering entries, otherwise autoSetHeight textareas measure at 0px
+    // and long entry titles keep the same height as short ones.
+    void waitUntilCondition(() => {
+        const element = worldInfo[0];
+        if (!(element instanceof HTMLElement) || !element.classList.contains('openDrawer')) {
+            return false;
+        }
+
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    }, 1000, 16, { rejectOnTimeout: false })
+        .then(() => new Promise((resolve) => requestAnimationFrame(resolve)))
+        .then(selectWorld);
 }
 
 /**

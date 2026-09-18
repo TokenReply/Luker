@@ -2,6 +2,7 @@ package com.luker.app
 
 import android.content.Context
 import android.content.res.AssetManager
+import android.net.Uri
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
@@ -28,7 +29,19 @@ object LukerRuntimeManager {
     private const val GLOBAL_EXTENSIONS_RELATIVE_PATH = "extensions/third-party"
     private const val NODE_SCRIPT_PATH = "nodejs-project/bootstrap.js"
     private const val NODE_PROJECT_ASSET_PATH = "luker"
+    private const val PREBUILT_BUNDLES_ASSET_PATH = "_prebuilt-bundles"
+    private const val PREBUILT_BUNDLES_RUNTIME_DIR_NAME = "_prebuilt-bundles"
+    // Must match PREBUILT_BUNDLE_FILES in src/middleware/webpack-serve.js. If any
+    // file is missing, the server-side resolver rejects the whole dir and falls
+    // back to compiling Webpack in-process — a 30 s+ regression on Android.
+    private val REQUIRED_PREBUILT_BUNDLES = setOf(
+        "lib.core.bundle.js",
+        "lib.optional.bundle.js",
+        "codemirror.bundle.js",
+    )
     private const val BOOTSTRAP_LOG_FILE = "bootstrap.log"
+    private const val SERVER_READY_PROBE_TIMEOUT_MS = 400
+    private const val PING_FAILURE_LOG_INTERVAL_MS = 30_000L
     private val RUNTIME_PERSIST_RELATIVE_PATHS = listOf(
         "whitelist.txt",
     )
@@ -38,12 +51,25 @@ object LukerRuntimeManager {
     val SERVER_URL: String
         get() = "http://127.0.0.1:$serverPort"
 
+    fun isSameOriginUrl(uri: Uri?): Boolean {
+        if (uri == null) return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http") return false
+        val host = uri.host ?: return false
+        if (host != "127.0.0.1") return false
+        val port = uri.port
+        if (port == -1) return false
+        return port == serverPort
+    }
+
     @Volatile
     private var runtimeDir: File? = null
     @Volatile
     private var dataRootDir: File? = null
     @Volatile
     private var pingFailures: Int = 0
+    @Volatile
+    private var lastPingFailureLogMs: Long = 0L
 
     data class StartResult(val ok: Boolean, val error: String? = null)
     private data class RuntimePaths(
@@ -204,6 +230,7 @@ object LukerRuntimeManager {
             runtimeRoot.mkdirs()
             copyAssetDirectory(context.assets, NODE_PROJECT_ASSET_PATH, runtimeRoot)
             copyAssetFile(context.assets, NODE_SCRIPT_PATH, File(runtimeRoot, "bootstrap.js"))
+            copyPrebuiltBundlesIfPresent(context, runtimeRoot)
             restoreRuntimeArtifacts(persistRoot, runtimeRoot)
             markerFile.writeText(markerValue)
             Log.i(TAG, "Runtime assets prepared at ${runtimeRoot.absolutePath}")
@@ -452,19 +479,54 @@ object LukerRuntimeManager {
         }
     }
 
+    /**
+     * Releases the prebuilt frontend Webpack bundles that the APK packager
+     * generated under `assets/_prebuilt-bundles/` into the runtime root. The
+     * server resolves them via the `LUKER_PREBUILT_BUNDLES_DIR` env var so the
+     * in-process Webpack compile is skipped entirely on Android.
+     */
+    private fun copyPrebuiltBundlesIfPresent(context: Context, runtimeRoot: File) {
+        val entries = runCatching { context.assets.list(PREBUILT_BUNDLES_ASSET_PATH) }.getOrNull()
+        if (entries.isNullOrEmpty()) {
+            Log.i(TAG, "No prebuilt frontend bundles bundled; server will fall back to in-process Webpack compile.")
+            return
+        }
+        val missing = REQUIRED_PREBUILT_BUNDLES - entries.toSet()
+        if (missing.isNotEmpty()) {
+            Log.e(
+                TAG,
+                "Prebuilt bundle ship is incomplete (missing: ${missing.joinToString()}). " +
+                    "Server will fall back to in-process Webpack compile.",
+            )
+            return
+        }
+        val target = File(runtimeRoot, PREBUILT_BUNDLES_RUNTIME_DIR_NAME)
+        target.mkdirs()
+        for (entry in entries) {
+            val assetPath = "$PREBUILT_BUNDLES_ASSET_PATH/$entry"
+            try {
+                copyAssetFile(context.assets, assetPath, File(target, entry))
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to release prebuilt bundle $entry", t)
+            }
+        }
+        Log.i(TAG, "Released ${entries.size} prebuilt frontend bundle(s) to ${target.absolutePath}")
+    }
+
     fun isServerReady(): Boolean {
         return try {
             val url = URL("$SERVER_URL/api/ping")
             val connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 800
-                readTimeout = 800
+                connectTimeout = SERVER_READY_PROBE_TIMEOUT_MS
+                readTimeout = SERVER_READY_PROBE_TIMEOUT_MS
                 doOutput = true
             }
             connection.outputStream.use { os -> os.write(ByteArray(0)) }
             val code = connection.responseCode
             connection.disconnect()
             pingFailures = 0
+            lastPingFailureLogMs = 0L
             code in 200..499
         } catch (e: Exception) {
             pingFailures += 1
@@ -472,9 +534,11 @@ object LukerRuntimeManager {
                 Log.w(TAG, "Node process is not running while server is unreachable. Resetting start state.")
                 started.set(false)
             }
-            if (pingFailures % 30 == 0) {
+            val now = System.currentTimeMillis()
+            if (now - lastPingFailureLogMs >= PING_FAILURE_LOG_INTERVAL_MS) {
                 val detail = e.message ?: e.javaClass.simpleName
                 Log.w(TAG, "Server not ready after $pingFailures probes: $detail, nodeRunning=${isNodeProcessRunning()}")
+                lastPingFailureLogMs = now
             }
             false
         }
@@ -515,6 +579,16 @@ object LukerRuntimeManager {
                 sb.append("marker=").append(marker.readText()).append('\n')
             }
         }
+        val nodeArtifacts = listNodeDiagnosticArtifacts(context)
+        if (nodeArtifacts.isNotEmpty()) {
+            sb.append("node diagnostic artifacts (newest first):\n")
+            for (file in nodeArtifacts) {
+                sb.append("  ").append(file.name)
+                    .append(" (").append(file.length()).append(" bytes)")
+                    .append(" @ ").append(file.absolutePath)
+                    .append('\n')
+            }
+        }
         if (logFile.exists()) {
             sb.append("bootstrap.log tail:\n")
             sb.append(readTail(logFile, maxTailChars))
@@ -522,6 +596,36 @@ object LukerRuntimeManager {
             sb.append("bootstrap.log tail: <missing>")
         }
         return sb.toString()
+    }
+
+    /**
+     * Returns Node-side diagnostic artifacts that landed in the runtime root:
+     * `report.*.json` written by `--report-on-fatalerror` (V8 OOM, fatal
+     * errors, uncaught exceptions) and `*.heapsnapshot` written by
+     * `--heapsnapshot-near-heap-limit`. Newest mtime first, so callers can
+     * surface the most recent crash first without rescanning.
+     */
+    fun listNodeDiagnosticArtifacts(context: Context): List<File> {
+        val dir = runtimeDir ?: File(context.filesDir, RUNTIME_DIR_NAME)
+        if (!dir.isDirectory) {
+            return emptyList()
+        }
+        return runCatching {
+            dir.listFiles { f ->
+                if (!f.isFile) return@listFiles false
+                val n = f.name
+                (n.startsWith("report.") && n.endsWith(".json")) || n.endsWith(".heapsnapshot")
+            }?.sortedByDescending { it.lastModified() } ?: emptyList()
+        }.getOrElse { emptyList() }
+    }
+
+    fun bootstrapLogFile(context: Context): File {
+        val dir = runtimeDir ?: File(context.filesDir, RUNTIME_DIR_NAME)
+        return File(dir, BOOTSTRAP_LOG_FILE)
+    }
+
+    fun dataRootFor(context: Context): File {
+        return dataRootDir ?: getPreferredDataRoot(context)
     }
 
     private fun readTail(file: File, maxChars: Int): String {

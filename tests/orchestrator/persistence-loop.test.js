@@ -5,7 +5,7 @@
  *
  *   - default field values (mode / system_prompt / tool flags / max_rounds /
  *     wall_clock_budget_ms / capsule_inject)
- *   - max_rounds clamped to [1, 50]
+ *   - max_rounds floored at 1 (no upper bound)
  *   - wall_clock_budget_ms floored at 10000ms
  *   - tools.finalize forced to true even if input passes false
  *   - mode field forced to 'loop' regardless of input
@@ -46,23 +46,31 @@ describe('sanitizeLoopProfile defaults', () => {
         expect(out.tools.chat.search).toBe(true);
         expect(out.tools.lorebook.search).toBe(true);
         expect(out.tools.lorebook.get).toBe(true);
-        expect(out.tools.memory.list_candidates).toBe(true);
-        expect(out.tools.memory.edge_summary).toBe(true);
-        expect(out.tools.memory.node_brief).toBe(true);
-        expect(out.tools.memory.expand_seeds).toBe(true);
-        expect(out.tools.memory.keyword_search).toBe(true);
-        expect(out.tools.memory.vector_search).toBe(true);
-        expect(out.tools.memory.find_by_name).toBe(true);
-        expect(out.tools.memory.compaction_candidates).toBe(true);
-        expect(out.tools.memory.node_create).toBe(true);
-        expect(out.tools.memory.node_edit).toBe(true);
-        expect(out.tools.memory.node_delete).toBe(true);
-        expect(out.tools.memory.link_upsert).toBe(true);
-        expect(out.tools.memory.link_delete).toBe(true);
-        expect(out.tools.memory.compact_nodes).toBe(true);
-        expect(out.tools.memory.schema).toBe(true);
+        // memory + search tools live in Layer-2 now; the loop profile
+        // defaults pre-populate tools.custom with each verb's flag so
+        // first-run users get the same enabled set as before.
+        expect(out.tools.memory).toBeUndefined();
+        expect(out.tools.search).toBeUndefined();
+        expect(out.tools.custom.memory_list_candidates).toBe(true);
+        expect(out.tools.custom.memory_edge_summary).toBe(true);
+        expect(out.tools.custom.memory_node_brief).toBe(true);
+        expect(out.tools.custom.memory_expand_seeds).toBe(true);
+        expect(out.tools.custom.memory_keyword_search).toBe(true);
+        expect(out.tools.custom.memory_vector_search).toBe(true);
+        expect(out.tools.custom.memory_find_by_name).toBe(true);
+        expect(out.tools.custom.memory_compaction_candidates).toBe(true);
+        expect(out.tools.custom.memory_node_create).toBe(true);
+        expect(out.tools.custom.memory_node_edit).toBe(true);
+        expect(out.tools.custom.memory_node_delete).toBe(true);
+        expect(out.tools.custom.memory_link_upsert).toBe(true);
+        expect(out.tools.custom.memory_link_delete).toBe(true);
+        expect(out.tools.custom.memory_compact_nodes).toBe(true);
+        expect(out.tools.custom.memory_schema).toBe(true);
+        // search-tools also live in tools.custom.
+        expect(out.tools.custom.search_search).toBe(true);
+        expect(out.tools.custom.search_visit).toBe(true);
         expect(out.tools.finalize).toBe(true);
-        expect(out.max_rounds).toBe(20);
+        expect(out.max_rounds).toBe(40);
         expect(out.wall_clock_budget_ms).toBe(300000);
         expect(out.capsule_inject).toMatchObject({
             position: 'atDepth',
@@ -76,7 +84,7 @@ describe('sanitizeLoopProfile defaults', () => {
         const fromNull = sanitizeLoopProfile(null);
         const fromUndefined = sanitizeLoopProfile(undefined);
         expect(fromNull.mode).toBe(ORCH_EXECUTION_MODE_LOOP);
-        expect(fromNull.max_rounds).toBe(20);
+        expect(fromNull.max_rounds).toBe(40);
         expect(fromUndefined.mode).toBe(ORCH_EXECUTION_MODE_LOOP);
         expect(fromUndefined.tools.finalize).toBe(true);
     });
@@ -121,21 +129,20 @@ describe('sanitizeLoopProfile mode coercion', () => {
     });
 });
 
-describe('sanitizeLoopProfile max_rounds clamping', () => {
+describe('sanitizeLoopProfile max_rounds', () => {
     test('clamps zero / negative input to the floor (1)', () => {
         expect(sanitizeLoopProfile({ max_rounds: 0 }).max_rounds).toBe(1);
         expect(sanitizeLoopProfile({ max_rounds: -50 }).max_rounds).toBe(1);
     });
 
-    test('clamps oversized input to the hard cap (50)', () => {
-        expect(sanitizeLoopProfile({ max_rounds: 999 }).max_rounds).toBe(50);
-        expect(sanitizeLoopProfile({ max_rounds: 51 }).max_rounds).toBe(50);
+    test('preserves arbitrarily large positive values (no upper bound)', () => {
+        expect(sanitizeLoopProfile({ max_rounds: 999 }).max_rounds).toBe(999);
+        expect(sanitizeLoopProfile({ max_rounds: 99999 }).max_rounds).toBe(99999);
     });
 
-    test('passes valid in-range values through unchanged', () => {
+    test('passes valid values through unchanged', () => {
         expect(sanitizeLoopProfile({ max_rounds: 25 }).max_rounds).toBe(25);
         expect(sanitizeLoopProfile({ max_rounds: 1 }).max_rounds).toBe(1);
-        expect(sanitizeLoopProfile({ max_rounds: 50 }).max_rounds).toBe(50);
     });
 
     test('floors fractional values', () => {
@@ -143,9 +150,9 @@ describe('sanitizeLoopProfile max_rounds clamping', () => {
     });
 
     test('falls back to default on non-numeric / NaN input', () => {
-        expect(sanitizeLoopProfile({ max_rounds: 'lots' }).max_rounds).toBe(20);
-        expect(sanitizeLoopProfile({ max_rounds: NaN }).max_rounds).toBe(20);
-        expect(sanitizeLoopProfile({ max_rounds: null }).max_rounds).toBe(20);
+        expect(sanitizeLoopProfile({ max_rounds: 'lots' }).max_rounds).toBe(40);
+        expect(sanitizeLoopProfile({ max_rounds: NaN }).max_rounds).toBe(40);
+        expect(sanitizeLoopProfile({ max_rounds: null }).max_rounds).toBe(40);
     });
 });
 
@@ -203,21 +210,23 @@ describe('sanitizeLoopProfile tools handling', () => {
         expect(out.tools.chat.search).toBe(false);
         expect(out.tools.lorebook.search).toBe(false);
         expect(out.tools.lorebook.get).toBe(false);
-        expect(out.tools.memory.list_candidates).toBe(false);
-        expect(out.tools.memory.edge_summary).toBe(false);
-        expect(out.tools.memory.node_brief).toBe(false);
-        expect(out.tools.memory.expand_seeds).toBe(false);
-        expect(out.tools.memory.keyword_search).toBe(false);
-        expect(out.tools.memory.vector_search).toBe(false);
-        expect(out.tools.memory.find_by_name).toBe(false);
-        expect(out.tools.memory.compaction_candidates).toBe(false);
-        expect(out.tools.memory.node_create).toBe(false);
-        expect(out.tools.memory.node_edit).toBe(false);
-        expect(out.tools.memory.node_delete).toBe(false);
-        expect(out.tools.memory.link_upsert).toBe(false);
-        expect(out.tools.memory.link_delete).toBe(false);
-        expect(out.tools.memory.compact_nodes).toBe(false);
-        expect(out.tools.memory.schema).toBe(false);
+        // memory.* legacy flags translate into custom.memory_<verb>.
+        expect(out.tools.memory).toBeUndefined();
+        expect(out.tools.custom.memory_list_candidates).toBe(false);
+        expect(out.tools.custom.memory_edge_summary).toBe(false);
+        expect(out.tools.custom.memory_node_brief).toBe(false);
+        expect(out.tools.custom.memory_expand_seeds).toBe(false);
+        expect(out.tools.custom.memory_keyword_search).toBe(false);
+        expect(out.tools.custom.memory_vector_search).toBe(false);
+        expect(out.tools.custom.memory_find_by_name).toBe(false);
+        expect(out.tools.custom.memory_compaction_candidates).toBe(false);
+        expect(out.tools.custom.memory_node_create).toBe(false);
+        expect(out.tools.custom.memory_node_edit).toBe(false);
+        expect(out.tools.custom.memory_node_delete).toBe(false);
+        expect(out.tools.custom.memory_link_upsert).toBe(false);
+        expect(out.tools.custom.memory_link_delete).toBe(false);
+        expect(out.tools.custom.memory_compact_nodes).toBe(false);
+        expect(out.tools.custom.memory_schema).toBe(false);
         // finalize remains forced on
         expect(out.tools.finalize).toBe(true);
     });
@@ -232,21 +241,28 @@ describe('sanitizeLoopProfile tools handling', () => {
         expect(out.tools.note.close).toBe(true);
         expect(out.tools.lorebook.search).toBe(true);
         expect(out.tools.lorebook.get).toBe(true);
-        expect(out.tools.memory.list_candidates).toBe(true);
-        expect(out.tools.memory.edge_summary).toBe(true);
-        expect(out.tools.memory.node_brief).toBe(true);
-        expect(out.tools.memory.expand_seeds).toBe(true);
-        expect(out.tools.memory.keyword_search).toBe(true);
-        expect(out.tools.memory.vector_search).toBe(true);
-        expect(out.tools.memory.find_by_name).toBe(true);
-        expect(out.tools.memory.compaction_candidates).toBe(true);
-        expect(out.tools.memory.node_create).toBe(true);
-        expect(out.tools.memory.node_edit).toBe(true);
-        expect(out.tools.memory.node_delete).toBe(true);
-        expect(out.tools.memory.link_upsert).toBe(true);
-        expect(out.tools.memory.link_delete).toBe(true);
-        expect(out.tools.memory.compact_nodes).toBe(true);
-        expect(out.tools.memory.schema).toBe(true);
+        // memory lives in tools.custom now; LOOP_PROFILE_DEFAULTS
+        // pre-populates each verb so the first-run enabled set is unchanged.
+        expect(out.tools.custom.memory_list_candidates).toBe(true);
+        expect(out.tools.custom.memory_edge_summary).toBe(true);
+        expect(out.tools.custom.memory_node_brief).toBe(true);
+        expect(out.tools.custom.memory_expand_seeds).toBe(true);
+        expect(out.tools.custom.memory_keyword_search).toBe(true);
+        expect(out.tools.custom.memory_vector_search).toBe(true);
+        expect(out.tools.custom.memory_find_by_name).toBe(true);
+        expect(out.tools.custom.memory_compaction_candidates).toBe(true);
+        expect(out.tools.custom.memory_node_create).toBe(true);
+        expect(out.tools.custom.memory_node_edit).toBe(true);
+        expect(out.tools.custom.memory_node_delete).toBe(true);
+        expect(out.tools.custom.memory_link_upsert).toBe(true);
+        expect(out.tools.custom.memory_link_delete).toBe(true);
+        expect(out.tools.custom.memory_compact_nodes).toBe(true);
+        expect(out.tools.custom.memory_schema).toBe(true);
+        // search-tools also live in tools.custom; LOOP_PROFILE_DEFAULTS
+        // pre-populates both verbs on, neither lives under tools.search.
+        expect(out.tools.search).toBeUndefined();
+        expect(out.tools.custom.search_search).toBe(true);
+        expect(out.tools.custom.search_visit).toBe(true);
     });
 });
 

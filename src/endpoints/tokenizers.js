@@ -258,11 +258,11 @@ const spp_gemma = new SentencePieceTokenizer('src/tokenizers/gemma.model');
 const spp_jamba = new SentencePieceTokenizer('src/tokenizers/jamba.model');
 const claude_tokenizer = new WebTokenizer('src/tokenizers/claude.json');
 const llama3_tokenizer = new WebTokenizer('src/tokenizers/llama3.json');
-const commandRTokenizer = new WebTokenizer('https://github.com/SillyTavern/SillyTavern-Tokenizers/raw/main/command-r.json.gz', 'src/tokenizers/llama3.json');
-const commandATokenizer = new WebTokenizer('https://github.com/SillyTavern/SillyTavern-Tokenizers/raw/main/command-a.json.gz', 'src/tokenizers/llama3.json');
-const qwen2Tokenizer = new WebTokenizer('https://github.com/SillyTavern/SillyTavern-Tokenizers/raw/main/qwen2.json.gz', 'src/tokenizers/llama3.json');
-const nemoTokenizer = new WebTokenizer('https://github.com/SillyTavern/SillyTavern-Tokenizers/raw/main/nemo.json.gz', 'src/tokenizers/llama3.json');
-const deepseekTokenizer = new WebTokenizer('https://github.com/SillyTavern/SillyTavern-Tokenizers/raw/main/deepseek.json.gz', 'src/tokenizers/llama3.json');
+const commandRTokenizer = new WebTokenizer('src/tokenizers/command-r.json', 'src/tokenizers/llama3.json');
+const commandATokenizer = new WebTokenizer('src/tokenizers/command-a.json', 'src/tokenizers/llama3.json');
+const qwen2Tokenizer = new WebTokenizer('src/tokenizers/qwen2.json', 'src/tokenizers/llama3.json');
+const nemoTokenizer = new WebTokenizer('src/tokenizers/nemo.json', 'src/tokenizers/llama3.json');
+const deepseekTokenizer = new WebTokenizer('src/tokenizers/deepseek.json', 'src/tokenizers/llama3.json');
 
 export const sentencepieceTokenizers = [
     'llama',
@@ -294,16 +294,16 @@ export function getSentencepiceTokenizer(model) {
         return spp_llama;
     }
 
+    if (model.includes('nerdstash_v2')) {
+        return spp_nerd_v2;
+    }
+
     if (model.includes('nerdstash')) {
         return spp_nerd;
     }
 
     if (model.includes('mistral')) {
         return spp_mistral;
-    }
-
-    if (model.includes('nerdstash_v2')) {
-        return spp_nerd_v2;
     }
 
     if (model.includes('yi')) {
@@ -439,6 +439,7 @@ function getWebTokenizersChunks(tokenizer, ids) {
  * @returns {string} Tokenizer model to use
  */
 export function getTokenizerModel(requestModel) {
+    // PAIRED with public/scripts/client-tokenizers/normalize-model.js — edit both together.
     if (requestModel === 'o1' || requestModel.includes('o1-preview') || requestModel.includes('o1-mini') || requestModel.includes('o3-mini')) {
         return 'o1';
     }
@@ -473,6 +474,18 @@ export function getTokenizerModel(requestModel) {
 
     if (TEXT_COMPLETION_MODELS.includes(requestModel)) {
         return requestModel;
+    }
+
+    if (requestModel.includes('gpt2')) {
+        return 'gpt2';
+    }
+
+    if (requestModel.includes('nerdstash_v2')) {
+        return 'nerdstash_v2';
+    }
+
+    if (requestModel.includes('nerdstash')) {
+        return 'nerdstash';
     }
 
     if (requestModel.includes('claude')) {

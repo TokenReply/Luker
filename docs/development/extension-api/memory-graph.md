@@ -84,6 +84,118 @@ For full signatures of each method, see the **Read API** and **Write API** secti
 
 `getMemoryGraphReadApi(store, context)` and `getMemoryGraphWriteApi(store, context)` remain exported for internal callers that already hold a store reference (e.g. the native `chooseRecallRoute` pipeline). Third-party extensions should prefer `openSession` — the session facade handles store loading, fresh-chat fallback, and registration through Luker's standard extension api in one place.
 
+## Per-character override accessors
+
+Alongside `openSession`, the `'memory-graph'` extension api publishes six accessors that other plugins can use to read or persist a character-bound override on the active card. The same surface backs CardApp's `ctx.getMemoryGraphSchema` / `setMemoryGraphSchema` / `setMemoryGraphAdvanced` and the CardApp Studio tools `character_get_memory_graph` / `character_update_memory_graph_schema` / `character_update_memory_graph_advanced`.
+
+```js
+const mg = ctx.getExtensionApi('memory-graph');
+if (!mg) { /* memory-graph not installed */ return; }
+
+const schemaInfo = mg.getSchemaScopeInfo(ctx);
+const advancedInfo = mg.getAdvancedScopeInfo(ctx);
+
+await mg.persistCharacterSchemaOverride(ctx, avatar, schema);
+await mg.removeCharacterSchemaOverride(ctx, avatar);
+
+await mg.persistCharacterAdvancedOverride(ctx, avatar, advancedSettings);
+await mg.removeCharacterAdvancedOverride(ctx, avatar);
+```
+
+| Method | Returns | Purpose |
+| --- | --- | --- |
+| `getSchemaScopeInfo(ctx, settings?)` | `{ avatar, hasAvatar, characterName, hasOverride, scope, schema }` | Resolve the effective node-type schema for the active card, with a `scope` flag distinguishing `'character'` override vs `'global'` fallback. |
+| `getAdvancedScopeInfo(ctx, settings?)` | `{ avatar, hasAvatar, characterName, hasOverride, scope, settings }` | Same shape, but for the advanced settings (recall layout, compression knobs, etc.). |
+| `persistCharacterSchemaOverride(ctx, avatar, schema)` | `Promise<boolean>` | Write `schema` as the per-character override on `avatar`. Sanitized through `normalizeNodeTypeSchema` first. |
+| `removeCharacterSchemaOverride(ctx, avatar)` | `Promise<boolean>` | Delete the schema override and fall back to the global schema. |
+| `persistCharacterAdvancedOverride(ctx, avatar, advanced)` | `Promise<boolean>` | Write `advanced` as the per-character advanced-settings override. Sanitized through `normalizeAdvancedSettings`. |
+| `removeCharacterAdvancedOverride(ctx, avatar)` | `Promise<boolean>` | Delete the advanced override and fall back to the global advanced settings. |
+
+These accessors only touch the character card (`character.data.extensions.memory_graph.{schemaOverride,advancedOverride}`); they never mutate the global memory-graph settings.
+
+## Lookup API
+
+Alongside `openSession` and the override accessors, the `'memory-graph'` extension api publishes a set of lookup methods for read-only, frozen access to nodes / edges of the active chat's store. The intended consumers are external frontends (e.g. inline message UIs, sidebar viewers) and any extension that wants targeted node/edge access without opening a full session.
+
+All returns follow the same `NodeView` / `EdgeView` freeze contract as `openSession`'s read surface — caller never sees a mutable store reference.
+
+```js
+const mg = ctx.getExtensionApi('memory-graph');
+if (!mg) { /* memory-graph not installed */ return; }
+
+const node = await mg.getNodeById(ctx, 'n_42');
+const nodes = await mg.getNodesByIds(ctx, ['n_42', 'n_43']);
+
+const event = await mg.findEventBySeq(ctx, 17);
+const bundle = await mg.findEventBundleBySeq(ctx, 17);
+// bundle = { event, location: NodeView|null, characters: NodeView[] }
+
+const seq = mg.getAssistantSeqForMessageIndex(ctx, messageIndex);
+const injection = mg.getCurrentInjection(ctx);
+const projection = await mg.getLastRecallProjection(ctx);
+```
+
+| Method | Returns | Purpose |
+| --- | --- | --- |
+| `getNodeById(ctx, id)` | `Promise<NodeView \| null>` | Resolve a single node by id. |
+| `getNodesByIds(ctx, ids)` | `Promise<Array<NodeView \| null>>` | Batch resolve; result is aligned to input order, `null` entries mark missing / invalid ids. |
+| `findEventBySeq(ctx, seq)` | `Promise<NodeView \| null>` | Find the non-archived `event` node whose `floorRange` covers `seq`. Highest `seqTo` wins on overlap. |
+| `findEventBundleBySeq(ctx, seq)` | `Promise<{ event: NodeView, location: NodeView \| null, characters: NodeView[] } \| null>` | Same lookup as `findEventBySeq`, plus the `location_state` linked via `occurred_at` and the `character_sheet` nodes linked via `involved_in`. |
+| `getAssistantSeqForMessageIndex(ctx, messageIndex)` | `number \| null` | Translate a chat message index into the 1-based count of extractable assistant messages up to and including that index. `null` when no extractable assistant message exists at/before `messageIndex`. |
+| `getCurrentInjection(ctx)` | `InjectionState \| null` | Defensive copy of the current main-flow injection state. See [InjectionState](#injectionstate). |
+| `getLastRecallProjection(ctx)` | `Promise<LastRecallProjection \| null>` | Frozen snapshot of the actual `corePacket` + `focusPacket` text injected during the previous recall pass. See [LastRecallProjection](#lastrecallprojection). |
+
+Each lookup opens a short-lived read-api factory against the active store. Callers that issue many lookups in a row should batch through `openSession()` instead — it lets one factory serve every read.
+
+### Reading the last recall projection
+
+`getLastRecallProjection(ctx)` returns the same data the "View Last Injection" UI button visualises — the exact text memory-graph handed to the main chat's prompt during the previous recall pass. Useful for third-party extensions that want to reuse the same memory context (e.g. an inline-illustration generator that wants the image-prompt LLM to see the same world state the main LLM saw).
+
+```js
+const mg = ctx.getExtensionApi('memory-graph');
+const projection = await mg?.getLastRecallProjection?.(ctx);
+if (projection) {
+    // projection.blocks.corePacket  — always-inject text (persistent memory)
+    // projection.blocks.focusPacket — recall-selected text (markdown tables)
+    // projection.at                 — ms timestamp when recall settled
+}
+```
+
+Returns `null` when the runtime store cannot be loaded or no recall has run for the current chat yet. The returned object is a frozen defensive copy; the two `blocks` fields are always strings (empty string when the packet was blank), never `undefined`.
+
+## Change subscriptions
+
+The `'memory-graph'` extension api also publishes two observer hooks for callers that want to react to store / injection changes without polling.
+
+```js
+const mg = ctx.getExtensionApi('memory-graph');
+if (!mg) return;
+
+const offCommit = mg.onStoreCommit(({ chatKey }) => {
+    // Store committed — re-query through the Lookup API for fresh data.
+    // Note: the raw store reference is not exposed.
+});
+
+const offInjection = mg.onInjectionChanged(state => {
+    console.log('injection settled', state.alwaysInjectIds.size, state.recallSelectedIds.size);
+});
+
+// Later:
+offCommit();
+offInjection();
+// Or use the symmetric remover:
+mg.offStoreCommit(callback);
+```
+
+| Method | Callback payload | Purpose |
+| --- | --- | --- |
+| `onStoreCommit(cb)` | `{ chatKey: string }` | Fires after a session-write or recall replay commit lands. Returns an idempotent unsubscribe. |
+| `offStoreCommit(cb)` | — | Symmetric remove for `onStoreCommit`. Returns `boolean`. |
+| `onInjectionChanged(cb)` | [`InjectionState`](#injectionstate) | Fires when the main-flow recall pipeline settles on a new injection decision. Returns an idempotent unsubscribe. |
+
+Listener errors are caught and logged; one bad subscriber cannot block the others.
+
+
 ## Overview
 
 The memory-graph extension drives Luker's long-term recall by feeding a curated pool of nodes (`character_sheet`, `event`, `relationship`, ...) plus a per-node `edge_summary` to a "route" LLM that picks which memories to inject into the next turn. The native pipeline (`chooseRecallRoute` / `collectRootCandidates` in `main.js`) constructs that LLM input from internal helpers — `buildProjectedEdges`, `getNearestVisibleAncestorId`, `formatNodeBrief`, etc.
@@ -198,6 +310,20 @@ interface InjectionState {
 ```
 
 The injection-side observation surface. `alwaysInjectIds` are nodes pinned by their type's `alwaysInject` flag. `recallSelectedIds` are nodes the route LLM picked for the last turn. `visibleIds` is the candidate pool the route LLM saw — *empty until the recall pipeline has run at least once*.
+
+### LastRecallProjection
+
+```ts
+interface LastRecallProjection {
+    at: number;                     // ms since epoch when recall settled
+    blocks: {
+        corePacket: string;         // always-inject text (persistent memory)
+        focusPacket: string;        // recall-selected text (markdown tables)
+    };
+}
+```
+
+The pre-rendered text memory-graph actually injected into the main chat's prompt during the previous recall pass. `corePacket` carries always-inject nodes; `focusPacket` carries recall-selected nodes as markdown tables. Both strings are always present (empty string when the packet was blank). Retrieved via [`getLastRecallProjection`](#reading-the-last-recall-projection).
 
 ### SchemaSpecView
 
@@ -948,3 +1074,4 @@ if (groups.length > 0) {
 - Native recall path: `public/scripts/extensions/memory-graph/main.js` (`chooseRecallRoute`, `collectRootCandidates`, `expandRouteCandidates`)
 - Companion: the orchestrator opens a session via `getExtensionApi('memory-graph').openSession(context)` and stashes the resulting session on `__memoryGraphSession` for its `memory_*` loop tools — see [Director runtime](/features/orchestrator/director).
 - Related extension API: [Plugin Integration](/development/extension-api/plugin-integration) for the broader extension API registry that publishes `'memory-graph'` alongside other extension entry points.
+- To register custom orchestration tools (memory-graph itself does this for its read and write tools), see [Orchestrator Tools API](./orchestrator-tools.md).

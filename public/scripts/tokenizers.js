@@ -7,6 +7,8 @@ import { getStringHash } from './utils.js';
 import { kai_flags, kai_settings } from './kai-settings.js';
 import { textgen_types, textgenerationwebui_settings as textgen_settings, getTextGenServer, getTextGenModel } from './textgen-settings.js';
 import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, openRouterModels } from './textgen-models.js';
+import { clientCountTokens, hasClientTokenizer } from './client-tokenizers/index.js';
+import { t } from './i18n.js';
 export { BYTES_PER_TOKEN as CHARACTERS_PER_TOKEN_RATIO };
 
 export const BYTES_PER_TOKEN = 3.35;
@@ -35,6 +37,36 @@ export const tokenizers = {
     DEEPSEEK: 18,
     COMMAND_A: 19,
     BEST_MATCH: 99,
+};
+
+/** Tokenizer setting targets used by the UI, slash commands, and extensions. */
+export const tokenizer_settings = {
+    COUNTING: 'counting',
+    ENCODING: 'encoding',
+    BOTH: 'both',
+};
+
+const TOKENIZER_SELECTORS = {
+    [tokenizer_settings.COUNTING]: '#tokenizer',
+    [tokenizer_settings.ENCODING]: '#encoding_tokenizer',
+};
+
+const TOKENIZER_MODELS = {
+    [tokenizers.GPT2]: 'gpt2',
+    [tokenizers.LLAMA]: 'llama',
+    [tokenizers.NERD]: 'nerdstash',
+    [tokenizers.NERD2]: 'nerdstash_v2',
+    [tokenizers.MISTRAL]: 'mistral',
+    [tokenizers.YI]: 'yi',
+    [tokenizers.CLAUDE]: 'claude',
+    [tokenizers.LLAMA3]: 'llama3',
+    [tokenizers.GEMMA]: 'gemma',
+    [tokenizers.JAMBA]: 'jamba',
+    [tokenizers.QWEN2]: 'qwen2',
+    [tokenizers.COMMAND_R]: 'command-r',
+    [tokenizers.COMMAND_A]: 'command-a',
+    [tokenizers.NEMO]: 'nemo',
+    [tokenizers.DEEPSEEK]: 'deepseek',
 };
 
 // A list of local tokenizers that support encoding and decoding token ids.
@@ -250,36 +282,105 @@ export function getAvailableTokenizers() {
 }
 
 /**
+ * Copies the legacy counting selector options into the encoding selector.
+ * The legacy selector remains the source of truth for extension compatibility.
+ */
+export function initTokenizerSelects() {
+    const encodingSelect = $(TOKENIZER_SELECTORS[tokenizer_settings.ENCODING]);
+    const selected = encodingSelect.val();
+    encodingSelect.empty().append($(TOKENIZER_SELECTORS[tokenizer_settings.COUNTING]).find('option').clone());
+    if (selected !== null) {
+        encodingSelect.val(selected);
+    }
+}
+
+/**
+ * Checks whether a tokenizer is available in the settings UI.
+ * @param {number} tokenizerType Tokenizer type.
+ * @returns {boolean} Whether the tokenizer can be selected.
+ */
+export function isSelectableTokenizer(tokenizerType) {
+    return getAvailableTokenizers().some(tokenizer => tokenizer.tokenizerId === tokenizerType);
+}
+
+/**
+ * Gets a tokenizer setting value.
+ * @param {string} target Tokenizer setting target.
+ * @returns {number} Selected tokenizer type.
+ */
+function getTokenizerSetting(target) {
+    const tokenizerType = target === tokenizer_settings.ENCODING
+        ? power_user.encoding_tokenizer
+        : power_user.counting_tokenizer;
+    return typeof tokenizerType === 'number' ? tokenizerType : tokenizers.BEST_MATCH;
+}
+
+/**
+ * Gets the counting tokenizer setting.
+ * @returns {number} Selected tokenizer type.
+ */
+export function getCountingTokenizerType() {
+    return getTokenizerSetting(tokenizer_settings.COUNTING);
+}
+
+/**
+ * Gets the encoding tokenizer setting.
+ * @returns {number} Selected tokenizer type.
+ */
+export function getEncodingTokenizerType() {
+    return getTokenizerSetting(tokenizer_settings.ENCODING);
+}
+
+/**
  * Selects tokenizer if not already selected.
  * @param {number} tokenizerId Tokenizer ID.
+ * @param {object} [options] Selection options.
+ * @param {string} [options.target] Setting to update.
  */
-export function selectTokenizer(tokenizerId) {
-    if (tokenizerId !== power_user.tokenizer) {
-        const tokenizer = getAvailableTokenizers().find(tokenizer => tokenizer.tokenizerId === tokenizerId);
-        if (!tokenizer) {
-            console.warn('Failed to find tokenizer with id', tokenizerId);
-            return;
-        }
-        $('#tokenizer').val(tokenizer.tokenizerId).trigger('change');
-        toastr.info(`Tokenizer: "${tokenizer.tokenizerName}" selected`);
+export function selectTokenizer(tokenizerId, { target = tokenizer_settings.BOTH } = {}) {
+    const tokenizer = getAvailableTokenizers().find(tokenizer => tokenizer.tokenizerId === tokenizerId);
+    if (!tokenizer) {
+        console.warn('Failed to find tokenizer with id', tokenizerId);
+        return;
     }
+    if (!Object.values(tokenizer_settings).includes(target)) {
+        console.warn('Failed to select tokenizer for unknown target', target);
+        return;
+    }
+
+    const targets = target === tokenizer_settings.BOTH
+        ? [tokenizer_settings.COUNTING, tokenizer_settings.ENCODING]
+        : [target];
+    for (const tokenizerTarget of targets) {
+        if (tokenizerId !== getTokenizerSetting(tokenizerTarget)) {
+            $(TOKENIZER_SELECTORS[tokenizerTarget]).val(tokenizerId).trigger('change');
+        }
+    }
+
+    const targetName = target === tokenizer_settings.BOTH
+        ? t`Tokenizer`
+        : target === tokenizer_settings.COUNTING ? t`Counting Tokenizer` : t`Encoding Tokenizer`;
+    toastr.info(`${targetName}: "${tokenizer.tokenizerName}" selected`);
 }
 
 /**
  * Gets the friendly name of the current tokenizer.
  * @param {string} forApi API to get the tokenizer for. Defaults to the main API.
+ * @param {object} [options] Lookup options.
+ * @param {string} [options.target] Setting to describe.
  * @returns {Tokenizer} Tokenizer info
  */
-export function getFriendlyTokenizerName(forApi) {
+export function getFriendlyTokenizerName(forApi, { target = tokenizer_settings.COUNTING } = {}) {
     if (!forApi) {
         forApi = main_api;
     }
 
-    const tokenizerOption = $('#tokenizer').find(':selected');
-    let tokenizerId = Number(tokenizerOption.val());
-    let tokenizerName = tokenizerOption.text();
+    const selectedTokenizerType = getTokenizerSetting(target);
+    const tokenizerOption = getAvailableTokenizers().find(tokenizer => tokenizer.tokenizerId === selectedTokenizerType);
+    let tokenizerId = selectedTokenizerType;
+    let tokenizerName = tokenizerOption?.tokenizerName ?? '';
 
-    if (forApi !== 'openai' && tokenizerId === tokenizers.BEST_MATCH) {
+    if (tokenizerId === tokenizers.BEST_MATCH) {
         tokenizerId = getTokenizerBestMatch(forApi);
 
         switch (tokenizerId) {
@@ -290,20 +391,20 @@ export function getFriendlyTokenizerName(forApi) {
                 tokenizerName = 'API (Text Completion)';
                 break;
             default:
-                tokenizerName = $(`#tokenizer option[value="${tokenizerId}"]`).text();
+                tokenizerName = getAvailableTokenizers().find(tokenizer => tokenizer.tokenizerId === tokenizerId)?.tokenizerName ?? '';
                 break;
         }
     }
 
-    tokenizerName = forApi == 'openai'
+    tokenizerName = forApi == 'openai' && selectedTokenizerType === tokenizers.BEST_MATCH
         ? getTokenizerModel()
         : tokenizerName;
 
-    tokenizerId = forApi == 'openai'
+    tokenizerId = forApi == 'openai' && selectedTokenizerType === tokenizers.BEST_MATCH
         ? tokenizers.OPENAI
         : tokenizerId;
 
-    const tokenizerKey = Object.entries(tokenizers).find(([_, value]) => value === tokenizerId)[0].toLocaleLowerCase();
+    const tokenizerKey = Object.entries(tokenizers).find(([_, value]) => value === tokenizerId)?.[0]?.toLocaleLowerCase() ?? '';
 
     return { tokenizerName, tokenizerKey, tokenizerId };
 }
@@ -408,6 +509,27 @@ function currentRemoteTokenizerAPI() {
 }
 
 /**
+ * Resolves Best Match to a concrete tokenizer type.
+ * @param {number} tokenizerType Selected tokenizer type.
+ * @param {string} [forApi] API used for Best Match resolution.
+ * @returns {number} Concrete tokenizer type.
+ */
+function resolveTokenizerType(tokenizerType, forApi = main_api) {
+    return tokenizerType === tokenizers.BEST_MATCH ? getTokenizerBestMatch(forApi) : tokenizerType;
+}
+
+/**
+ * Gets the model-specific cache suffix used by remote tokenizers.
+ * @param {number} tokenizerType Tokenizer type.
+ * @returns {string} Cache suffix.
+ */
+function getTokenizerModelHash(tokenizerType) {
+    return tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI
+        ? getStringHash(getTextGenModel() || online_status).toString()
+        : '';
+}
+
+/**
  * Calls the underlying tokenizer model to the token count for a string.
  * @param {number} type Tokenizer type.
  * @param {string} str String to tokenize.
@@ -441,6 +563,25 @@ function callTokenizer(type, str) {
  * @param {string} str String to tokenize.
  * @returns {Promise<number>} Token count.
  */
+// Maps the local tokenizer enum to model names used by client-tokenizers/index.js.
+// Covers all enum values whose tokenization is implemented client-side.
+const TOKENIZER_TYPE_TO_CLIENT_MODEL = {
+    [tokenizers.LLAMA3]: 'llama3',
+    [tokenizers.CLAUDE]: 'claude',
+    [tokenizers.QWEN2]: 'qwen2',
+    [tokenizers.COMMAND_R]: 'command-r',
+    [tokenizers.COMMAND_A]: 'command-a',
+    [tokenizers.NEMO]: 'nemo',
+    [tokenizers.DEEPSEEK]: 'deepseek',
+    [tokenizers.LLAMA]: 'llama',
+    [tokenizers.MISTRAL]: 'mistral',
+    [tokenizers.YI]: 'yi',
+    [tokenizers.GEMMA]: 'gemma',
+    [tokenizers.JAMBA]: 'jamba',
+    [tokenizers.NERD]: 'nerdstash',
+    [tokenizers.NERD2]: 'nerdstash_v2',
+};
+
 function callTokenizerAsync(type, str) {
     return new Promise(resolve => {
         if (type === tokenizers.NONE) {
@@ -451,23 +592,39 @@ function callTokenizerAsync(type, str) {
             return resolve(guesstimate(str));
         }
 
-        switch (type) {
-            case tokenizers.API_CURRENT:
-                return callTokenizerAsync(currentRemoteTokenizerAPI(), str).then(resolve);
-            case tokenizers.API_KOBOLD:
-                return countTokensFromKoboldAPI(str, resolve);
-            case tokenizers.API_TEXTGENERATIONWEBUI:
-                return countTokensFromTextgenAPI(str, resolve);
-            default: {
-                const endpointUrl = TOKENIZER_URLS[type]?.count;
-                if (!endpointUrl) {
-                    console.warn('Unknown tokenizer type', type);
-                    return resolve(apiFailureTokenCount(str));
+        const clientModel = TOKENIZER_TYPE_TO_CLIENT_MODEL[type];
+        if (clientModel && hasClientTokenizer(clientModel)) {
+            clientCountTokens(clientModel, { role: 'user', content: str }).then(count => {
+                if (typeof count === 'number' && Number.isFinite(count)) {
+                    return resolve(count);
                 }
-                return countTokensFromServer(endpointUrl, str, resolve);
-            }
+                // Adapter returned null — fall through to HTTP path
+                callServerTokenizer(type, str, resolve);
+            });
+            return;
         }
+
+        callServerTokenizer(type, str, resolve);
     });
+}
+
+function callServerTokenizer(type, str, resolve) {
+    switch (type) {
+        case tokenizers.API_CURRENT:
+            return callTokenizerAsync(currentRemoteTokenizerAPI(), str).then(resolve);
+        case tokenizers.API_KOBOLD:
+            return countTokensFromKoboldAPI(str, resolve);
+        case tokenizers.API_TEXTGENERATIONWEBUI:
+            return countTokensFromTextgenAPI(str, resolve);
+        default: {
+            const endpointUrl = TOKENIZER_URLS[type]?.count;
+            if (!endpointUrl) {
+                console.warn('Unknown tokenizer type', type);
+                return resolve(apiFailureTokenCount(str));
+            }
+            return countTokensFromServer(endpointUrl, str, resolve);
+        }
+    }
 }
 
 /**
@@ -481,24 +638,25 @@ export async function getTokenCountAsync(str, padding = undefined) {
         return 0;
     }
 
-    let tokenizerType = power_user.tokenizer;
-    let modelHash = '';
+    const selectedTokenizerType = getCountingTokenizerType();
+    let tokenizerType = selectedTokenizerType;
 
     if (padding === undefined) {
         padding = 0;
     }
 
     if (main_api === 'openai') {
-        return (await counterWrapperOpenAIAsync(str)) + padding;
+        if (selectedTokenizerType === tokenizers.BEST_MATCH && padding === power_user.token_padding) {
+            // For main "shadow" prompt building
+            tokenizerType = tokenizers.NONE;
+        } else if (selectedTokenizerType === tokenizers.BEST_MATCH) {
+            // For extensions and WI
+            return (await counterWrapperOpenAIAsync(str)) + padding;
+        }
     }
 
-    if (tokenizerType === tokenizers.BEST_MATCH) {
-        tokenizerType = getTokenizerBestMatch(main_api);
-    }
-
-    if (tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI) {
-        modelHash = getStringHash(getTextGenModel() || online_status).toString();
-    }
+    tokenizerType = resolveTokenizerType(tokenizerType);
+    const modelHash = getTokenizerModelHash(tokenizerType);
 
     const cacheObject = getTokenCacheObject();
     const hash = getStringHash(str);
@@ -531,24 +689,25 @@ export function getTokenCount(str, padding = undefined) {
         return 0;
     }
 
-    let tokenizerType = power_user.tokenizer;
-    let modelHash = '';
+    const selectedTokenizerType = getCountingTokenizerType();
+    let tokenizerType = selectedTokenizerType;
 
     if (padding === undefined) {
         padding = 0;
     }
 
     if (main_api === 'openai') {
-        return counterWrapperOpenAI(str) + padding;
+        if (selectedTokenizerType === tokenizers.BEST_MATCH && padding === power_user.token_padding) {
+            // For main "shadow" prompt building
+            tokenizerType = tokenizers.NONE;
+        } else if (selectedTokenizerType === tokenizers.BEST_MATCH) {
+            // For extensions and WI
+            return counterWrapperOpenAI(str) + padding;
+        }
     }
 
-    if (tokenizerType === tokenizers.BEST_MATCH) {
-        tokenizerType = getTokenizerBestMatch(main_api);
-    }
-
-    if (tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI) {
-        modelHash = getStringHash(getTextGenModel() || online_status).toString();
-    }
+    tokenizerType = resolveTokenizerType(tokenizerType);
+    const modelHash = getTokenizerModelHash(tokenizerType);
 
     const cacheObject = getTokenCacheObject();
     const hash = getStringHash(str);
@@ -600,7 +759,20 @@ async function counterWrapperOpenAIMultiAsync(texts) {
     return countTokensOpenAIItemsAsync(messages, true);
 }
 
-export function getTokenizerModel() {
+/**
+ * Gets the tokenizer model for an explicit tokenizer or the active Chat Completion model.
+ * @param {object} [options] Lookup options.
+ * @param {number} [options.tokenizerType] Explicit tokenizer type.
+ * @returns {string|null} Tokenizer model, or null when the type cannot encode locally.
+ */
+export function getTokenizerModel({ tokenizerType = tokenizers.BEST_MATCH } = {}) {
+    if (Object.hasOwn(TOKENIZER_MODELS, tokenizerType)) {
+        return TOKENIZER_MODELS[tokenizerType];
+    }
+    if (![tokenizers.BEST_MATCH, tokenizers.OPENAI].includes(tokenizerType)) {
+        return null;
+    }
+
     // OpenAI models always provide their own tokenizer
     if (oai_settings.chat_completion_source == chat_completion_sources.OPENAI) {
         return oai_settings.openai_model;
@@ -824,32 +996,64 @@ export function getTokenizerModel() {
 }
 
 /**
+ * Resolves the tokenizer used for Chat Completion counts.
+ * @returns {{model: string|null, tokenizerType: number}} Counting configuration.
+ */
+function getChatCompletionCountingConfig() {
+    if (power_user.fast_token_preview) {
+        return { model: null, tokenizerType: tokenizers.NONE };
+    }
+
+    const selectedTokenizerType = getCountingTokenizerType();
+    const resolvedTokenizerType = resolveTokenizerType(selectedTokenizerType, 'openai');
+    const tokenizerType = resolvedTokenizerType === tokenizers.API_CURRENT
+        ? currentRemoteTokenizerAPI()
+        : resolvedTokenizerType;
+    const model = selectedTokenizerType === tokenizers.BEST_MATCH
+        ? getTokenizerModel()
+        : getTokenizerModel({ tokenizerType });
+    return { model, tokenizerType };
+}
+
+/**
+ * Converts a Chat Completion message into the plain-text shape used by local tokenizers.
+ * @param {object} message Chat Completion message.
+ * @returns {string} Flattened message text.
+ */
+function flattenTokenizerMessage(message) {
+    return Object.values(message).join('\n\n');
+}
+
+/**
  * @param {any[] | Object} messages
  * @deprecated Use countTokensOpenAIAsync instead.
  */
 export function countTokensOpenAI(messages, full = false) {
-    const tokenizerEndpoint = `/api/tokenizers/openai/count?model=${getTokenizerModel()}`;
+    const { model, tokenizerType } = getChatCompletionCountingConfig();
+    const tokenizerEndpoint = model ? `/api/tokenizers/openai/count?model=${encodeURIComponent(model)}` : null;
     const cacheObject = getTokenCacheObject();
 
     if (!Array.isArray(messages)) {
         messages = [messages];
     }
 
-    let token_count = -1;
+    let token_count = model ? -1 : 0;
 
     for (const message of messages) {
-        const model = getTokenizerModel();
-
         if (model === 'claude') {
             full = true;
         }
 
         const hash = getStringHash(JSON.stringify(message));
-        const cacheKey = `${model}-${hash}`;
+        const cacheKey = `${model ?? `local-${tokenizerType}`}-${hash}`;
         const cachedCount = cacheObject[cacheKey];
 
         if (typeof cachedCount === 'number') {
             token_count += cachedCount;
+        } else if (!tokenizerEndpoint) {
+            const count = callTokenizer(tokenizerType, flattenTokenizerMessage(message));
+            token_count += count;
+            cacheObject[cacheKey] = count;
         } else {
             jQuery.ajax({
                 async: false,
@@ -866,7 +1070,7 @@ export function countTokensOpenAI(messages, full = false) {
         }
     }
 
-    if (!full) token_count -= 2;
+    if (model && !full) token_count -= 2;
 
     return token_count;
 }
@@ -878,8 +1082,9 @@ export function countTokensOpenAI(messages, full = false) {
  * @returns {Promise<{ rawCounts: number[], totalRawCount: number }>} Raw token counts.
  */
 async function getOpenAITokenCountsRawAsync(messages, model) {
-    const tokenizerEndpoint = `/api/tokenizers/openai/count?model=${model}`;
-    const tokenizerBatchEndpoint = `/api/tokenizers/openai/count-batch?model=${model}`;
+    const encodedModel = encodeURIComponent(model);
+    const tokenizerEndpoint = `/api/tokenizers/openai/count?model=${encodedModel}`;
+    const tokenizerBatchEndpoint = `/api/tokenizers/openai/count-batch?model=${encodedModel}`;
     const cacheObject = getTokenCacheObject();
 
     if (!Array.isArray(messages)) {
@@ -907,41 +1112,56 @@ async function getOpenAITokenCountsRawAsync(messages, model) {
     }
 
     if (uncachedMessages.length > 0) {
-        try {
-            const batchData = await jQuery.ajax({
-                async: true,
-                type: 'POST',
-                url: tokenizerBatchEndpoint,
-                data: JSON.stringify(uncachedMessages),
-                dataType: 'json',
-                contentType: 'application/json',
-            });
-
-            if (!Array.isArray(batchData?.token_counts) || batchData.token_counts.length !== uncachedMessages.length) {
-                throw new Error('Token batch response is malformed.');
-            }
-
+        const fillFromCounts = (counts) => {
             for (let i = 0; i < uncachedMessages.length; i++) {
-                const count = Number(batchData.token_counts[i]);
+                const count = Number(counts[i]);
                 rawCounts[uncachedIndices[i]] = count;
                 cacheObject[uncachedCacheKeys[i]] = count;
             }
-        } catch (error) {
-            console.warn('Failed to batch count OpenAI tokens, falling back to per-message requests.', error);
-            for (let i = 0; i < uncachedMessages.length; i++) {
-                const message = uncachedMessages[i];
-                const data = await jQuery.ajax({
+        };
+
+        let handled = false;
+        if (hasClientTokenizer(model)) {
+            const counts = await Promise.all(uncachedMessages.map(m => clientCountTokens(model, [m])));
+            if (counts.every(c => typeof c === 'number' && Number.isFinite(c))) {
+                fillFromCounts(counts);
+                handled = true;
+            }
+        }
+
+        if (!handled) {
+            try {
+                const batchData = await jQuery.ajax({
                     async: true,
                     type: 'POST',
-                    url: tokenizerEndpoint,
-                    data: JSON.stringify([message]),
+                    url: tokenizerBatchEndpoint,
+                    data: JSON.stringify(uncachedMessages),
                     dataType: 'json',
                     contentType: 'application/json',
                 });
 
-                const count = Number(data.token_count);
-                rawCounts[uncachedIndices[i]] = count;
-                cacheObject[uncachedCacheKeys[i]] = count;
+                if (!Array.isArray(batchData?.token_counts) || batchData.token_counts.length !== uncachedMessages.length) {
+                    throw new Error('Token batch response is malformed.');
+                }
+
+                fillFromCounts(batchData.token_counts);
+            } catch (error) {
+                console.warn('Failed to batch count OpenAI tokens, falling back to per-message requests.', error);
+                for (let i = 0; i < uncachedMessages.length; i++) {
+                    const message = uncachedMessages[i];
+                    const data = await jQuery.ajax({
+                        async: true,
+                        type: 'POST',
+                        url: tokenizerEndpoint,
+                        data: JSON.stringify([message]),
+                        dataType: 'json',
+                        contentType: 'application/json',
+                    });
+
+                    const count = Number(data.token_count);
+                    rawCounts[uncachedIndices[i]] = count;
+                    cacheObject[uncachedCacheKeys[i]] = count;
+                }
             }
         }
     }
@@ -969,7 +1189,11 @@ function normalizeOpenAITokenCount(count, full) {
  * @returns {Promise<number[]>} Token counts for each message as if counted individually.
  */
 export async function countTokensOpenAIItemsAsync(messages, full = false) {
-    const model = getTokenizerModel();
+    const { model, tokenizerType } = getChatCompletionCountingConfig();
+    if (!model) {
+        const messageList = Array.isArray(messages) ? messages : [messages];
+        return Promise.all(messageList.map(message => callTokenizerAsync(tokenizerType, flattenTokenizerMessage(message))));
+    }
     const effectiveFull = full || model === 'claude';
     const { rawCounts } = await getOpenAITokenCountsRawAsync(messages, model);
 
@@ -983,7 +1207,12 @@ export async function countTokensOpenAIItemsAsync(messages, full = false) {
  * @returns {Promise<number>} Token count.
  */
 export async function countTokensOpenAIAsync(messages, full = false) {
-    const model = getTokenizerModel();
+    const { model, tokenizerType } = getChatCompletionCountingConfig();
+    if (!model) {
+        const messageList = Array.isArray(messages) ? messages : [messages];
+        const counts = await Promise.all(messageList.map(message => callTokenizerAsync(tokenizerType, flattenTokenizerMessage(message))));
+        return counts.reduce((sum, count) => sum + count, 0);
+    }
     const effectiveFull = full || model === 'claude';
     const { totalRawCount } = await getOpenAITokenCountsRawAsync(messages, model);
 
@@ -1178,7 +1407,7 @@ function apiFailureTokenCount(str) {
     }
 
     // Only try again if we guarantee not to be looped by the same error
-    if (shouldTryAgain && power_user.tokenizer === tokenizers.BEST_MATCH) {
+    if (shouldTryAgain && getCountingTokenizerType() === tokenizers.BEST_MATCH) {
         return getTokenCount(str);
     }
 
@@ -1359,6 +1588,8 @@ export function decodeTextTokens(tokenizerType, ids) {
 }
 
 export async function initTokenizers() {
+    initTokenizerSelects();
+
     TEXTGEN_TOKENIZERS.push(
         textgen_types.OOBA,
         textgen_types.TABBY,
@@ -1372,6 +1603,24 @@ export async function initTokenizers() {
         if (main_api === 'textgenerationwebui' && TEXTGEN_TOKENIZERS.includes(textgen_settings.type)) {
             sessionStorage.removeItem(TOKENIZER_WARNING_KEY);
         }
+    });
+    // On chat switch, drop per-chat token sub-caches except the active one.
+    // Without eviction tokenCache accumulates one sub-cache per chat opened
+    // in the session — heap snapshots in long sessions showed 8k+ entries
+    // pinned under a single stale chat name (~200 KB each). The IndexedDB
+    // copy is refreshed by the next saveTokenCacheDebounced() flush, so
+    // dropping in-memory state is sufficient.
+    eventSource.on(event_types.CHAT_CHANGED, (newChatId) => {
+        if (!tokenCache || typeof tokenCache !== 'object') return;
+        const keepKey = newChatId != null ? String(newChatId) : null;
+        let evicted = false;
+        for (const key of Object.keys(tokenCache)) {
+            if (key !== keepKey) {
+                delete tokenCache[key];
+                evicted = true;
+            }
+        }
+        if (evicted) saveTokenCacheDebounced();
     });
     await loadTokenCache();
     registerDebugFunction('resetTokenCache', 'Reset token cache', 'Purges the calculated token counts. Use this if you want to force a full re-tokenization of all chats or suspect the token counts are wrong.', resetTokenCache);

@@ -4,8 +4,8 @@
 /**
  * CPA — plugin-owned tool catalog + tool-call normalizer.
  *
- * Ported verbatim from cpa-iteration-adapter.js (the shell-driven adapter
- * that Stage 3 retires). This module exposes only the static, side-effect-
+ * Ported verbatim from cpa-iteration-adapter.js (the previous
+ * shell-driven adapter). This module exposes only the static, side-effect-
  * free pieces:
  *
  *   - TOOL_DISPLAY:         friendly UI labels keyed by tool name
@@ -21,7 +21,131 @@
  * `ctx.getReferencePresetBody(name)` so this module stays pure.
  */
 
-import { lodash } from '../../../../lib.js';
+const __ctx = Luker.getContext();
+const lodash = __ctx.lib.lodash;
+const generateQuietPrompt = __ctx.generateQuietPrompt;
+import { openSimulationReview } from '../../../iteration-library/simulation-review/index.js';
+import { extractWorldInfoHitsFromRuntime } from '../../../iteration-library/simulation-review/wi-hits.js';
+import {
+    extractSystemFromCapturedPrompt,
+    extractNonSystemFromCapturedPrompt,
+} from '../../../iteration-library/simulation-review/dry-run-capture.js';
+import {
+    SKILL_ITER_STUDIO_TOOL_DEFS,
+    runSkillIterStudioTool,
+    commitApprovedSkillProposal,
+} from '../../../iteration-library/tools/skill-iter-studio.js';
+import { floorRecordToTaskMessage, readPluginFloors } from '../../../lib/plugin-floors.js';
+
+// Re-export so studio.js commits approved skill proposals at Apply time
+// through CPA's own surface rather than reaching into iteration-library
+// directly. Centralizing the iter-lib bridge here keeps studio.js from
+// needing to know which shared module hosts the commit helper.
+export { commitApprovedSkillProposal };
+
+// ────────────────────────────────────────────────────────────────────────────
+// Skill toolset exposed by CPA's iteration studio. Mirrors the orchestrator
+// iter-studio's catalog so the AI can convert preset-side style / format rules
+// into skills as part of the same conversation. Two intentional deltas from
+// the orchestrator's 17-tool catalog:
+//
+//   - The 3 policy-binding tools (`skill_bind_to_agent`,
+//     `skill_unbind_from_agent`, `skill_set_mode_defaults`) require an
+//     orchestrator working profile to mutate. CPA edits a preset body, not
+//     an orchestrator profile, so they would have nothing meaningful to bind
+//     against. The system prompt tells the AI to author the skill here and
+//     bind it from the orchestrator iter-studio when the user wants it
+//     attached to a specific agent.
+//
+//   - `skill_replace_in_systemprompt` walks an agent's `systemPrompt` field.
+//     CPA's analogous surface is `prompts[].content` on the preset, which
+//     the existing `preset_read_live_fields` + `preset_str_delete_in_prompt`
+//     + `preset_str_insert_in_prompt` tools already cover. The system prompt
+//     documents the splice-in-pointer workflow so the AI uses those tools
+//     after `skill_create` / `skill_extract_from_text`.
+//
+// `skill_extract_from_text` IS exposed — it has no working-profile dependency
+// (it only takes a verbatim text body and a name), and it carries the same
+// "verbatim, don't paraphrase" discipline that motivates extraction in the
+// first place.
+// ────────────────────────────────────────────────────────────────────────────
+const CPA_SKILL_TOOL_NAME_LIST = Object.freeze([
+    // Inventory inspection (4)
+    'skill_list_visible',
+    'skill_inspect',
+    'skill_read_content',
+    'skill_search_content',
+    // Authoring (7)
+    'skill_create',
+    'skill_update_content',
+    'skill_edit_content',
+    'skill_update_frontmatter',
+    'skill_rename',
+    'skill_change_scope',
+    'skill_delete',
+    // Verbatim extraction helper (1 of the 3 orchestrator migration helpers
+    // that is profile-independent — the other two operate on agent
+    // systemPrompts, which CPA does not have).
+    'skill_extract_from_text',
+]);
+
+export const CPA_SKILL_TOOL_NAMES = new Set(CPA_SKILL_TOOL_NAME_LIST);
+
+/**
+ * Resolve the CPA-exposed subset of the iter-studio skill tool catalog
+ * (now hosted in iteration-library/tools/skill-iter-studio.js — both CPA
+ * and the orchestrator iter-studio consume the same source). Filters to
+ * CPA's narrower allow-list so the policy-binding + systemPrompt-splice
+ * tools that need an orchestrator working profile never reach the AI here.
+ */
+function getCpaSkillToolDefs() {
+    const defs = SKILL_ITER_STUDIO_TOOL_DEFS;
+    if (!Array.isArray(defs)) return [];
+    return defs.filter((def) => CPA_SKILL_TOOL_NAMES.has(String(def?.function?.name || '')));
+}
+
+export function isCpaSkillTool(name) {
+    return CPA_SKILL_TOOL_NAMES.has(String(name || ''));
+}
+
+/**
+ * Dispatch one skill tool call. CPA exposes 12 of the 16 iter-studio
+ * skill tools (the 3 policy-binding tools + skill_replace_in_systemprompt
+ * are orchestrator-only — they need a working profile, which CPA does not
+ * have). Result shapes that can come back:
+ *
+ * The 7 authoring tools (+ extract) return a `pendingSkillEdit` proposal
+ * envelope. CPA transparently forwards it to studio.js, which parks it on
+ * `state.pendingSkillEdits` for per-card user review and commits the
+ * approved entries through `commitApprovedSkillProposal` at Apply time.
+ * This mirrors how preset edits, lorebook proposals, and orchestrator iter-
+ * studio's own skill proposals work — no silent disk writes.
+ *
+ * The 3 policy-binding tools are not exposed to CPA, so `pendingEdit`
+ * should never appear here; strip it defensively so studio.js doesn't try
+ * to thread an orchestrator-shaped edit into the preset edit pipeline.
+ *
+ * @param {{ id?: string, name: string, args: object }} call
+ * @returns {Promise<
+ *     {ok: true, result: *}
+ *   | {ok: true, result: *, pendingSkillEdit: object}
+ *   | {ok: false, error: string}
+ * >}
+ */
+export async function runCpaSkillTool(call) {
+    const out = await runSkillIterStudioTool(call, { getWorkingProfile: () => null });
+    if (!out || !out.ok) return out;
+    if ('pendingSkillEdit' in out) {
+        return { ok: true, result: out.result, pendingSkillEdit: out.pendingSkillEdit };
+    }
+    if ('pendingEdit' in out) {
+        // Defensive: the 12 tools CPA exposes should never produce
+        // pendingEdit (those come from the 4 working-profile tools, which
+        // CPA doesn't surface). Strip if anything ever leaks.
+        return { ok: true, result: out.result };
+    }
+    return out;
+}
 
 export const EDITABLE_TOOL_NAMES = new Set([
     'preset_set_field',
@@ -62,6 +186,22 @@ export const TOOL_DISPLAY = Object.freeze({
     preset_diff_reference:           '🔍 Diff reference',
     preset_simulate:                 '🧪 Simulate prompt',
     preset_clone_to_new:             '📋 Clone to new preset',
+    // Skill toolset (orchestrator-optimize mode). Legacy string-shape labels
+    // for the buildToolCatalog "every tool has a display label" contract;
+    // the rich icon+label+summarize entries the studio actually renders live
+    // in tool-display.js#CPA_TOOL_DISPLAY.
+    skill_list_visible:              '📚 List skills',
+    skill_inspect:                   '🔎 Inspect skill',
+    skill_read_content:              '📖 Read skill file',
+    skill_search_content:            '🔍 Search skill',
+    skill_create:                    '🆕 Create skill',
+    skill_update_content:            '✏️ Overwrite skill file',
+    skill_edit_content:              '🩹 Patch skill file',
+    skill_update_frontmatter:        '🏷️ Update skill frontmatter',
+    skill_rename:                    '🔤 Rename skill',
+    skill_change_scope:              '📦 Move skill scope',
+    skill_delete:                    '🗑️ Delete skill',
+    skill_extract_from_text:         '✂️ Extract skill from text',
 });
 
 /**
@@ -217,6 +357,9 @@ function upsertPromptEntryInBody(body, edit) {
     }
     if (!Object.hasOwn(next, 'content')) {
         throw new Error(`New prompt entry ${identifier} requires content.`);
+    }
+    if (typeof next.name !== 'string' || !next.name) {
+        throw new Error(`New prompt entry ${identifier} requires name.`);
     }
     body.prompts.push(next);
 
@@ -374,17 +517,17 @@ export function buildToolCatalog({ hasReference = false } = {}) {
             type: 'function',
             function: {
                 name: 'preset_str_replace',
-                description: 'Replace a unique substring inside a string-valued preset field. Cheaper than rewriting the whole field and surfaces drift if surrounding text changed externally. `find` must occur exactly expected_count times (default 1).',
+                description: 'Replace a substring inside a string-valued preset field. Cheaper than rewriting the whole field and surfaces drift if surrounding text changed externally. By default `oldString` must occur exactly once — widen with surrounding context until unique. Pass `replaceAll: true` to replace every occurrence.',
                 parameters: {
                     type: 'object',
                     properties: {
                         path: { type: 'string' },
-                        find: { type: 'string' },
-                        replace: { type: 'string' },
-                        expected_count: { type: 'integer' },
+                        oldString: { type: 'string' },
+                        newString: { type: 'string' },
+                        replaceAll: { type: 'boolean', description: 'Optional. When true, replace every occurrence of `oldString`. Default false (unique-or-fail).' },
                         reason: { type: 'string' },
                     },
-                    required: ['path', 'find', 'replace'],
+                    required: ['path', 'oldString', 'newString'],
                 },
             },
         },
@@ -437,17 +580,17 @@ export function buildToolCatalog({ hasReference = false } = {}) {
             type: 'function',
             function: {
                 name: 'preset_str_replace_in_prompt',
-                description: 'Replace a unique substring inside a prompts[] entry\'s content, addressed by stable identifier (uuid). Use this instead of preset_str_replace on prompts[N].content — you do not have to compute the array index, and the index resolves at apply time so concurrent reorders cannot drift it. `find` must occur exactly expected_count times (default 1).',
+                description: 'Replace a substring inside a prompts[] entry\'s content, addressed by stable identifier (uuid). Use this instead of preset_str_replace on prompts[N].content — you do not have to compute the array index, and the index resolves at apply time so concurrent reorders cannot drift it. By default `oldString` must occur exactly once; pass `replaceAll: true` to replace every occurrence.',
                 parameters: {
                     type: 'object',
                     properties: {
                         identifier: { type: 'string', description: 'Stable prompt identifier (the entry.identifier field, e.g. a uuid).' },
-                        find: { type: 'string' },
-                        replace: { type: 'string' },
-                        expected_count: { type: 'integer', minimum: 1, default: 1, description: 'Number of expected matches for "find" (default 1). The op fails if matches != expected_count.' },
+                        oldString: { type: 'string' },
+                        newString: { type: 'string' },
+                        replaceAll: { type: 'boolean', description: 'Optional. When true, replace every occurrence of `oldString`. Default false (unique-or-fail).' },
                         reason: { type: 'string' },
                     },
-                    required: ['identifier', 'find', 'replace'],
+                    required: ['identifier', 'oldString', 'newString'],
                 },
             },
         },
@@ -551,7 +694,7 @@ export function buildToolCatalog({ hasReference = false } = {}) {
                         content: { type: 'string', description: 'Prompt text. Required when creating a new entry.' },
                         role: { type: 'string', description: 'Optional role: system / user / assistant.' },
                         enabled: { type: 'boolean', description: 'When CREATING: sets the initial prompt_order item.enabled (default true). When UPDATING an existing entry: routed to every prompt_order group\'s item for this identifier — this is the only way to actually toggle whether the entry takes effect at generation. prompts[].enabled is unused by the runtime.' },
-                        name: { type: 'string' },
+                        name: { type: 'string', description: 'Display name shown in the prompt manager. Required when creating a new entry.' },
                         marker: { type: 'boolean' },
                         injection_position: { type: 'number' },
                         injection_depth: { type: 'number' },
@@ -640,7 +783,7 @@ export function buildToolCatalog({ hasReference = false } = {}) {
             type: 'function',
             function: {
                 name: 'preset_read_live_fields',
-                description: 'Read exact values from the current live preset by lodash-style paths, without modifying anything.',
+                description: 'Read exact values from the current live preset by lodash-style paths, without modifying anything. The root is the preset object; common paths include sampling ("temp_openai", "freq_pen_openai", "pres_pen_openai", "top_p_openai", "top_k_openai", "openai_max_tokens", "openai_max_context", "stream_openai", "seed", "n"), prompt catalogs ("prompts", "prompts[N]", "prompts[N].content", "prompts[N].identifier", "prompt_order", "prompt_order[N]"), Claude/Gemini cache flags ("claude_enable_system_prompt_cache", "claude_caching_at_depth", "claude_extended_ttl", "gemini_enable_system_prompt_cache"), squash/prefill/sysprompt ("squash_system_messages", "assistant_prefill", "assistant_impersonation", "continue_prefill", "use_sysprompt"), function calling / reasoning ("function_calling", "tool_call_recurse_limit", "reasoning_effort", "verbosity", "show_thoughts"), and web/image ("enable_web_search", "request_images", "media_inlining", "inline_image_quality"). Preset shape is SillyTavern openai settings — prefer specific indexed paths over reading the whole preset so the response stays focused.',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -669,7 +812,7 @@ export function buildToolCatalog({ hasReference = false } = {}) {
             type: 'function',
             function: {
                 name: 'preset_simulate',
-                description: 'Simulate prompt assembly for the current preset. Prefer `text` to append one user message to the current chat; use `messages` only when the user already supplied a structured message array.',
+                description: 'Simulate the current preset against the live chat, world info, and character card. Pass text=<user turn> and the simulator appends it to the active chat, runs a real (non-persisted) generation, and opens a popup for the user to review. The messages mode is currently unsupported by the generation backend; pass text instead.',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -722,6 +865,12 @@ export function buildToolCatalog({ hasReference = false } = {}) {
             },
         });
     }
+
+    // Skill toolset — always exposed so the AI can lift reusable style /
+    // format rules out of preset content and into shareable skills as part
+    // of the same conversation. See system-prompts.js + skill-prompt.js for
+    // the discipline the AI is asked to follow.
+    for (const def of getCpaSkillToolDefs()) tools.push(def);
 
     return tools;
 }
@@ -811,38 +960,150 @@ export async function runCpaReadTool(call, ctx = {}) {
         if (!stContext || typeof stContext.buildPresetAwarePromptMessages !== 'function') {
             return { ok: false, error: 'Prompt preset simulator is unavailable in this environment.' };
         }
+        // SillyTavern's stContext.t is the template-tag function
+        // t(strings, ...values); the simulation-review module needs a
+        // (key, fallback)-shaped helper. stContext.translate(text, key)
+        // looks the fallback string up by key and returns the fallback
+        // unchanged when no translation exists.
+        const translateFn = typeof stContext?.translate === 'function'
+            ? stContext.translate
+            : (typeof globalThis !== 'undefined' && globalThis.__i18n && typeof globalThis.__i18n.translate === 'function'
+                ? globalThis.__i18n.translate
+                : null);
+        const i18nFn = (k, fb) => (translateFn ? translateFn(fb || k, k) : (fb || k));
         const text = String(args.text || '').trim();
         const messages = Array.isArray(args.messages) ? args.messages : null;
         const source = buildSimulateSourceMessages(stContext, { text, messages });
         if (!source || source.messages.length === 0) {
             return { ok: false, error: 'preset_simulate requires either text or messages.' };
         }
-        try {
-            const runtimeWorldInfo = typeof stContext.resolveWorldInfoForMessages === 'function'
-                ? await stContext.resolveWorldInfoForMessages(source.messages, {
-                    type: 'quiet',
-                    fallbackToCurrentChat: false,
-                })
-                : {};
-            const promptMessages = stContext.buildPresetAwarePromptMessages({
-                messages: source.messages,
-                envelopeOptions: { includeCharacterCard: true, api: 'openai' },
-                runtimeWorldInfo,
-            });
-            const assembled_length = Array.isArray(promptMessages)
-                ? promptMessages.reduce((sum, m) => sum + String(m?.content || '').length, 0)
-                : 0;
+        if (source.mode === 'messages') {
             return {
-                ok: true,
+                ok: false,
+                toolResultText: buildPresetSimulationErrorResult(new Error(
+                    'preset_simulate does not support the messages-mode input under the current generation backend. Pass text=<single user turn> and the simulator will append it to the live chat.',
+                )),
+            };
+        }
+        try {
+            const runOneCpaSimulationAttempt = async () => {
+                const runtimeWorldInfo = typeof stContext.resolveWorldInfoForMessages === 'function'
+                    ? await stContext.resolveWorldInfoForMessages(source.messages, {
+                        type: 'quiet',
+                        fallbackToCurrentChat: false,
+                    })
+                    : {};
+
+                // Subscribe to CHAT_COMPLETION_PROMPT_READY during the real
+                // generateQuietPrompt call so the popup's assembledPrompt
+                // reflects the actual prompt array the model receives —
+                // including token-budget pruning, system-message squashing,
+                // and any extension-driven mutation. Register the listener
+                // last so it fires after extension hooks (those typically
+                // register with `on`, not `makeLast`). If capture fails, we
+                // fall back to the parallel buildPresetAwarePromptMessages
+                // path below so the popup still renders something.
+                const src = stContext?.eventSource ?? null;
+                const eventName = stContext?.eventTypes?.CHAT_COMPLETION_PROMPT_READY
+                    ?? 'chat_completion_prompt_ready';
+                let capturedPromptArray = null;
+                const listener = (eventData) => {
+                    const chat = Array.isArray(eventData) ? eventData : eventData?.chat;
+                    if (!Array.isArray(chat)) return;
+                    try { capturedPromptArray = structuredClone(chat); }
+                    catch { capturedPromptArray = chat; }
+                };
+                const registerLast = src && typeof src.makeLast === 'function'
+                    ? src.makeLast.bind(src)
+                    : src?.on?.bind(src);
+                if (registerLast) registerLast(eventName, listener);
+
+                // Run the real (non-persisting) generation so the popup
+                // shows the model's actual output, not just the assembled
+                // prompt. generateQuietPrompt routes through Generate('quiet'),
+                // which executes the full pipeline (WI, regex, depth, preset,
+                // group routing) without writing the result to chat.
+                const lastUserMsg = source.messages.slice().reverse().find(m => m.role === 'user' || m.is_user);
+                const quietPrompt = String(lastUserMsg?.content || lastUserMsg?.mes || '');
+                let finalOutput = '';
+                try {
+                    const generated = await generateQuietPrompt({
+                        quietPrompt,
+                        quietToLoud: false,
+                        skipWIAN: false,
+                        removeReasoning: false,
+                    });
+                    finalOutput = String(generated || '');
+                } finally {
+                    if (src && typeof src.removeListener === 'function') {
+                        try { src.removeListener(eventName, listener); } catch (_) { /* best-effort */ }
+                    }
+                }
+
+                let assembledPrompt;
+                let promptMessagesForCaller;
+                if (Array.isArray(capturedPromptArray) && capturedPromptArray.length > 0) {
+                    assembledPrompt = {
+                        systemPrompt: extractSystemFromCapturedPrompt(capturedPromptArray),
+                        messages: extractNonSystemFromCapturedPrompt(capturedPromptArray),
+                    };
+                    promptMessagesForCaller = capturedPromptArray;
+                } else {
+                    const promptMessages = stContext.buildPresetAwarePromptMessages({
+                        messages: source.messages,
+                        envelopeOptions: { includeCharacterCard: true, api: 'openai' },
+                        runtimeWorldInfo,
+                    });
+                    assembledPrompt = {
+                        systemPrompt: extractSystemPromptForPresetSimulation(promptMessages),
+                        messages: extractNonSystemMessagesForPresetSimulation(promptMessages),
+                    };
+                    promptMessagesForCaller = promptMessages;
+                }
+
+                const worldInfoHits = extractWorldInfoHitsForPresetSimulation(runtimeWorldInfo);
+                const payload = {
+                    finalOutput,
+                    reasoning: '',
+                    assembledPrompt,
+                    worldInfoHits,
+                };
+                return { payload, worldInfoHits, promptMessages: promptMessagesForCaller };
+            };
+
+            const firstAttempt = await runOneCpaSimulationAttempt();
+            const review = await openSimulationReview({
+                kind: 'cpa',
+                payload: firstAttempt.payload,
+                worldInfoHits: firstAttempt.worldInfoHits,
+                i18n: i18nFn,
+                onRerun: async () => {
+                    const next = await runOneCpaSimulationAttempt();
+                    return { payload: next.payload, worldInfoHits: next.worldInfoHits };
+                },
+            });
+
+            return {
+                ok: review.ok,
+                cancelled: review.cancelled,
+                toolResultText: review.toolResultText,
+                // Legacy fields kept for any caller still inspecting them.
                 result: {
                     mode: source.mode,
                     sourceMessages: source.messages,
-                    promptMessages,
-                    assembled_length,
+                    promptMessages: firstAttempt.promptMessages,
+                    assembled_length: Array.isArray(firstAttempt.promptMessages)
+                        ? firstAttempt.promptMessages.reduce((sum, m) => sum + String(m?.content || '').length, 0)
+                        : 0,
                 },
             };
         } catch (err) {
-            return { ok: false, error: String(err?.message || err || 'simulate failed') };
+            return {
+                ok: false,
+                cancelled: false,
+                toolResultText: buildPresetSimulationErrorResult(err),
+                error: String(err?.message || err || 'simulate failed'),
+            };
         }
     }
 
@@ -852,13 +1113,38 @@ export async function runCpaReadTool(call, ctx = {}) {
         if (typeof ctx?.cloneAndSwitchTarget !== 'function') {
             return { ok: false, error: 'preset_clone_to_new is not wired in this popup (deps.cloneAndSwitchTarget missing).' };
         }
-        try {
-            const out = await ctx.cloneAndSwitchTarget(newName);
-            if (out?.ok) return { ok: true, result: { new_name: newName, cloned: true } };
-            return { ok: false, error: String(out?.error || 'clone failed') };
-        } catch (err) {
-            return { ok: false, error: String(err?.message || err || 'clone failed') };
+        const sourceName = String(ctx?.presetName || '').trim();
+        // Optional pre-check: host can expose `checkPresetNameAvailable`
+        // to reject duplicates before the user even sees a pending card
+        // for a clone that would fail anyway. When omitted we just let
+        // the actual clone (at Apply time) surface the duplicate error.
+        if (typeof ctx?.checkPresetNameAvailable === 'function') {
+            const availability = ctx.checkPresetNameAvailable(newName);
+            if (availability && availability.exists) {
+                return { ok: false, error: `Preset already exists: ${availability.canonical || newName}` };
+            }
         }
+        // Defer the actual clone to Apply time. studio.js parks the
+        // returned envelope on state.pendingCloneEdits for user review,
+        // and commitApprovedCloneEditsForCpa calls deps.cloneAndSwitchTarget
+        // when the user approves. The LLM sees `proposed: true` so it
+        // knows the new preset doesn't exist yet — same contract the 7
+        // authoring skill tools use.
+        return {
+            ok: true,
+            result: {
+                proposed: true,
+                new_preset_name: newName,
+                source_preset_name: sourceName,
+                message: 'Clone proposed for user approval. The new preset does NOT exist yet — the user will review a diff card in the popup and approve or reject before the clone runs at Apply time.',
+            },
+            pendingCloneEdit: {
+                kind: 'clone',
+                sourceName,
+                newName,
+                op: { newName },
+            },
+        };
     }
 
     return { ok: false, error: `Unknown read tool: ${name}` };
@@ -952,24 +1238,46 @@ function buildPromptLayoutOutline(body) {
     }));
 }
 
-function buildSimulateSourceMessages(context, { text, messages }) {
+export function buildSimulateSourceMessages(context, { text, messages }) {
     if (messages && messages.length > 0) {
         return { mode: 'messages', messages };
     }
     if (text) {
-        const existingChat = Array.isArray(context?.chat) ? context.chat : [];
-        const carry = existingChat
-            .filter((m) => m && typeof m === 'object')
-            .map((m) => ({
-                role: m.is_user ? 'user' : (m.is_system ? 'system' : 'assistant'),
-                content: String(m.mes || ''),
-            }));
+        const carry = readPluginFloors(context, { roles: ['user', 'assistant', 'system'] })
+            .map(floorRecordToTaskMessage);
         return {
             mode: 'text',
             messages: [...carry, { role: 'user', content: text }],
         };
     }
     return { mode: 'empty', messages: [] };
+}
+
+function extractSystemPromptForPresetSimulation(promptMessages) {
+    if (!Array.isArray(promptMessages)) return '';
+    const first = promptMessages.find(m => (m?.role || '').toLowerCase() === 'system');
+    return String(first?.content || '');
+}
+
+function extractNonSystemMessagesForPresetSimulation(promptMessages) {
+    if (!Array.isArray(promptMessages)) return [];
+    return promptMessages
+        .filter(m => (m?.role || '').toLowerCase() !== 'system')
+        .map(m => ({ role: String(m?.role || ''), content: String(m?.content || '') }));
+}
+
+// World-info attribution for the simulation-review popup. The runtime
+// returned by resolveWorldInfoForMessages now carries an activatedEntries[]
+// array with per-entry book + comment names; we delegate to the shared
+// extractor in iteration-library/simulation-review/wi-hits.js so CEA and
+// CPA stay in sync. The shared helper falls back to walking the
+// pre-formatted text buckets if activatedEntries[] is absent (legacy host).
+function extractWorldInfoHitsForPresetSimulation(runtimeWorldInfo) {
+    return extractWorldInfoHitsFromRuntime(runtimeWorldInfo);
+}
+
+function buildPresetSimulationErrorResult(err) {
+    return `<simulation_result kind="cpa" ok="false">\n\n<error reason="simulation_failed">\n${String(err?.message || err || '')}\n</error>\n\n</simulation_result>`;
 }
 
 export async function normalizeToolCallToEdit(call, ctx) {
@@ -995,12 +1303,28 @@ export async function normalizeToolCallToEdit(call, ctx) {
         }];
     }
     if (name === 'preset_str_replace') {
+        // Lower Edit-tool args (`oldString`/`newString`/`replaceAll`) into
+        // engine-op shape (`find`/`replace`/`expected_count`). `replaceAll`
+        // = true → count actual occurrences on live and pass that count, so
+        // the engine's conflict gate still rejects external drift while
+        // replacing every current match. Default false → expected_count: 1
+        // (the engine's unique-or-fail invariant).
+        const find = String(args.oldString ?? '');
+        const replace = String(args.newString ?? '');
+        let expectedCount = 1;
+        if (args.replaceAll) {
+            const currentValue = lodash.get(live, args.path);
+            const occurrences = typeof currentValue === 'string' && find
+                ? countOccurrences(currentValue, find)
+                : 0;
+            expectedCount = Math.max(1, occurrences);
+        }
         return [{
             op: 'str_replace',
             path: args.path,
-            find: args.find,
-            replace: args.replace,
-            expected_count: args.expected_count,
+            find,
+            replace,
+            expected_count: expectedCount,
         }];
     }
     if (name === 'preset_str_insert') {
@@ -1052,17 +1376,22 @@ export async function normalizeToolCallToEdit(call, ctx) {
         const path = `prompts[${idx}].content`;
         const value = lodash.get(live, path);
         if (name === 'preset_str_replace_in_prompt') {
-            assertStrOpUniqueness({
-                path, value, needle: args.find,
-                expected_count: args.expected_count,
-                opLabel: 'preset_str_replace_in_prompt',
-            });
+            // Edit-tool args lowering (mirrors preset_str_replace above).
+            const find = String(args.oldString ?? '');
+            const replace = String(args.newString ?? '');
+            let expectedCount = 1;
+            if (args.replaceAll) {
+                const occurrences = typeof value === 'string' && find
+                    ? countOccurrences(value, find)
+                    : 0;
+                expectedCount = Math.max(1, occurrences);
+            }
             return [{
                 op: 'str_replace',
                 path,
-                find: args.find,
-                replace: args.replace,
-                expected_count: args.expected_count,
+                find,
+                replace,
+                expected_count: expectedCount,
             }];
         }
         if (name === 'preset_str_insert_in_prompt') {
@@ -1154,7 +1483,9 @@ export async function normalizeToolCallToEdit(call, ctx) {
         const refBody = await ctx.getReferencePresetBody(refName);
         const fromPath = String(args.from_path || args.path || '').trim();
         const toPath = String(args.path || '').trim();
-        if (!fromPath || !toPath) return [];
+        if (!fromPath || !toPath) {
+            throw new Error(`${name}: invalid_args — both from_path (source) and path (destination) are required non-empty strings.`);
+        }
         const sourceValue = lodash.get(refBody, fromPath);
         if (sourceValue === undefined) {
             throw new Error(`Reference path not found: ${fromPath}`);
@@ -1167,5 +1498,5 @@ export async function normalizeToolCallToEdit(call, ctx) {
         }];
     }
 
-    return [];
+    throw new Error(`unknown_tool — "${name}" is not a recognized cpa-iteration tool. Inspect the tool catalog before retrying.`);
 }

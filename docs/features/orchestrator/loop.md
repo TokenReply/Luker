@@ -88,23 +88,24 @@ Click **Open Orchestration Editor** to open a two-column workspace — the left 
 Key fields:
 
 - **Loop system prompt** — the agent's role and task description. Tell it explicitly *when* to call `finalize`. Most loop runs that go off the rails do so because the agent never decides to stop.
-- **Loop max rounds** (default 20, max 50) — one round = one LLM request + processing the tool calls it returns.
+- **Loop max rounds** (default 40) — one round = one LLM request + processing the tool calls it returns.
 - **Loop wall-clock budget** (default 300 seconds) — the whole-loop wall-clock cap. The loop breaks when this expires regardless of round count.
 - **Tool toggles** — namespaces you uncheck are dropped from the agent's tool schema. `finalize` is forced on and cannot be disabled.
 - **Loop API preset / Loop preset** — empty = use the global orchestration presets. Same routing semantics as spec / agenda, so the loop can target a cheaper model independent of the rest.
 
 ## Built-in tools
 
-Tools follow the OpenAI function-calling protocol; results come back as `role: tool` messages in the agent's next round. Twenty-three optional tools plus the always-on `finalize`:
+Tools follow the OpenAI function-calling protocol; results come back as `role: tool` messages in the agent's next round. Twenty-four optional tools plus the always-on `finalize`:
 
 | Tool | Purpose | Concrete RP example |
 |---|---|---|
 | `note_open(text)` | Open a new plot-author thread (foreshadowing, promise, chapter outline). The note appears in the agent's "## Open Notes" block on every subsequent run until you close it. Max 16KB per note. | The agent realizes it just planted a setup and calls `note_open('Lin Wan: grandmother in Luoyang — payoff next visit')`; subsequent runs surface that thread. |
 | `note_close(id, reason?)` | Close an open note by id (it has been deployed, or is no longer needed). The note drops out of the "## Open Notes" block but stays archived. | After the chapter beat lands, `note_close('o_a3f2', 'grandmother visit happened in floor 73')`. |
 | `chat_read_range(start, end)` | Read a range of chat floors. Negatives count from the tail; ≤ 50 floors per call. | `chat_read_range(-10, -1)` reviews the last 10 floors for context. |
-| `chat_search(query, limit)` | Substring search across the entire chat (case-insensitive); returns matching floors with previews. | `chat_search('Qingming Sword')` surfaces every prior mention of "Qingming Sword". |
-| `lorebook_search(query, limit)` | Substring search across all enabled lorebooks. **Excludes entries activated this turn by default** — they're already injected into the main context, returning them again wastes tokens. Returns `entries` plus `excluded_active_count`. | `lorebook_search('Luoyan City')` surfaces non-activated lore on Luoyan City. |
+| `chat_search(pattern, flags?)` | Regex search across all chat floors. Returns grep `-n` style output, one matched line per result: `floor_N [role]:lineno: line`. Flags default to `gm`; `g` is auto-injected. Pair with `chat_read_range` to pull full context for a hit. | `chat_search({ pattern: '宴会\|庆典', flags: 'gm' })` surfaces every floor mentioning a banquet or celebration. |
+| `lorebook_search(pattern, flags?, book?)` | Regex search across all enabled lorebook entries. Returns grep `-n` style output: `[book] entry_name:lineno: line`. **Excludes entries already activated this turn** — they're injected into the main context anyway. Pass `book` to narrow to a single lorebook by name. | `lorebook_search({ pattern: '李府', book: 'main' })` finds every mention of the Li manor inside the `main` lorebook. |
 | `lorebook_get(entry_key)` | Pull an entry by key, full text. **Does not deduplicate** — the agent can quote an already-activated entry verbatim to keep terminology consistent. | `lorebook_get('Luoyan-MainCity')` retrieves the full entry for direct quotation. |
+| `lorebook_force_activate(book_name, uids)` | **Write tool, off by default.** Inject one or more dormant lorebook entries into the main model's `<world_info>` channel for THIS turn. The model cannot tell the forced entries apart from naturally-activated ones. Bypasses the World Info token budget — forced entries will silently evict chat history if you push too much; force only what the turn truly needs. Does not trigger recursive key scanning. Enable when the agent should curate lore per-turn (e.g. surface a specific NPC bio when their name comes up). Works in loop / spec / agenda; not in director (timing). | `lorebook_force_activate({ book_name: 'main', uids: [42, 87] })` to push the elder council bio and the trade-route note when the chat turns to politics. |
 | `memory_list_candidates(seq_window?, types?, exclude_recent_messages?)` | Enumerate the visible memory-graph candidate pool — the same pool the memory-graph's own recall LLM sees. Returns `{ candidates: [{ id, type, level, title, seqTo, semanticDepth }] }` in recency-first order. **First step of a recall pipeline.** | `memory_list_candidates({ types: ['event'] })` returns the recent event nodes the recall LLM would consider. |
 | `memory_keyword_search(query, types?, k?)` | Token-intersection search across node title + projected fields. Always available; returns `{ results: [{ id, type, title, seqTo, score, scoreMode: 'keyword' }] }` sorted by score desc. Use when looking up by keyword or short phrase. | `memory_keyword_search({ query: 'family secret', k: 8 })` |
 | `memory_vector_search(query, types?, k?)` | Semantic similarity search via the configured embedding profile. Throws `NO_EMBEDDING_PROFILE` when no profile is configured (no silent fallback); fall back to `memory_keyword_search` if needed. | `memory_vector_search({ query: 'the moment she chose forgiveness', k: 5 })` |
@@ -120,65 +121,36 @@ Tools follow the OpenAI function-calling protocol; results come back as `role: t
 | `memory_edge_summary(node_id, edge_types?, limit?)` | Edge summary alone: `{ degree, relations, sample_neighbors }`. Use when you only need "is this node a hub?" without the full brief. | `memory_edge_summary({ node_id: 'evt_42' })` returns just the topology signal. |
 | `memory_expand_seeds(seed_ids, hops?, edge_types?, include_children?)` | BFS expansion from seed ids along children + projected edges. Use when a brief suggests a node is topically relevant but richer detail likely lives in its children or related rollup. | `memory_expand_seeds({ seed_ids: ['evt_42'], hops: 1, include_children: true })` surfaces children of `evt_42`. |
 | `memory_schema()` | Once-per-round read: which node types exist, which fields are key vs detail, which types use hierarchical compression. The schema lets you interpret what the other memory tools return. | `memory_schema()` at the start of a recall pass to understand the available types. |
-| `search_search(query)` | **Web search** via the [Search Tools](/features/search-tools) plugin (DuckDuckGo / SearXNG / Brave). Default on, but the search-tools extension must be loaded and have a provider configured — otherwise the agent receives `SEARCH_UNAVAILABLE` / `SEARCH_DISABLED` and pivots. | `search_search('latest news on …')` returns provider-shaped results (typically `{title, url, snippet}`). |
+| `search_search(query)` | **Web search** via the [Search Tools](/features/search-tools) plugin (DuckDuckGo / SearXNG / Brave). Requires the search-tools extension loaded with a provider configured; otherwise the agent receives `SEARCH_UNAVAILABLE` and pivots. | `search_search('latest news on …')` returns provider-shaped results (typically `{title, url, snippet}`). |
 | `search_visit(url)` | Fetch one page discovered via `search_search` and return its readable text. | After a search hit, `search_visit('https://example.com/article')` pulls the full article body. |
 | `finalize(capsule_text)` | **Terminator** (forced on). `capsule_text` becomes the capsule injected into the main model. | `finalize('Lin Wan is anxious right now: she just learned about her grandmother and may steer the next exchange to Luoyang.')` |
 
 Once a tool call returns, its result lands in the conversation as a light-yellow `Tool result` block; the agent's next `Assistant` block reasons directly off it. This "call a tool → read the result → continue → finalize when ready" rhythm is exactly where loop pulls ahead of spec / agenda: the entire context stays in `messages`, no stage-boundary stream breaks.
 
-![Loop conversation: tool result feeds straight into the agent's next thought](/images/orchestrator/real-loop-conversation-tool.png)
+For agents that need capabilities beyond these builtins, see [Custom tools](./custom-tools.md).
 
 ## Five-layer runaway protection (in priority order)
 
 1. **Abort signal** — user clicks Stop / upper-layer cancel → loop aborts immediately; trace records `cancelled` and **no** half-baked capsule is injected.
 2. **`wall_clock_budget_ms`** — break the moment the wall clock expires.
-3. **`max_rounds`** — hard round cap (default 20, max 50).
+3. **`max_rounds`** — round cap (default 40).
 4. **Agent stops calling tools** — three consecutive zero-tool-call rounds break the loop early (prevents "talking, not doing"). Any tool call resets the streak.
 
 When any safeguard fires, the loop falls back to the agent's last natural-language reply as the capsule so the main model still gets *something*.
 
-## Trace panel
+## Watching a loop run
 
-Once the main reply lands, click **View runtime trace** in the orchestrator panel to open the loop run's trace popup. It splits the run into a few blocks — meta header, Agent conversation, event timeline, raw data — walked through in panel order below.
+The [Run Panel](/features/orchestrator/#step-4) shows every loop run live. Each round of agent reasoning is a card; expand it to see what the agent thought and which tools it called. Loop-specific things to look for:
 
-### Panel overview
+- **Per-round reasoning + tool calls** — the agent's thinking for the round, followed by the tools it dispatched. Tool arguments are expanded inline, no need to crack open raw JSON.
+- **Tool results feeding the next round** — every tool's return shows up in the same card; cross-reference against the system prompt to find where the agent went off-track.
+- **`finalize`** — the loop ends when the agent calls the `finalize` tool. Its `capsule_text` argument is the exact string injected into the main model.
+- **Safeguards** — when any safeguard fires (`max_rounds` / wall-clock / no-tool-call streak), the panel surfaces the reason, and the loop falls back to the agent's last natural-language reply as the capsule.
 
-The top row is the status summary: status (completed / cancelled / budget exhausted), mode (`loop`), generation type (`normal` / `continue` / `regenerate` / `swipe` / `impersonate`), target floor, node-execution count, REVIEW rerun count, last-updated time.
-
-![Loop trace panel: meta header](/images/orchestrator/real-loop-meta.png)
-
-### Agent conversation
-
-The "Agent conversation" column lays out the loop's full `messages` array in order — `System` blocks for the system prompt, `Assistant` blocks for the agent's per-round reasoning and tool calls (arguments expanded inline, no need to crack open raw JSON), followed by `Tool result` blocks. Every bit of context in the loop is right here; cross-reference against the system prompt to find where the agent went off-track.
-
-![Agent conversation: system prompt + first round's thinking + chat_read_range tool call](/images/orchestrator/real-loop-conversation-system.png)
-
-In the next round the agent takes the previous tool's return, adds another thought, and calls `finalize`. `finalize` rides the same tool-call channel; its `capsule_text` is expanded inline as structured text — that's the exact string injected into the main model.
-
-![Agent conversation: finalize call with the full capsule_text](/images/orchestrator/real-loop-conversation-assistant.png)
-
-### Event timeline
-
-The "Event timeline" column lists every trace event in order with ISO timestamps. Run start/finish, each round's llm_request / llm_response, every tool_call / tool_result / tool_error — one line each. When a safeguard fires, a `budget_exhausted` row shows up with the specific reason.
-
-![Loop event timeline: run_started → llm_request/response → tool_call/result → Run completed](/images/orchestrator/real-loop-events.png)
-
-Event types at a glance:
-
-- `run_started` / `run_finished` — run start / end (with status: `completed` / `budget_exhausted` / `cancelled`)
-- `llm_request` / `llm_response` — per-round request / response (includes `message_count`, `tool_call_count`)
-- `tool_call` / `tool_result` / `tool_error` — input and result for every tool call (`finalize` is reported through the same channel; an empty `capsule_text` raises `code: FINALIZE_EMPTY`)
-- `agent_no_tool_call` — agent didn't call any tool this round (with consecutive count)
-- `budget_exhausted` — specific reason when a safeguard fired (`max_rounds` / `wall_clock` / `no_tool_call_streak`)
-
-### Raw trace / export
-
-At the bottom, "Latest injected text" is the final capsule; the "Raw runtime trace" block beneath it dumps the whole run as JSON — `runId`, `chatKey`, `generationType`, `capsuleText` and other top-level fields are all there. When filing a bug, **Export this run** downloads this JSON as a JSONL file you can hand to the developer.
-
-![Loop raw trace JSON and latest injected text](/images/orchestrator/real-loop-rawtrace.png)
+Use **Export** at the top of the panel to download the run as JSON (handy for bug reports).
 
 ::: warning persistTrace is experimental
-The settings panel's `persistTrace` toggle auto-persists every run's trace events to the extension data directory. **It's experimental right now** — there's no cross-platform-stable on-disk helper and the toggle defaults off. On-demand JSONL export from the trace popup is enough for everyday work; only flip `persistTrace` on when you specifically want to keep monitoring a chat's loop behaviour over time.
+The settings panel's `persistTrace` toggle auto-persists every run's events to the extension data directory. **It's experimental right now** — there's no cross-platform-stable on-disk helper and the toggle defaults off. The Run Panel's on-demand JSON export is enough for everyday work; only flip `persistTrace` on when you specifically want to keep monitoring a chat's loop behaviour over time.
 :::
 
 ## AI Iteration Studio for Loop
@@ -214,7 +186,7 @@ The Loop popup currently has no **Export Profile** / **Import Profile** buttons.
 
 | Setting | Description |
 |---|---|
-| `max_rounds` | Maximum rounds the loop can run (default 20, max 50) |
+| `max_rounds` | Maximum rounds the loop can run (default 40) |
 | `wall_clock_budget_ms` | Whole-loop wall-clock cap (default 300000 ms / 5 min) |
 | `system_prompt` | Loop agent's system instruction |
 | `tools.<namespace>.<verb>` | Per-tool enable toggle (`finalize` forced true) |
@@ -240,8 +212,8 @@ A: No — notes live in the current chat's persistent state. Floor-state's settl
 **Q: My loop got cut off after three rounds without tool calls — what now?**
 A: Check whether the system prompt gives the agent a clear "output shape". Most of the time the agent is "thinking" but not sure when to call `finalize`; adding "as soon as you have enough information to write the capsule, call `finalize` immediately" usually fixes it.
 
-**Q: I enabled `search_search` but the agent gets `SEARCH_UNAVAILABLE` / `SEARCH_DISABLED` — why?**
-A: The web tools forward to the [Search Tools](/features/search-tools) plugin. `SEARCH_UNAVAILABLE` means the plugin isn't loaded; `SEARCH_DISABLED` means it's loaded but disabled in its settings. Open the search-tools panel, pick a provider (DuckDuckGo / SearXNG / Brave), turn the master switch on, then retry.
+**Q: I enabled `search_search` but the agent gets `SEARCH_UNAVAILABLE` — why?**
+A: The web tools forward to the [Search Tools](/features/search-tools) plugin, which isn't loaded. Install / enable the search-tools extension and configure a provider (DuckDuckGo / SearXNG / Brave), then retry.
 
 ## Performance trade-offs
 
@@ -264,4 +236,11 @@ Concrete latency deltas, capsule-quality preferences, and total-token usage acro
 - [Agenda mode](/features/orchestrator/agenda) — Planner-driven dynamic dispatch
 - [Function Call Runtime](/improvements/function-call-runtime) — the runtime tool calls go through
 - [Memory Graph](/features/memory-graph) — data source behind the `memory_*` tools
+- [Custom tools](./custom-tools.md) — register your own tools or bridge SillyTavern function tools into the loop
 - [Notes](/features/orchestrator/notes) — panel usage and detailed concept reference for the open/close note model
+
+## Presets
+
+This mode's configuration can be saved as a named preset and switched in
+the editor panel. See [Orchestration Presets](./presets.md) for the full
+workflow.

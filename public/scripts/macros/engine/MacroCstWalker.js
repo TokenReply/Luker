@@ -8,7 +8,7 @@ import { MacroEngine } from './MacroEngine.js';
 import { parseFlags, createEmptyFlags, MacroFlagType } from './MacroFlags.js';
 import { MacroParser } from './MacroParser.js';
 import { MacroRegistry } from './MacroRegistry.js';
-import { isFalseBoolean } from '/scripts/utils.js';
+import { isFalseBoolean } from '../../utils.js';
 
 /**
  * @typedef {Object} MacroCall
@@ -640,7 +640,7 @@ class MacroCstWalker {
      * @returns {string} The result of the operation.
      */
     #executeVariableOperation(varName, isGlobal, operation, lazyValue) {
-        const ctx = SillyTavern.getContext();
+        const ctx = Luker.getContext();
         const vars = isGlobal ? ctx.variables.global : ctx.variables.local;
 
         /**

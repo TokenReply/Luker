@@ -10,7 +10,7 @@
  *
  * Originated in `extensions/orchestrator/line-diff.js`, lifted into the
  * iteration-studio shell as `inline-text-diff.js`, then deleted with the
- * shell in Stage 6 of the library overhaul. Re-introduced here as a
+ * shell in the library overhaul. Re-introduced here as a
  * generic, i18n-injectable building block — no shell coupling, no
  * sibling `i18n.js` dependency. Pairs with `zoom-overlay.js`, which
  * popups call once via `attachZoomOverlay(popupRoot)`.
@@ -25,6 +25,7 @@ const LINE_DIFF_LONG_CHAR_THRESHOLD = 900;
 const LINE_DIFF_LONG_LINE_THRESHOLD = 18;
 const LINE_DIFF_LCS_MAX_CELLS = 240000;
 const NARROW_VIEWPORT_BREAKPOINT = 720;
+const NARROW_VIEWPORT_MEDIA_QUERY = `(max-width: ${NARROW_VIEWPORT_BREAKPOINT - 1}px)`;
 
 /**
  * Below ~720 CSS px the wider iter-popup bubble accumulates several short
@@ -33,9 +34,75 @@ const NARROW_VIEWPORT_BREAKPOINT = 720;
  * narrow viewports — the user can tap any specific diff to expand. The
  * companion narrow-viewport rules in `text-diff.css` keep an expanded
  * card paint-bounded so opening one doesn't fall back into the same bug.
+ *
+ * Cached at module init via `matchMedia` so the renderer hot path never
+ * reads `window.innerWidth`. The legacy per-call read forced a synchronous
+ * layout pass on every diff card; under iter-studio's bus-driven render
+ * loop a single chat send burned ~25s of main thread on
+ * `get innerWidth` alone. A matchMedia change listener updates the cache
+ * when the user resizes across the breakpoint or rotates a device, so
+ * collapse-on-narrow stays correct without polling layout.
  */
+let narrowViewportCached = false;
+let narrowViewportMql = null;
+
+function readNarrowViewportFromMediaQuery() {
+    if (typeof globalThis === 'undefined') return false;
+    const win = globalThis.window;
+    if (!win || typeof win.matchMedia !== 'function') {
+        // No matchMedia (older test stubs, node environments) — fall back
+        // to a single innerWidth read so behaviour is correct, but only
+        // once per cache miss instead of once per renderer call.
+        const width = Number(win?.innerWidth);
+        return Number.isFinite(width) && width < NARROW_VIEWPORT_BREAKPOINT;
+    }
+    try {
+        const mql = win.matchMedia(NARROW_VIEWPORT_MEDIA_QUERY);
+        return Boolean(mql?.matches);
+    } catch {
+        return false;
+    }
+}
+
+function refreshNarrowViewportCache() {
+    narrowViewportCached = readNarrowViewportFromMediaQuery();
+}
+
+function initNarrowViewportCache() {
+    if (typeof globalThis === 'undefined') return;
+    const win = globalThis.window;
+    if (!win || typeof win.matchMedia !== 'function') {
+        refreshNarrowViewportCache();
+        return;
+    }
+    try {
+        narrowViewportMql = win.matchMedia(NARROW_VIEWPORT_MEDIA_QUERY);
+        narrowViewportCached = Boolean(narrowViewportMql?.matches);
+        if (typeof narrowViewportMql.addEventListener === 'function') {
+            narrowViewportMql.addEventListener('change', (event) => {
+                narrowViewportCached = Boolean(event?.matches);
+            });
+        }
+    } catch {
+        refreshNarrowViewportCache();
+    }
+}
+
+initNarrowViewportCache();
+
 function isNarrowViewport() {
-    return typeof window !== 'undefined' && window.innerWidth < NARROW_VIEWPORT_BREAKPOINT;
+    return narrowViewportCached;
+}
+
+/**
+ * Re-read the narrow-viewport state from the underlying matchMedia.
+ * Exported for test wiring only — production callers should never need
+ * this because the matchMedia change listener keeps the cache in sync.
+ * The renderer is the hot path; the helper exists so cache invariants
+ * can be verified without invoking the renderer.
+ */
+export function _testOnly_refreshNarrowViewport() {
+    refreshNarrowViewportCache();
 }
 
 export const STYLESHEET_ID = 'luker_lib_diff_stylesheet';
@@ -331,10 +398,6 @@ function defaultI18n(s) {
     return String(s ?? '');
 }
 
-function applyI18nFormat(template, ...values) {
-    return String(template ?? '').replace(/\$\{(\d+)\}/g, (_, index) => String(values[Number(index)] ?? ''));
-}
-
 /**
  * Render an HTML `<details>` block containing a side-by-side word/line
  * LCS diff of `beforeValue` vs `afterValue`. The returned markup is safe
@@ -386,8 +449,7 @@ export function renderInlineTextDiffHtml(beforeValue, afterValue, optionsOrLabel
     // `${0}` / `${1}` placeholders (substituted them to empty) and the
     // diff summary rendered as "Line diff (+ -)" — visually identical to
     // the apply-label bug fixed in the CEA studio.
-    const translatedSummary = i18n('Line diff (+${0} -${1})', payload.added, payload.removed);
-    const summary = applyI18nFormat(translatedSummary, payload.added, payload.removed);
+    const summaryLabel = i18n('Line diff');
     const safeLabel = escapeHtml(String(fileLabel));
     const renderedRows = buildLineDiffVisualRows(payload.operations);
     const expandLabel = escapeHtml(i18n('Expand diff'));
@@ -401,8 +463,12 @@ export function renderInlineTextDiffHtml(beforeValue, afterValue, optionsOrLabel
 <details class="luker_lib_diff"${(forceOpen || (payload.openByDefault && !isNarrowViewport())) ? ' open' : ''}>
     <summary>
         <span class="luker_lib_diff_summary_main">
-            <span>${escapeHtml(summary)}</span>
-            <span class="luker_lib_diff_meta">=${escapeHtml(String(payload.unchanged))}</span>
+            <span>${escapeHtml(summaryLabel)}</span>
+            <span class="luker_lib_diff_meta">
+                <span class="luker_lib_diff_meta_add">+${escapeHtml(String(payload.added))}</span>
+                <span class="luker_lib_diff_meta_del">-${escapeHtml(String(payload.removed))}</span>
+                <span>=${escapeHtml(String(payload.unchanged))}</span>
+            </span>
         </span>
         ${expandBtnHtml}
     </summary>

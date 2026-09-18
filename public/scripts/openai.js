@@ -16,7 +16,6 @@ import {
     extension_prompt_roles,
     extension_prompt_types,
     Generate,
-    deleteAllPresetState,
     getExtensionPrompt,
     getExtensionPromptMaxDepth,
     getMediaDisplay,
@@ -44,13 +43,21 @@ import {
     PromptManager,
     promptManagerDefaultPromptOrders,
 } from './PromptManager.js';
+import {
+    applyAttachedPromptsToMessages,
+    applyPromptManagerOverrides,
+    getPromptInjectionGroups,
+    getRelativePromptById,
+    isPromptInjectionPosition,
+} from './prompt-injections.js';
 
 import { forceCharacterEditorTokenize, getCustomStoppingStrings, persona_description_positions, power_user } from './power-user.js';
 import { SECRET_KEYS, secret_state, writeSecret } from './secrets.js';
 import { extension_settings } from './extensions.js';
 import { acquire as acquireRequestSlot } from './extensions/connection-manager/request-throttler.js';
 import { getMaxRequestRetries } from './extensions/connection-manager/max-retries.js';
-import { withRetry } from './request-retry.js';
+import { withProfileRetry } from './extensions/connection-manager/profile-retry.js';
+import { normalizeStreamingFinishReason } from './extensions/connection-manager/auto-continue-truncated.js';
 
 import { getEventSourceStream } from './sse-stream.js';
 import {
@@ -77,15 +84,19 @@ import {
     textValueMatcher,
     uuidv4,
 } from './utils.js';
-import { countTokensOpenAIAsync, countTokensOpenAIItemsAsync, getTokenizerModel } from './tokenizers.js';
+import { countTokensOpenAIAsync, countTokensOpenAIItemsAsync, getEncodingTokenizerType, getTokenizerModel, tokenizers } from './tokenizers.js';
+import { extractStreamingUsage, mergeStreamingUsage } from './openai-streaming-usage.js';
+import { createResponsesEventAdapter, responsesResultToChatCompletion } from './openai-responses.js';
+import { setLastUsage } from './last-usage.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
 import { persistPreset } from './preset-persistence.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
-import { ARGUMENT_TYPE, SlashCommandArgument } from './slash-commands/SlashCommandArgument.js';
+import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from './slash-commands/SlashCommandArgument.js';
 import { renderTemplateAsync } from './templates.js';
 import { SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js';
+import { commonEnumProviders } from './slash-commands/SlashCommandCommonEnumsProvider.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
 import { ToolManager } from './tool-calling.js';
@@ -114,6 +125,20 @@ import {
 } from './extensions/function-call-runtime.js';
 import { syncNanoGptProvidersForModel, syncOpenRouterProvidersForModel, updateNanoGptProvidersWarning, updateOpenRouterProvidersWarning } from './textgen-models.js';
 import { unescapeMacroBracesInRequestData } from './macros/util/escape.js';
+import { encodeCardBoundOptionValue, decodeCardBoundOptionValue } from './character/preset-ref-codec.js';
+import { readSelectedPresetRef, decideSavePresetDispatch } from './character/save-dispatch.js';
+import { hasUnsavedOpenAIPresetChanges as hasUnsavedOpenAIPresetChangesImpl } from './character/has-unsaved-openai-preset-changes.js';
+import { updateCharacterBoundPresetActiveState, clearCharacterBoundActiveAfterRemoval } from './character/character-bound-preset-state-sync.js';
+import {
+    listCharacterBoundPresets,
+    readCharacterBoundState,
+    getCharacterBoundPreset,
+    addCharacterBoundPreset,
+    updateCharacterBoundPreset,
+    setCharacterBoundDefault,
+    clearAllCharacterBoundPresets,
+} from './character/presets.js';
+import { getContext } from './st-context.js';
 
 export {
     openai_messages_count,
@@ -127,6 +152,10 @@ export {
     getLastOpenAIGenerationId,
     bindCurrentChatCompletionPresetToCharacter,
     clearCharacterBoundChatCompletionPreset,
+    maybeApplyCharacterBoundPreset,
+    getCurrentPresetBodyForBinding,
+    saveOpenAIPreset,
+    hasUnsavedOpenAIPresetChanges,
     TokenHandler,
     IdentifierNotFoundError,
     Message,
@@ -212,6 +241,51 @@ let lastOpenAIReplyPersistedByServer = false;
 let lastOpenAIGenerationId = '';
 let openAIPresetChangeNotificationToken = 0;
 
+// Tracks the in-flight remote status check for the current chat-completion
+// source. Consumers that must observe a truly-populated model dropdown
+// (connection profile apply, iter-studio, /model slash command from scripts)
+// should `await whenChatCompletionModelListReady()` — which resolves as soon
+// as the current fetch settles (or immediately, when nothing is in flight).
+// Anything that starts a status check MUST call beginChatCompletionModelListLoad()
+// so the promise is armed; saveModelList() and the getStatusOpen() error path
+// both settle it. Without this, /model would race the fetch and Fuse-fallback
+// to the first datalist option (e.g. claude-opus-4-7). See modelCallback().
+let pendingChatCompletionModelListPromise = null;
+let pendingChatCompletionModelListResolve = null;
+
+function beginChatCompletionModelListLoad() {
+    // Replace any previous unresolved promise — cancelStatusCheck() will have
+    // aborted the corresponding fetch, so nothing will ever resolve it.
+    if (pendingChatCompletionModelListResolve) {
+        try { pendingChatCompletionModelListResolve(); } catch { /* noop */ }
+    }
+    pendingChatCompletionModelListPromise = new Promise((resolve) => {
+        pendingChatCompletionModelListResolve = resolve;
+    });
+    return pendingChatCompletionModelListPromise;
+}
+
+function settleChatCompletionModelListLoad() {
+    const resolve = pendingChatCompletionModelListResolve;
+    pendingChatCompletionModelListResolve = null;
+    pendingChatCompletionModelListPromise = null;
+    if (resolve) {
+        try { resolve(); } catch { /* noop */ }
+    }
+}
+
+/**
+ * Resolves when the current chat-completion source has a fully populated
+ * model dropdown — i.e. either no /status fetch is in flight, or the one
+ * that is in flight has finished calling saveModelList().
+ * @returns {Promise<void>}
+ */
+export async function whenChatCompletionModelListReady() {
+    if (pendingChatCompletionModelListPromise) {
+        await pendingChatCompletionModelListPromise;
+    }
+}
+
 function summarizeLukerPersistTargetForDebug(persistTarget) {
     if (!persistTarget || typeof persistTarget !== 'object') {
         return null;
@@ -248,14 +322,69 @@ function logOpenAILukerPersistenceDebug(phase, details = {}) {
 const characterBoundPresetState = {
     active: false,
     previousPreset: '',
-    runtimeOptionValue: '__luker_char_bound_preset__',
-    runtimePresetName: '',
-    runtimePresetBody: null,
+    // Multi-slot: maps encoded option value (see preset-ref-codec.js) to the
+    // preset body cached for onSettingsPresetChange lookup. Populated on
+    // maybeApplyCharacterBoundPreset; cleared on removeCharacterBoundRuntimeOptions.
+    // (Task 3 replaces single runtimeOptionValue/runtimePresetName/runtimePresetBody.)
+    runtimeOptions: new Map(),
 };
+
+// Test observability hook. Exposed as read-only reference so e2e specs can
+// assert invariants I / III (characterBoundPresetState.active ≡ ghost DOM-
+// selected; previousPreset preserved across ghost ↔ global toggles) against
+// the live in-memory field the refactor is defined against. The `__` prefix
+// signals "internal, don't consume from third-party extensions" — Luker's
+// other preset e2es (39/40/41/42/45/46/49) assert on the DOM signal
+// (`option[data-luker-char-bound="1"]`); this hook only exists because
+// Invariant III cannot be observed from the DOM alone.
+if (typeof window !== 'undefined') {
+    Object.defineProperty(window, '__characterBoundPresetState', {
+        get() { return characterBoundPresetState; },
+        configurable: true,
+    });
+}
+
+/**
+ * Read-only accessor for the currently-active card-bound ghost option's
+ * body cache. Returns `null` when no ghost option is selected on
+ * `#settings_preset_openai`.
+ *
+ * Exposed so `preset-manager.getPresetList()` can synthesize a read-only
+ * view row for the ghost preset — upstream SillyTavern's implicit
+ * contract is that `getPresetList().presets[preset_names[name]]` (and
+ * the numeric-index sibling `presets[Number(getSelectedPreset())]`)
+ * always resolve to the currently-active preset body. Luker's ghost
+ * `<option>` breaks that contract for card-bound bindings because its
+ * `value` is an opaque encoded string (`__luker_card__::…`) rather than
+ * a numeric index into the global `openai_settings` array. Every
+ * third-party extension that follows the upstream idiom (JS-Slash-Runner
+ * / TavernHelper, etc.) then reads `undefined` and silently drops its
+ * per-preset state.
+ *
+ * Encapsulation: we return a shallow structuredClone of the cached body
+ * so callers cannot mutate the live cache; the two identifier fields
+ * (`name`, `ghostValue`) are strings and safe to hand out.
+ *
+ * @returns {{ name: string, ghostValue: string, body: object } | null}
+ */
+export function getActiveCardBoundGhostSnapshot() {
+    if (typeof document === 'undefined') return null;
+    const selectedOption = document.querySelector('#settings_preset_openai option:checked');
+    if (!selectedOption || selectedOption.getAttribute('data-luker-char-bound') !== '1') {
+        return null;
+    }
+    const ghostValue = String(selectedOption.value ?? '');
+    const cached = characterBoundPresetState?.runtimeOptions?.get?.(ghostValue);
+    if (!cached || !cached.body || typeof cached.body !== 'object') {
+        return null;
+    }
+    return {
+        name: String(cached.name ?? selectedOption.textContent ?? '').trim(),
+        ghostValue,
+        body: structuredClone(cached.body),
+    };
+}
 let lastOpenAIPresetSelectValue = '';
-let characterJsonDataWorker = null;
-let characterJsonDataWorkerRequestId = 0;
-const characterJsonDataWorkerPending = new Map();
 
 function scheduleOpenAIPresetChangeNotifications(presetName) {
     const token = ++openAIPresetChangeNotificationToken;
@@ -282,6 +411,7 @@ export const chat_completion_sources = {
     VERTEXAI: 'vertexai',
     MISTRALAI: 'mistralai',
     CUSTOM: 'custom',
+    OPENAI_RESPONSES: 'openai_responses',
     COHERE: 'cohere',
     PERPLEXITY: 'perplexity',
     GROQ: 'groq',
@@ -433,6 +563,7 @@ const sensitiveFields = [
     'proxy_password',
     'base_url',
     'custom_url',
+    'responses_url',
     'custom_include_body',
     'custom_exclude_body',
     'custom_include_headers',
@@ -492,6 +623,7 @@ export const settingsToUpdate = {
     cometapi_model: ['#model_cometapi_select', 'cometapi_model', false, true],
     custom_model: ['#custom_model_id', 'custom_model', false, true],
     custom_url: ['#custom_api_url_text', 'custom_url', false, true],
+    responses_url: ['#responses_url_text', 'responses_url', false, true],
     custom_include_body: ['#custom_include_body', 'custom_include_body', false, true],
     custom_exclude_body: ['#custom_exclude_body', 'custom_exclude_body', false, true],
     custom_include_headers: ['#custom_include_headers', 'custom_include_headers', false, true],
@@ -534,6 +666,10 @@ export const settingsToUpdate = {
     inline_image_quality: ['#openai_inline_image_quality', 'inline_image_quality', false, false],
     continue_prefill: ['#continue_prefill', 'continue_prefill', true, false],
     continue_postfix: ['#continue_postfix', 'continue_postfix', false, false],
+    kimi_partial_mode: ['#kimi_partial_mode', 'kimi_partial_mode', true, false],
+    kimi_partial_content: ['#kimi_partial_content', 'kimi_partial_content', false, false],
+    kimi_partial_name_source: ['#kimi_partial_name_source', 'kimi_partial_name_source', false, false],
+    kimi_partial_name: ['#kimi_partial_name', 'kimi_partial_name', false, false],
     function_calling: ['#openai_function_calling', 'function_calling', true, false],
     function_calling_plain_text: ['#connection_profile_function_calling_plain_text', 'function_calling_plain_text', true, true],
     function_calling_plain_text_error_retry: ['#connection_profile_function_calling_plain_text_error_retry', 'function_calling_plain_text_error_retry', true, true],
@@ -542,6 +678,8 @@ export const settingsToUpdate = {
     claude_caching_at_depth: ['#connection_profile_claude_caching_at_depth', 'claude_caching_at_depth', false, true],
     claude_extended_ttl: ['#connection_profile_claude_extended_ttl', 'claude_extended_ttl', true, true],
     gemini_enable_system_prompt_cache: ['#connection_profile_gemini_enable_system_prompt_cache', 'gemini_enable_system_prompt_cache', true, true],
+    gemini_enable_history_cache: ['#connection_profile_gemini_enable_history_cache', 'gemini_enable_history_cache', true, true],
+    gemini_cache_keep_recent_turns: ['#connection_profile_gemini_cache_keep_recent_turns', 'gemini_cache_keep_recent_turns', false, true],
     tool_call_recurse_limit: ['#tool_call_recurse_limit', 'tool_call_recurse_limit', false, false],
     show_thoughts: ['#openai_show_thoughts', 'show_thoughts', true, false],
     reasoning_effort: ['#openai_reasoning_effort', 'reasoning_effort', false, false],
@@ -762,6 +900,8 @@ const default_settings = {
     custom_include_body: '',
     custom_exclude_body: '',
     custom_include_headers: '',
+    responses_url: '',
+    openai_responses_model: '',
     openrouter_model: openrouter_website_model,
     openrouter_use_fallback: false,
     openrouter_providers: [],
@@ -774,10 +914,14 @@ const default_settings = {
     chat_completion_source: chat_completion_sources.OPENAI,
     max_context_unlocked: false,
     show_external_models: false,
-    custom_models_by_source: {},
+    chat_completion_custom_models: [],
     proxy_password: '',
     assistant_prefill: '',
     assistant_impersonation: '',
+    kimi_partial_mode: false,
+    kimi_partial_content: '',
+    kimi_partial_name_source: '',
+    kimi_partial_name: '',
     use_sysprompt: false,
     vertexai_auth_mode: 'express',
     vertexai_region: 'us-central1',
@@ -795,6 +939,8 @@ const default_settings = {
     claude_caching_at_depth: -1,
     claude_extended_ttl: false,
     gemini_enable_system_prompt_cache: false,
+    gemini_enable_history_cache: false,
+    gemini_cache_keep_recent_turns: 2,
     tool_call_recurse_limit: 5,
     names_behavior: character_names_behavior.DEFAULT,
     continue_postfix: continue_postfix_types.SPACE,
@@ -922,6 +1068,12 @@ function setOpenAIMessages(chat) {
         const isOtherGroupMember = selected_group && chat[j].name !== name2;
         const signature = isSameModel && !isOtherGroupMember ? chat[j]?.extra?.reasoning_signature : null;
         const reasoning = isSameModel && !isOtherGroupMember ? String(chat[j]?.extra?.reasoning ?? '') : '';
+        const reasoningBlocks = isSameModel && !isOtherGroupMember && Array.isArray(chat[j]?.extra?.reasoning_blocks)
+            ? chat[j].extra.reasoning_blocks
+            : null;
+        const reasoningDetails = isSameModel && !isOtherGroupMember && Array.isArray(chat[j]?.extra?.reasoning_details)
+            ? chat[j].extra.reasoning_details
+            : null;
 
         // Remove reasoning metadata from invocations if the API/model don't match
         if (Array.isArray(invocations) && invocations.length > 0) {
@@ -953,7 +1105,7 @@ function setOpenAIMessages(chat) {
             continue;
         }
 
-        messages[i] = { 'role': role, 'content': content, name: name, 'media': media, 'mediaDisplay': mediaDisplay, 'mediaIndex': mediaIndex, 'invocations': invocations, 'signature': signature, 'reasoning': reasoning };
+        messages[i] = { 'role': role, 'content': content, name: name, 'media': media, 'mediaDisplay': mediaDisplay, 'mediaIndex': mediaIndex, 'invocations': invocations, 'signature': signature, 'reasoning': reasoning, 'reasoning_blocks': reasoningBlocks, 'reasoning_details': reasoningDetails };
         j++;
     }
 
@@ -1264,6 +1416,15 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             const continueMessage = messages.splice(continueMessageIndex, 1)[0];
             const prompt = new Prompt(continueMessage);
             const chatMessage = await Message.fromPromptAsync(promptManager.preparePrompt(prompt));
+            if (typeof continueMessage.reasoning === 'string' && continueMessage.reasoning.length > 0) {
+                chatMessage.reasoning = continueMessage.reasoning;
+            }
+            if (Array.isArray(continueMessage.reasoning_blocks) && continueMessage.reasoning_blocks.length > 0) {
+                chatMessage.reasoning_blocks = continueMessage.reasoning_blocks;
+            }
+            if (Array.isArray(continueMessage.reasoning_details) && continueMessage.reasoning_details.length > 0) {
+                chatMessage.reasoning_details = continueMessage.reasoning_details;
+            }
             continueMessageCollection.add(chatMessage);
         }
         const continueNudgePrompt = new Prompt(promptObject);
@@ -1308,6 +1469,15 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             ? chatPrompt.invocations
             : [];
         const shouldCountSignature = invocations.length > 0 && includeSignature && Boolean(chatPrompt.signature);
+        const reasoning = typeof chatPrompt.reasoning === 'string' && chatPrompt.reasoning.length > 0
+            ? chatPrompt.reasoning
+            : null;
+        const reasoningBlocks = Array.isArray(chatPrompt.reasoning_blocks) && chatPrompt.reasoning_blocks.length > 0
+            ? chatPrompt.reasoning_blocks
+            : null;
+        const reasoningDetails = Array.isArray(chatPrompt.reasoning_details) && chatPrompt.reasoning_details.length > 0
+            ? chatPrompt.reasoning_details
+            : null;
         const chatMessageDefinition = {
             role: preparedPrompt.role,
             content: preparedPrompt.content,
@@ -1315,6 +1485,9 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             ...(messageName ? { name: messageName } : {}),
             ...(invocations.length > 0 ? { tool_calls: Message.formatToolCalls(invocations, includeSignature) } : {}),
             ...(shouldCountSignature ? { signature: chatPrompt.signature } : {}),
+            ...(reasoning ? { reasoning } : {}),
+            ...(reasoningBlocks ? { reasoning_blocks: reasoningBlocks } : {}),
+            ...(reasoningDetails ? { reasoning_details: reasoningDetails } : {}),
         };
         const chatMessageIndex = batchedMessageDefinitions.length;
         batchedMessageDefinitions.push(chatMessageDefinition);
@@ -1574,8 +1747,8 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
 
         const prompt = prompts.get(source);
 
-        if (prompt.injection_position === INJECTION_POSITION.ABSOLUTE) {
-            promptManager.log(`Skipping prompt ${source} because it is an absolute prompt`);
+        if (!isPromptInjectionPosition(prompt, INJECTION_POSITION.RELATIVE)) {
+            promptManager.log(`Skipping prompt ${source} because it is not a relative prompt`);
             return;
         }
 
@@ -1621,12 +1794,14 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
     chatCompletion.setOverriddenPrompts(prompts.overriddenPrompts);
     const controlPrompts = new MessageCollection('controlPrompts');
 
-    const impersonateMessage = await Message.fromPromptAsync(prompts.get('impersonate')) ?? null;
-    if (type === 'impersonate') controlPrompts.add(impersonateMessage);
+    const impersonatePrompt = getRelativePromptById(prompts, 'impersonate');
+    const impersonateMessage = impersonatePrompt ? await Message.fromPromptAsync(impersonatePrompt) : null;
+    if (type === 'impersonate' && impersonateMessage) controlPrompts.add(impersonateMessage);
 
     // Add quiet prompt to control prompts
     // This should always be last, even in control prompts. Add all further control prompts BEFORE this prompt
-    const quietPromptMessage = await Message.fromPromptAsync(prompts.get('quietPrompt')) ?? null;
+    const quietPromptEntry = getRelativePromptById(prompts, 'quietPrompt');
+    const quietPromptMessage = quietPromptEntry ? await Message.fromPromptAsync(quietPromptEntry) : null;
     if (quietPromptMessage && quietPromptMessage.content) {
         if (isImageInliningSupported() && quietImage) {
             await quietPromptMessage.addImage(quietImage);
@@ -1639,18 +1814,7 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
 
     // Add ordered system and user prompts
     const systemPrompts = ['nsfw', 'jailbreak'];
-    const userRelativePrompts = prompts.collection
-        .filter((prompt) => false === prompt.system_prompt && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE)
-        .reduce((acc, prompt) => {
-            acc.push(prompt.identifier);
-            return acc;
-        }, []);
-    const absolutePrompts = prompts.collection
-        .filter((prompt) => prompt.injection_position === INJECTION_POSITION.ABSOLUTE)
-        .reduce((acc, prompt) => {
-            acc.push(prompt);
-            return acc;
-        }, []);
+    const { userRelativePromptIds: userRelativePrompts, absolutePrompts, attachedPrompts } = getPromptInjectionGroups(prompts);
 
     for (const identifier of [...systemPrompts, ...userRelativePrompts]) {
         await addToChatCompletion(identifier);
@@ -1663,6 +1827,9 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
     if (bias && bias.trim().length) await addToChatCompletion('bias');
 
     const injectToMain = async (/** @type {Prompt} */ prompt, /** @type {string|number} */ position) => {
+        if (!isPromptInjectionPosition(prompt, INJECTION_POSITION.RELATIVE)) {
+            return;
+        }
         if (chatCompletion.has('main')) {
             const message = await Message.fromPromptAsync(prompt);
             chatCompletion.insert(message, 'main', position);
@@ -1712,6 +1879,17 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
         const toolMessage = [{ role: 'user', content: JSON.stringify(toolData) }];
         const toolTokens = await tokenHandler.countAsync(toolMessage);
         chatCompletion.reserveBudget(toolTokens);
+    }
+
+    // Apply attach-existing prompts before later prompt assembly mutates the history.
+    // This keeps indexing anchored to real chat turns instead of synthetic completion rows.
+    if (attachedPrompts.length > 0) {
+        applyAttachedPromptsToMessages(attachedPrompts, messages, {
+            warn: (msg) => {
+                console.warn(msg);
+                toastr.warning(msg);
+            },
+        });
     }
 
     // Displace the message to be continued from its original position before performing in-chat injections
@@ -1860,17 +2038,8 @@ async function preparePromptsForChatCompletion({ scenario, charPersonality, name
     systemPrompts.forEach(prompt => {
         const collectionPrompt = prompts.get(prompt.identifier);
 
-        // Apply system prompt role/depth overrides if they set in the prompt manager
-        if (collectionPrompt) {
-            // In-Chat / Relative
-            prompt.injection_position = collectionPrompt.injection_position ?? prompt.injection_position;
-            // Depth for In-Chat
-            prompt.injection_depth = collectionPrompt.injection_depth ?? prompt.injection_depth;
-            // Priority for In-Chat
-            prompt.injection_order = collectionPrompt.injection_order ?? prompt.injection_order;
-            // Role (system, user, assistant)
-            prompt.role = collectionPrompt.role ?? prompt.role;
-        }
+        // Apply system prompt overrides (position/depth/order/role/attach_*) from the prompt manager
+        applyPromptManagerOverrides(prompt, collectionPrompt);
 
         const newPrompt = promptManager.preparePrompt(prompt);
         const markerIndex = prompts.index(prompt.identifier);
@@ -2120,6 +2289,8 @@ export function getChatCompletionModel(settings = null) {
             return settings.mistralai_model;
         case chat_completion_sources.CUSTOM:
             return settings.custom_model;
+        case chat_completion_sources.OPENAI_RESPONSES:
+            return settings.openai_responses_model;
         case chat_completion_sources.COHERE:
             return settings.cohere_model;
         case chat_completion_sources.PERPLEXITY:
@@ -2169,14 +2340,25 @@ function getOpenRouterModelTemplate(option) {
         return option.text;
     }
 
-    let tokens_dollar = Number(1 / (1000 * model.pricing?.prompt));
-    let tokens_rounded = (Math.round(tokens_dollar * 1000) / 1000).toFixed(0);
+    const promptPrice = Number(model.pricing?.prompt);
+    let price = 'Unknown';
+    if (Number.isFinite(promptPrice)) {
+        if (promptPrice === 0) {
+            price = 'Free';
+        } else {
+            const tokens_rounded = Math.round(1 / promptPrice / 1000).toFixed(0);
+            price = `${tokens_rounded}k t/$ `;
+        }
+    }
 
-    const price = 0 === Number(model.pricing?.prompt) ? 'Free' : `${tokens_rounded}k t/$ `;
+    const contextLength = Number(model.context_length);
+    const ctxSegment = Number.isFinite(contextLength) && contextLength > 0
+        ? `${contextLength} ctx | `
+        : '';
 
     return $((`
         <div class="flex-container flexFlowColumn" title="${DOMPurify.sanitize(model.id)}">
-            <div><strong>${DOMPurify.sanitize(model.name)}</strong> | ${model.context_length} ctx | <small>${price}</small></div>
+            <div><strong>${DOMPurify.sanitize(model.name || model.id)}</strong> | ${ctxSegment}<small>${price}</small></div>
         </div>
     `));
 }
@@ -2347,6 +2529,7 @@ const sourceModelBindings = {
     [chat_completion_sources.DEEPSEEK]: { settingKey: 'deepseek_model', selector: '#deepseek_model_id', extraSelectors: ['#model_deepseek_select_fill', '#model_deepseek_select'] },
     [chat_completion_sources.AIMLAPI]: { settingKey: 'aimlapi_model', selector: '#model_aimlapi_select' },
     [chat_completion_sources.CUSTOM]: { settingKey: 'custom_model', selector: '#model_custom_select', extraSelectors: ['#model_custom_select_fill'] },
+    [chat_completion_sources.OPENAI_RESPONSES]: { settingKey: 'openai_responses_model', selector: '#model_responses_select' },
     [chat_completion_sources.XAI]: { settingKey: 'xai_model', selector: '#xai_model_id', extraSelectors: ['#model_xai_select_fill', '#model_xai_select'] },
     [chat_completion_sources.POLLINATIONS]: { settingKey: 'pollinations_model', selector: '#model_pollinations_select' },
     [chat_completion_sources.COMETAPI]: { settingKey: 'cometapi_model', selector: '#model_cometapi_select' },
@@ -2381,51 +2564,36 @@ function parseCustomModelList(text) {
     return result;
 }
 
-function normalizeCustomModelsBySource(value) {
-    const normalized = {};
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        return normalized;
+function normalizeCustomModels(value) {
+    if (!Array.isArray(value)) {
+        return [];
     }
-
-    for (const [rawSource, rawModels] of Object.entries(value)) {
-        const source = String(rawSource || '').trim();
-        if (!source || !sourceModelBindings[source]) {
+    const seen = new Set();
+    const result = [];
+    for (const raw of value) {
+        const id = String(raw || '').trim();
+        if (!id || seen.has(id)) {
             continue;
         }
-
-        const models = Array.isArray(rawModels)
-            ? rawModels.map(x => String(x || '').trim()).filter(Boolean)
-            : parseCustomModelList(String(rawModels || ''));
-
-        if (!models.length) {
-            continue;
-        }
-
-        normalized[source] = [...new Set(models)];
+        seen.add(id);
+        result.push(id);
     }
+    return result;
+}
 
+function getCustomModels() {
+    const normalized = normalizeCustomModels(oai_settings.chat_completion_custom_models);
+    oai_settings.chat_completion_custom_models = normalized;
     return normalized;
 }
 
-function getCustomModelsForSource(source = oai_settings.chat_completion_source) {
-    const normalized = normalizeCustomModelsBySource(oai_settings.custom_models_by_source);
-    oai_settings.custom_models_by_source = normalized;
-    return normalized[source] ?? [];
+function setCustomModels(modelIds) {
+    oai_settings.chat_completion_custom_models = normalizeCustomModels(modelIds);
 }
 
-function setCustomModelsForSource(source, modelIds) {
-    const normalized = normalizeCustomModelsBySource(oai_settings.custom_models_by_source);
-    if (Array.isArray(modelIds) && modelIds.length > 0) {
-        normalized[source] = [...new Set(modelIds.map(id => String(id || '').trim()).filter(Boolean))];
-    } else {
-        delete normalized[source];
-    }
-    oai_settings.custom_models_by_source = normalized;
-}
-
-function mergeModelRecordsWithCustom(models, source = oai_settings.chat_completion_source) {
+function mergeModelRecordsWithCustom(models) {
     const merged = Array.isArray(models) ? models.map(model => ({ ...model })) : [];
-    const customModels = getCustomModelsForSource(source);
+    const customModels = getCustomModels();
     if (!customModels.length) {
         return merged;
     }
@@ -2433,7 +2601,7 @@ function mergeModelRecordsWithCustom(models, source = oai_settings.chat_completi
     const existing = new Set(merged.map(model => String(model?.id || '').trim()).filter(Boolean));
     for (const modelId of customModels) {
         if (!existing.has(modelId)) {
-            merged.push({ id: modelId });
+            merged.push({ id: modelId, name: modelId, isCustom: true });
             existing.add(modelId);
         }
     }
@@ -2451,49 +2619,81 @@ function appendMissingModelOptions($select, modelIds) {
         if (!modelId || existing.has(modelId)) {
             continue;
         }
-        $select.append(new Option(modelId, modelId));
+        const option = new Option(modelId, modelId);
+        option.dataset.customModel = '1';
+        $select.append(option);
         existing.add(modelId);
     }
 }
 
-function applyCustomModelsToCurrentSource({ triggerModelChange = false, includeSelected = true } = {}) {
+function removeStaleCustomModelOptions($select, keepIds) {
+    if (!$select?.length) {
+        return;
+    }
+    $select.find('option[data-custom-model="1"]').each(function () {
+        const value = String(this.value || '').trim();
+        if (!keepIds.has(value)) {
+            $(this).remove();
+        }
+    });
+}
+
+function syncCustomModelsToModelPicker({ triggerModelChange = false } = {}) {
     const source = oai_settings.chat_completion_source;
     const binding = getModelBindingForSource(source);
     if (!binding) {
         return;
     }
 
-    const customModels = getCustomModelsForSource(source);
-    const selectedModel = String(oai_settings[binding.settingKey] || '').trim();
-    const allModels = (includeSelected && selectedModel) ? [...customModels, selectedModel] : customModels;
+    // Only sync the user-declared custom-models list to the picker's
+    // option set for the currently-active source. The list itself is
+    // profile-scoped (owned by the active connection profile via
+    // oai_settings.chat_completion_custom_models buffer + profile
+    // snapshot), not per-source; sources without a picker binding
+    // simply skip the sync.
+    //
+    // Historically this function ALSO appended `oai_settings.<src>_model`
+    // and forced `.val()` on it, which was wrong: it fabricated evidence
+    // that a model exists in the source when it may not (typo, stale value
+    // from a different source, a name the provider dropped). That silently
+    // masked real 4xx errors and, on boot, tripped an HTML spec chain:
+    // append into a selectedIndex=-1 <select> flips selectedIndex to 0,
+    // and then the delayed remove of the same option (from a subsequent
+    // call with an empty keepIds set) collapsed the picker back to
+    // options[0] — surfacing as "picker always shows the first entry
+    // after auto-connect".
+    //
+    // The picker's selection is now owned exclusively by
+    // syncSourceModelInputs (which .val(saved) only if saved is actually
+    // in the fetched/declared option list, else selectedIndex=-1). The
+    // text input remains the source of truth for the request; if the
+    // provider doesn't recognize it, that surfaces on the actual request
+    // — no UI fiction here.
+    const customModels = getCustomModels();
+    const keepIds = new Set(customModels);
 
     const targets = [binding.selector, ...(binding.extraSelectors || [])];
     for (const selector of targets) {
-        appendMissingModelOptions($(selector), allModels);
+        const $select = $(selector);
+        removeStaleCustomModelOptions($select, keepIds);
+        appendMissingModelOptions($select, customModels);
     }
 
-    if (includeSelected && selectedModel) {
-        const $select = $(binding.selector);
-        $select.val(selectedModel);
-        if (triggerModelChange) {
-            $select.trigger('change');
-        }
+    if (triggerModelChange) {
+        // Kept for callers that want the source-change downstream chain
+        // to fire (e.g. token counter updates that key off model picks).
+        // We DON'T inject a value — the picker's current .val() (whatever
+        // syncSourceModelInputs / user interaction last set) is what
+        // propagates.
+        $(binding.selector).trigger('change');
     }
 }
 
-function refreshCustomModelsEditorForCurrentSource() {
-    const source = oai_settings.chat_completion_source;
-    const binding = getModelBindingForSource(source);
+function refreshCustomModelsEditor() {
     const $textarea = $('#chat_completion_custom_models_text');
     const $applyButton = $('#chat_completion_custom_models_apply');
 
-    if (!binding) {
-        $textarea.val('').prop('disabled', true);
-        $applyButton.addClass('disabled').attr('aria-disabled', 'true');
-        return;
-    }
-
-    const customModels = getCustomModelsForSource(source);
+    const customModels = getCustomModels();
     $textarea.val(customModels.join('\n')).prop('disabled', false);
     $applyButton.removeClass('disabled').removeAttr('aria-disabled');
 }
@@ -2669,11 +2869,17 @@ function syncSourceModelInputs({ selectSelector, datalistSelector, modelList = [
     }
 
     // Reflect the saved id onto the picker so it tracks the text input.
+    // NOTE: on a <select> without an explicit <option value="">, jQuery
+    // .val('') is a no-op — selectedIndex stays put (or falls to 0 on first
+    // render), which makes the picker appear to "select" an unrelated model
+    // whenever the text input holds a value not present in the option list.
+    // Set selectedIndex = -1 directly to actually show "nothing selected".
     const savedId = String(savedModelId || '');
+    const selectEl = $select.get(0);
     if (savedId && $select.find(`option[value="${CSS.escape(savedId)}"]`).length > 0) {
         $select.val(savedId);
-    } else {
-        $select.val('');
+    } else if (selectEl) {
+        selectEl.selectedIndex = -1;
     }
 }
 
@@ -2693,7 +2899,8 @@ const INPUT_BASED_MODEL_BINDINGS = [
     { input: '#custom_model_id', select: '#model_custom_select', datalist: '#model_custom_select_fill', key: 'custom_model' },
 ];
 
-function saveModelList(data) {    model_list = mergeModelRecordsWithCustom(data, oai_settings.chat_completion_source);
+function saveModelList(data) {
+    model_list = mergeModelRecordsWithCustom(data);
     model_list.sort((a, b) => a?.id && b?.id && a.id.localeCompare(b.id));
 
     if (oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER) {
@@ -2705,13 +2912,17 @@ function saveModelList(data) {    model_list = mergeModelRecordsWithCustom(data,
             groupModelsByVendor(model_list, chat_completion_sources.OPENROUTER).forEach((models, vendor) => {
                 const optgroup = $('<optgroup>').attr('label', vendor);
                 models.forEach((model) => {
-                    optgroup.append($('<option>', { value: model.id, text: model.name }));
+                    const $option = $('<option>', { value: model.id, text: model.name || model.id });
+                    if (model.isCustom) $option.attr('data-custom-model', '1');
+                    optgroup.append($option);
                 });
                 $('#model_openrouter_select').append(optgroup);
             });
         } else {
             model_list.forEach((model) => {
-                $('#model_openrouter_select').append($('<option>', { value: model.id, text: model.name }));
+                const $option = $('<option>', { value: model.id, text: model.name || model.id });
+                if (model.isCustom) $option.attr('data-custom-model', '1');
+                $('#model_openrouter_select').append($option);
             });
         }
 
@@ -2896,6 +3107,20 @@ function saveModelList(data) {    model_list = mergeModelRecordsWithCustom(data,
         }
     }
 
+    if (oai_settings.chat_completion_source == chat_completion_sources.OPENAI_RESPONSES) {
+        $('#model_responses_select').empty();
+        model_list.forEach((model) => {
+            $('#model_responses_select').append(
+                $('<option>', {
+                    value: model.id,
+                    text: model.id,
+                }));
+        });
+
+        oai_settings.openai_responses_model = reconcileModelSelection('#model_responses_select', model_list, oai_settings.openai_responses_model);
+        $('#model_responses_select').val(oai_settings.openai_responses_model).trigger('change');
+    }
+
     if (oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS) {
         $('#model_pollinations_select').empty();
         model_list.forEach((model) => {
@@ -3065,7 +3290,14 @@ function saveModelList(data) {    model_list = mergeModelRecordsWithCustom(data,
         }
     }
 
-    applyCustomModelsToCurrentSource({ includeSelected: false });
+    syncCustomModelsToModelPicker();
+
+    // Notify listeners that the source-specific model picker has been
+    // repopulated. Anything that needs an accurate options list to run
+    // (e.g. the /model slash command) should await
+    // whenChatCompletionModelListReady() rather than subscribing here —
+    // the helper additionally handles the "nothing in flight" case.
+    eventSource.emit(event_types.CHATCOMPLETION_MODEL_LIST_LOADED, oai_settings.chat_completion_source);
 }
 
 /**
@@ -3551,6 +3783,15 @@ export async function createGenerationParameters(settings, model, type, messages
             ? Number(settings.claude_caching_at_depth)
             : -1;
         generate_data.gemini_enable_system_prompt_cache = Boolean(settings.gemini_enable_system_prompt_cache);
+        generate_data.gemini_enable_history_cache = Boolean(settings.gemini_enable_history_cache);
+        generate_data.gemini_cache_keep_recent_turns = Number(settings.gemini_cache_keep_recent_turns ?? 2);
+        if (generate_data.gemini_enable_history_cache) {
+            const target = buildLukerPersistTarget();
+            if (target) {
+                // Server-local identity only; never send chat names to OpenRouter.
+                generate_data.gemini_cache_session = JSON.stringify([target.kind, target.id, target.avatar_url, target.file_name]);
+            }
+        }
     }
 
     if (settings.chat_completion_source === chat_completion_sources.NANOGPT) {
@@ -3581,7 +3822,11 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.custom_url = settings.custom_url;
     }
 
-    if ([chat_completion_sources.CUSTOM, chat_completion_sources.DEEPSEEK, chat_completion_sources.CLAUDE].includes(settings.chat_completion_source)) {
+    if (settings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES) {
+        generate_data.responses_url = settings.responses_url;
+    }
+
+    if ([chat_completion_sources.CUSTOM, chat_completion_sources.DEEPSEEK, chat_completion_sources.CLAUDE, chat_completion_sources.OPENAI_RESPONSES].includes(settings.chat_completion_source)) {
         generate_data.custom_include_body = settings.custom_include_body;
         generate_data.custom_exclude_body = settings.custom_exclude_body;
         generate_data.custom_include_headers = settings.custom_include_headers;
@@ -3615,6 +3860,13 @@ export async function createGenerationParameters(settings, model, type, messages
     // https://api-docs.deepseek.com/api/create-chat-completion
     if (settings.chat_completion_source === chat_completion_sources.DEEPSEEK) {
         generate_data.top_p = generate_data.top_p || Number.EPSILON;
+        // DeepSeek thinking mode rejects `tool_choice` (returns 400). When reasoning_effort
+        // is set the backend enables thinking, so strip tool_choice here. `tools` stays,
+        // service falls back to auto behavior; callers that forced a named function
+        // (e.g. orchestrator agenda planner) must handle non-call via retry.
+        if (generate_data.reasoning_effort) {
+            delete generate_data.tool_choice;
+        }
     }
 
     if (settings.chat_completion_source === chat_completion_sources.XAI) {
@@ -3719,6 +3971,19 @@ export async function createGenerationParameters(settings, model, type, messages
             delete generate_data.top_p;
             delete generate_data.frequency_penalty;
             delete generate_data.presence_penalty;
+        }
+    }
+
+    if (settings.chat_completion_source === chat_completion_sources.MOONSHOT) {
+        generate_data.kimi_partial = settings.kimi_partial_mode === true;
+        if (settings.kimi_partial_mode === true) {
+            generate_data.kimi_partial_content = String(substituteParams(settings.kimi_partial_content ?? '') ?? '');
+            const kimiPartialName = settings.kimi_partial_name_source === 'manual'
+                ? String(substituteParams(settings.kimi_partial_name ?? '') ?? '')
+                : settings.kimi_partial_name_source === 'character' ? String(name2 ?? '') : '';
+            if (kimiPartialName) {
+                generate_data.kimi_partial_name = kimiPartialName;
+            }
         }
     }
 
@@ -3864,21 +4129,104 @@ function applyParsedPlainTextToolCallsToResponse(responseData, inspection) {
     return responseData;
 }
 
-async function postChatCompletionGenerateRequest(requestBody, signal, { quietErrors = false, apiPresetName = '' } = {}) {
-    const maxRetries = getMaxRequestRetries(apiPresetName);
+/**
+ * Detect a semantically-empty non-streaming chat-completion response.
+ * Empty iff every choice has no text content AND no tool_calls, and (for
+ * Claude native shape) `data.content[]` has no non-empty text block either.
+ * `data.error` responses are handled upstream (`if (data.error)` in
+ * `sendOpenAIRequest`) and are explicitly NOT treated as empty here.
+ * @param {any} data
+ * @returns {boolean}
+ */
+function isChatCompletionResponseEmpty(data) {
+    if (!data || typeof data !== 'object') return true;
+    if (data.error) return false;
 
-    const response = await withRetry(async () => {
-        return await fetch('/api/backends/chat-completions/generate', {
+    // Claude native shape: { content: [{type:'text', text:'...'}, ...] }
+    if (Array.isArray(data.content) && data.content.length > 0) {
+        const hasText = data.content.some(p => p?.type === 'text' && typeof p.text === 'string' && p.text.length > 0);
+        const hasToolUse = data.content.some(p => p?.type === 'tool_use');
+        if (hasText || hasToolUse) return false;
+    }
+
+    const choices = Array.isArray(data.choices) ? data.choices : [];
+    if (choices.length === 0) {
+        // No choices AND no Claude-shape content → empty
+        return !(Array.isArray(data.content) && data.content.length > 0);
+    }
+
+    return choices.every(choice => {
+        const msg = choice?.message ?? {};
+        const rawContent = msg.content ?? choice?.text;
+        let contentEmpty;
+        if (typeof rawContent === 'string') {
+            contentEmpty = rawContent.length === 0;
+        } else if (Array.isArray(rawContent)) {
+            contentEmpty = !rawContent.some(p => (typeof p?.text === 'string' && p.text.length > 0));
+        } else {
+            contentEmpty = !rawContent;
+        }
+        const noToolCalls = !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0;
+        return contentEmpty && noToolCalls;
+    });
+}
+
+/**
+ * @typedef {object} PostChatCompletionResult
+ * @property {Response} response The raw fetch Response.
+ * @property {any|null} cachedJson Pre-parsed body when the fetcher peeked it
+ *   for empty-response detection; caller should prefer this over calling
+ *   `response.json()` again. `null` when body was not peeked (stream request,
+ *   maxRetries=0, non-JSON body, or HTTP error).
+ */
+
+/**
+ * @param {object} requestBody
+ * @param {AbortSignal?} signal
+ * @param {{quietErrors?: boolean, apiPresetName?: string}} [options]
+ * @returns {Promise<PostChatCompletionResult>}
+ */
+async function postChatCompletionGenerateRequest(requestBody, signal, { quietErrors = false, apiPresetName = '' } = {}) {
+    const isStreamRequest = Boolean(requestBody?.stream);
+    // Only peek body for empty-response detection when retries are enabled
+    // and this is a non-stream request. Streaming responses have their own
+    // consumer and must not have their body pre-read.
+    const shouldDetectEmpty = !isStreamRequest && getMaxRequestRetries(apiPresetName) > 0;
+
+    let cachedJson = null;
+
+    const response = await withProfileRetry(async () => {
+        cachedJson = null;
+        const r = await fetch('/api/backends/chat-completions/generate', {
             method: 'POST',
             body: JSON.stringify(unescapeMacroBracesInRequestData(requestBody)),
             headers: getRequestHeaders(),
             signal,
         });
+        if (!shouldDetectEmpty || !r.ok) return r;
+
+        // Clone before reading so the caller can still consume the original body.
+        let parsed;
+        try {
+            parsed = await r.clone().json();
+        } catch {
+            // Body not JSON (unlikely for chat-completions) — let caller handle.
+            return r;
+        }
+
+        if (isChatCompletionResponseEmpty(parsed)) {
+            const err = new Error('Empty response body (no content and no tool_calls)');
+            // No `err.status` and no `err.skipRetry` → withRetry treats this
+            // as a retriable network-class error.
+            throw err;
+        }
+        cachedJson = parsed;
+        return r;
     }, {
-        maxRetries,
+        profileName: apiPresetName,
         signal,
         label: 'chat-completion',
-        onAttempt: (attempt) => {
+        onAttempt: (attempt, _err, _delay, maxRetries) => {
             if (quietErrors) return;
             toastr.info(
                 t`Retrying request… (${attempt}/${maxRetries})`,
@@ -3901,7 +4249,7 @@ async function postChatCompletionGenerateRequest(requestBody, signal, { quietErr
         throw new Error(`Got response status ${response.status} from ${response.url}: ${responseBody.substring(0, 200)}`);
     }
 
-    return response;
+    return { response, cachedJson };
 }
 
 async function attemptPlainTextFunctionCallRetry({
@@ -3960,8 +4308,8 @@ async function attemptPlainTextFunctionCallRetry({
                 requestBody.secret_id = requestSecretId;
             }
 
-            const retryResponse = await postChatCompletionGenerateRequest(requestBody, signal, { quietErrors: true, apiPresetName });
-            const retryData = await retryResponse.json();
+            const { response: retryResponse, cachedJson: retryCachedJson } = await postChatCompletionGenerateRequest(requestBody, signal, { quietErrors: true, apiPresetName });
+            const retryData = retryCachedJson ?? await retryResponse.json();
             checkQuotaError(retryData, { quiet: true });
             checkModerationError(retryData, { quiet: true });
 
@@ -4013,6 +4361,8 @@ async function sendOpenAIRequest(type, messages, signal, {
     if (!signal) {
         signal = new AbortController().signal;
     }
+
+    setLastUsage(null);
 
     // RPM throttle gate. When apiPresetName is provided (typical for
     // generateTask callers), look the named profile up so plugin requests
@@ -4150,7 +4500,7 @@ async function sendOpenAIRequest(type, messages, signal, {
             });
         }
     }
-    const response = await postChatCompletionGenerateRequest(requestBody, signal, { apiPresetName });
+    const { response, cachedJson } = await postChatCompletionGenerateRequest(requestBody, signal, { apiPresetName });
     const generationIdHeader = response.headers.get('x-luker-generation-id');
     if (shouldTrackLukerGenerationState && generationIdHeader) {
         lastOpenAIGenerationId = generationIdHeader;
@@ -4163,11 +4513,14 @@ async function sendOpenAIRequest(type, messages, signal, {
         const eventStream = getEventSourceStream();
         response.body.pipeThrough(eventStream);
         const reader = eventStream.readable.getReader();
+        const responsesAdapter = requestSettings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES
+            ? createResponsesEventAdapter()
+            : null;
         return async function* streamData() {
             let text = '';
             const swipes = [];
             const toolCalls = [];
-            const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
+            const state = { reasoning: '', images: [], signature: '', toolSignatures: {}, reasoningBlocks: [], reasoningDetails: [], usage: null, finishReason: null };
             const plainTextToolCallDetector = runtimeFunctionCallContext
                 ? new PlainTextFunctionCallStreamDetector({ triggerSignal: runtimeFunctionCallContext.triggerSignal })
                 : null;
@@ -4237,6 +4590,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     if (await finalizePlainTextToolCalls()) {
                         yield { text, swipes: swipes, logprobs: null, toolCalls: toolCalls, state: state };
                     }
+                    setLastUsage(state.usage);
                     return;
                 }
                 const rawData = value.data;
@@ -4247,7 +4601,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     continue;
                 }
                 tryParseStreamingError(response, rawData);
-                const parsed = JSON.parse(rawData);
+                let parsed = JSON.parse(rawData);
                 if (parsed?.luker && typeof parsed.luker === 'object') {
                     if (shouldTrackLukerGenerationState) {
                         const logPayload = {};
@@ -4266,12 +4620,17 @@ async function sendOpenAIRequest(type, messages, signal, {
                     continue;
                 }
 
+                if (responsesAdapter) {
+                    parsed = responsesAdapter(parsed);
+                    if (!parsed) continue;
+                }
+
                 if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
                     const swipeIndex = parsed.choices[0].index - 1;
                     // FIXME: state.reasoning should be an array to support multi-swipe
-                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { overrideShowThoughts: false });
+                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { chatCompletionSource: requestSettings.chat_completion_source, overrideShowThoughts: false });
                 } else {
-                    const replyDelta = getStreamingReply(parsed, state);
+                    const replyDelta = getStreamingReply(parsed, state, { chatCompletionSource: requestSettings.chat_completion_source });
                     if (plainTextToolCallDetector) {
                         const processed = plainTextToolCallDetector.processTextDelta(replyDelta);
                         text += processed.displayDelta;
@@ -4281,6 +4640,59 @@ async function sendOpenAIRequest(type, messages, signal, {
                 }
 
                 ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures, { force: normalizedTools.length > 0 });
+
+                const usageDelta = extractStreamingUsage(parsed, requestSettings.chat_completion_source);
+                if (usageDelta) {
+                    state.usage = mergeStreamingUsage(state.usage, usageDelta);
+                }
+
+                // Per-source terminal-frame finish/stop reason extraction.
+                // Server-side non-streaming normalizers
+                // (src/endpoints/backends/chat-completions.js) rewrite Claude
+                // stop_reason / Gemini finishReason / Cohere finish_reason into
+                // OAI finish_reason before returning, but streaming SSE frames
+                // pass through unchanged (see
+                // src/luker-dispatch/providers/chat-completions/claude.js:346-347
+                // for the Claude pipe-through). So this loop must locate the
+                // provider-native field AND remap to OAI vocabulary
+                // (stop/length/content_filter/tool_calls) so consumers stay
+                // symmetric with the non-streaming path.
+                //
+                // Fields checked (in priority order):
+                //   Claude:  event.type === 'message_delta' → delta.stop_reason
+                //            (also read message_start.message.stop_reason as a
+                //            defensive fallback for providers that surface it
+                //            early)
+                //   Gemini:  candidates[0].finishReason on the terminal frame
+                //   OAI/others: choices[0].finish_reason or delta.finish_reason
+                //   Cohere:  message-end event with delta.finish_reason
+                const src = String(requestSettings.chat_completion_source || '').toLowerCase();
+                let rawFinish = null;
+                if (src === 'claude') {
+                    // Anthropic Messages API SSE spec: the terminal event is
+                    // `message_delta` with { delta: { stop_reason, ... }, usage }.
+                    if (parsed?.type === 'message_delta' && parsed?.delta?.stop_reason) {
+                        rawFinish = parsed.delta.stop_reason;
+                    } else if (parsed?.type === 'message_start' && parsed?.message?.stop_reason) {
+                        rawFinish = parsed.message.stop_reason;
+                    }
+                } else if (src === 'makersuite' || src === 'google_ai_studio' || src === 'vertexai') {
+                    // Google generateContent SSE: each frame is a full candidate object
+                    // with `finishReason` populated only on the terminal chunk.
+                    const cand = Array.isArray(parsed?.candidates) ? parsed.candidates[0] : null;
+                    if (cand?.finishReason) rawFinish = cand.finishReason;
+                } else {
+                    // OpenAI-native / OpenRouter / DeepSeek / xAI / Cohere v2:
+                    // finish_reason on choices[0] (or under delta for Cohere).
+                    rawFinish = parsed?.choices?.[0]?.finish_reason
+                        ?? parsed?.choices?.[0]?.delta?.finish_reason
+                        ?? parsed?.delta?.finish_reason
+                        ?? null;
+                }
+                const normalized = normalizeStreamingFinishReason(src, rawFinish);
+                if (normalized) {
+                    state.finishReason = normalized;
+                }
 
                 yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
             }
@@ -4293,7 +4705,11 @@ async function sendOpenAIRequest(type, messages, signal, {
                 persisted: lastOpenAIReplyPersistedByServer,
             });
         }
-        let data = await response.json();
+        let data = cachedJson ?? await response.json();
+
+        if (requestSettings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES && !data.error) {
+            data = responsesResultToChatCompletion(data);
+        }
 
         checkQuotaError(data);
         checkModerationError(data);
@@ -4335,6 +4751,7 @@ async function sendOpenAIRequest(type, messages, signal, {
             delay(1).then(() => saveLogprobsForActiveMessage(logprobs, null));
         }
 
+        setLastUsage(data?.usage);
         return data;
     }
 }
@@ -4353,6 +4770,26 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
     const show_thoughts = overrideShowThoughts ?? oai_settings.show_thoughts;
 
     if (chat_completion_source === chat_completion_sources.CLAUDE) {
+        // Anthropic streaming events (content_block_start / content_block_delta) preserve
+        // thinking and redacted_thinking blocks with signatures so the assistant turn can
+        // be replayed unchanged on the next request as Extended Thinking requires.
+        if (data?.type === 'content_block_start' && data?.content_block && Number.isInteger(data?.index)) {
+            const block = data.content_block;
+            if (block.type === 'thinking') {
+                state.reasoningBlocks[data.index] = { type: 'thinking', thinking: String(block.thinking || '') };
+            } else if (block.type === 'redacted_thinking') {
+                state.reasoningBlocks[data.index] = { type: 'redacted_thinking', data: String(block.data || '') };
+            }
+        } else if (data?.type === 'content_block_delta' && data?.delta && Number.isInteger(data?.index)) {
+            const existing = state.reasoningBlocks[data.index];
+            if (existing) {
+                if (data.delta.type === 'thinking_delta' && existing.type === 'thinking') {
+                    existing.thinking += String(data.delta.thinking || '');
+                } else if (data.delta.type === 'signature_delta' && existing.type === 'thinking') {
+                    existing.signature = (existing.signature || '') + String(data.delta.signature || '');
+                }
+            }
+        }
         if (show_thoughts) {
             state.reasoning += data?.delta?.thinking || '';
         }
@@ -4398,24 +4835,31 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
                 data.choices?.filter(x => x?.message?.reasoning_content)?.[0]?.message?.reasoning_content ??
                 '';
         }
-        // Extract thought signatures from OpenRouter streaming.
+        // OpenRouter emits reasoning_details as an ordered array; a single assistant turn
+        // may contain multiple encrypted entries (interleaved thinking blocks on Claude,
+        // multiple reasoning entries on other providers). Preserve each detail verbatim so
+        // the next request can echo the full sequence back to the upstream provider.
         const reasoningDetails = [
             ...(data?.choices?.[0]?.delta?.reasoning_details || []),
             ...(data?.choices?.[0]?.message?.reasoning_details || []),
         ];
         reasoningDetails.forEach((detail) => {
-            if (detail.type === 'reasoning.encrypted' && detail.data) {
-                const isToolLikeId = typeof detail.id === 'string' && /^(tool_|call_)/.test(detail.id);
-                if (typeof detail.id === 'string' && detail.id.length > 0) {
-                    state.toolSignatures[detail.id] = detail.data;
-                }
-                if (!isToolLikeId) {
-                    state.signature = detail.data;
-                }
+            if (!detail || typeof detail !== 'object') {
+                return;
             }
+            const isEncrypted = detail.type === 'reasoning.encrypted' && typeof detail.data === 'string' && detail.data.length > 0;
+            const isToolLikeId = typeof detail.id === 'string' && /^(tool_|call_)/.test(detail.id);
+            if (isEncrypted && isToolLikeId) {
+                state.toolSignatures[detail.id] = detail.data;
+            }
+            const preserved = { ...detail };
+            if (!Number.isInteger(preserved.index)) {
+                preserved.index = state.reasoningDetails.length;
+            }
+            state.reasoningDetails.push(preserved);
         });
         return data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
-    } else if ([chat_completion_sources.CUSTOM, chat_completion_sources.POLLINATIONS, chat_completion_sources.AIMLAPI, chat_completion_sources.MOONSHOT, chat_completion_sources.COMETAPI, chat_completion_sources.ELECTRONHUB, chat_completion_sources.NANOGPT, chat_completion_sources.ZAI, chat_completion_sources.SILICONFLOW, chat_completion_sources.CHUTES, chat_completion_sources.WORKERS_AI].includes(chat_completion_source)) {
+    } else if ([chat_completion_sources.CUSTOM, chat_completion_sources.OPENAI_RESPONSES, chat_completion_sources.POLLINATIONS, chat_completion_sources.AIMLAPI, chat_completion_sources.MOONSHOT, chat_completion_sources.COMETAPI, chat_completion_sources.ELECTRONHUB, chat_completion_sources.NANOGPT, chat_completion_sources.ZAI, chat_completion_sources.SILICONFLOW, chat_completion_sources.CHUTES, chat_completion_sources.WORKERS_AI].includes(chat_completion_source)) {
         if (show_thoughts) {
             state.reasoning +=
                 data.choices?.filter(x => x?.delta?.reasoning_content)?.[0]?.delta?.reasoning_content ??
@@ -4527,22 +4971,40 @@ function parseOpenAITextLogprobs(logprobs) {
 }
 
 async function calculateLogitBias() {
-    const body = JSON.stringify(oai_settings.bias_presets[oai_settings.bias_preset_selected]);
-    let result = {};
-
     try {
-        const reply = await fetch(`/api/backends/chat-completions/bias?model=${getTokenizerModel()}`, {
+        const tokenizerModel = getLogitBiasTokenizerModel();
+        if (!tokenizerModel) {
+            return {};
+        }
+
+        const reply = await fetch(`/api/backends/chat-completions/bias?model=${encodeURIComponent(tokenizerModel)}`, {
             method: 'POST',
             headers: getRequestHeaders(),
-            body,
+            body: JSON.stringify(oai_settings.bias_presets[oai_settings.bias_preset_selected]),
         });
-
-        result = await reply.json();
+        if (!reply.ok) {
+            console.warn('Failed to calculate logit bias:', reply.status, reply.statusText);
+            return {};
+        }
+        return await reply.json();
     } catch (err) {
-        result = {};
         console.error(err);
+        return {};
     }
-    return result;
+}
+
+/**
+ * Gets the tokenizer model used to encode Chat Completion logit bias entries.
+ * @returns {string|null} Tokenizer model, or null when encoding is unavailable.
+ */
+function getLogitBiasTokenizerModel() {
+    const tokenizerType = getEncodingTokenizerType();
+    if ([tokenizers.NONE, tokenizers.API_CURRENT].includes(tokenizerType)) {
+        return null;
+    }
+
+    const tokenizerModel = getTokenizerModel({ tokenizerType });
+    return tokenizerModel === 'claude' ? null : tokenizerModel;
 }
 
 class TokenHandler {
@@ -4679,6 +5141,10 @@ class Message {
     signature = null;
     /** @type {string?} */
     reasoning = null;
+    /** @type {object[]?} */
+    reasoning_blocks = null;
+    /** @type {object[]?} */
+    reasoning_details = null;
 
     /**
      * @constructor
@@ -4715,15 +5181,18 @@ class Message {
 
     /**
      * Create many Message instances and count them in a single batch.
-     * @param {{ role: string, content: string|any[], identifier: string, name?: string, tool_calls?: object[], signature?: string|null }[]} definitions
+     * @param {{ role: string, content: string|any[], identifier: string, name?: string, tool_calls?: object[], signature?: string|null, reasoning?: string|null, reasoning_blocks?: object[]|null, reasoning_details?: object[]|null }[]} definitions
      * @returns {Promise<Message[]>} Message instances
      */
     static async createManyAsync(definitions) {
-        const messages = definitions.map(({ role, content, identifier, name, tool_calls, signature }) => {
+        const messages = definitions.map(({ role, content, identifier, name, tool_calls, signature, reasoning, reasoning_blocks, reasoning_details }) => {
             const message = new Message(role, content, identifier);
             message.name = name;
             message.tool_calls = tool_calls;
             message.signature = signature ?? null;
+            message.reasoning = typeof reasoning === 'string' && reasoning.length > 0 ? reasoning : null;
+            message.reasoning_blocks = Array.isArray(reasoning_blocks) && reasoning_blocks.length > 0 ? reasoning_blocks : null;
+            message.reasoning_details = Array.isArray(reasoning_details) && reasoning_details.length > 0 ? reasoning_details : null;
             return message;
         });
 
@@ -5061,6 +5530,17 @@ class MessageCollection {
      * @returns {Array} Array of objects with role, name, and content properties.
      */
     getChat() {
+        // Anthropic's /v1/messages rejects any property outside its message schema
+        // (role, content, name-inside-tool-blocks). Root-level `reasoning`,
+        // `reasoning_details`, and `signature` are not accepted; Extended Thinking
+        // signatures travel inside the `thinking` content block, which the server-side
+        // Claude converter reconstructs from `reasoning_blocks` alone. So for CLAUDE
+        // we emit `reasoning_blocks` only and drop the OAI/OpenRouter/Gemini-shaped
+        // sidecars. All other providers still consume them: DeepSeek/Doubao read
+        // root `reasoning` (prompt-converters.js ensureDeepSeekReasoningContent),
+        // Gemini 2.5/3 read root `signature` (convertGooglePrompt), OpenRouter reads
+        // `reasoning_details` (prompt-converters.js addOpenRouterSignatures).
+        const isClaude = oai_settings.chat_completion_source === chat_completion_sources.CLAUDE;
         return this.collection.reduce((acc, message) => {
             if (message.content || message.tool_calls) {
                 acc.push({
@@ -5069,8 +5549,10 @@ class MessageCollection {
                     ...(message.name && { name: message.name }),
                     ...(message.tool_calls && { tool_calls: message.tool_calls }),
                     ...(message.role === 'tool' && { tool_call_id: message.identifier }),
-                    ...(message.signature && { signature: message.signature }),
-                    ...(message.reasoning && { reasoning: message.reasoning }),
+                    ...(!isClaude && message.signature && { signature: message.signature }),
+                    ...(!isClaude && message.reasoning && { reasoning: message.reasoning }),
+                    ...(Array.isArray(message.reasoning_blocks) && message.reasoning_blocks.length > 0 ? { reasoning_blocks: message.reasoning_blocks } : {}),
+                    ...(!isClaude && Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0 ? { reasoning_details: message.reasoning_details } : {}),
                 });
             }
             return acc;
@@ -5362,6 +5844,8 @@ export class ChatCompletion {
                     ...(item.role === 'tool' ? { tool_call_id: item.identifier } : {}),
                     ...(item.signature ? { signature: item.signature } : {}),
                     ...(item.reasoning ? { reasoning: item.reasoning } : {}),
+                    ...(Array.isArray(item.reasoning_blocks) && item.reasoning_blocks.length > 0 ? { reasoning_blocks: item.reasoning_blocks } : {}),
+                    ...(Array.isArray(item.reasoning_details) && item.reasoning_details.length > 0 ? { reasoning_details: item.reasoning_details } : {}),
                 };
                 chat.push(message);
             } else {
@@ -5599,7 +6083,52 @@ function loadOpenAISettings(data, settings) {
             }
         }
     }
-    oai_settings.custom_models_by_source = normalizeCustomModelsBySource(oai_settings.custom_models_by_source);
+    // Preserve preset-body alias keys that the active preset (or programmatic
+    // callers) mirrored onto oai_settings before save. default_settings only
+    // covers runtime keys (e.g. `temp_openai`), so without this any extra
+    // alias (e.g. `temperature`) is dropped on reload — leaving callers that
+    // read via the preset-body shape with undefined after a restart.
+    if (settings && typeof settings === 'object') {
+        for (const key of Object.keys(settings)) {
+            if (key in default_settings) {
+                continue;
+            }
+            if (key in oai_settings) {
+                continue;
+            }
+            if (!Object.hasOwn(settingsToUpdate, key)) {
+                continue;
+            }
+            oai_settings[key] = settings[key];
+        }
+    }
+    // Fall back to the active preset body for any alias key still missing.
+    // settings.json is debounced and may lag behind the persisted preset file
+    // when a switch happens immediately before a process restart — in that
+    // window settings.json carries the previous preset's runtime keys but
+    // the preset cache (just hydrated above) carries the canonical body.
+    const activePresetIndex = openai_setting_names?.[oai_settings.preset_settings_openai];
+    const activePresetBody = Number.isInteger(activePresetIndex) ? openai_settings?.[activePresetIndex] : null;
+    if (activePresetBody && typeof activePresetBody === 'object') {
+        for (const [presetKey, value] of Object.entries(activePresetBody)) {
+            const mapping = settingsToUpdate[presetKey];
+            if (!mapping) {
+                continue;
+            }
+            const [, settingsKey] = mapping;
+            if (!(presetKey in oai_settings)) {
+                oai_settings[presetKey] = value;
+            }
+            if (settingsKey && !(settingsKey in default_settings) && !(settingsKey in oai_settings)) {
+                oai_settings[settingsKey] = value;
+            }
+        }
+    }
+    oai_settings.chat_completion_custom_models = normalizeCustomModels(oai_settings.chat_completion_custom_models);
+    // Migration: the previous per-source `custom_models_by_source` map is
+    // gone — each connection profile now owns its own custom-models list.
+    // Old data is dropped intentionally; users rebuild inside each profile.
+    delete oai_settings.custom_models_by_source;
 
     const selectedOpenAIPresetValue = openai_setting_names[oai_settings.preset_settings_openai];
     if (selectedOpenAIPresetValue !== undefined) {
@@ -5652,6 +6181,7 @@ function loadOpenAISettings(data, settings) {
     $('#openrouter_providers_chat').trigger('change');
     $('#openrouter_quantizations_chat').trigger('change');
     $('#nanogpt_provider').trigger('change');
+    refreshCustomModelsEditor();
     $('#chat_completion_source').trigger('change');
 }
 
@@ -5733,6 +6263,7 @@ async function syncOpenAIPresetUiAfterApply() {
             '#group_nudge_prompt_textarea',
             '#claude_assistant_prefill',
             '#claude_assistant_impersonation',
+            '#kimi_partial_content',
             '#continue_postifx',
         ];
 
@@ -5752,133 +6283,12 @@ async function syncOpenAIPresetUiAfterApply() {
     $('#openai_logit_bias_preset').trigger('change');
 }
 
-function getCharacterBoundPresetName(character) {
-    const raw = character?.data?.extensions?.luker?.chat_completion_preset;
-    if (typeof raw === 'string') {
-        return raw.trim();
-    }
-    if (raw && typeof raw === 'object') {
-        return String(raw.name || '').trim();
-    }
-    return '';
-}
-
-function getCharacterBoundPresetPayload(character) {
-    const raw = character?.data?.extensions?.luker?.chat_completion_preset;
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-        const name = String(raw.name || '').trim();
-        const preset = raw.preset && typeof raw.preset === 'object' ? stripOpenAIConnectionFieldsFromPreset(raw.preset) : null;
-        if (name && preset) {
-            return { name, preset };
-        }
-    }
-    return null;
-}
-
 function getCharacterById(characterId = this_chid) {
     const id = Number(characterId);
     return Number.isInteger(id) ? characters[id] : undefined;
 }
 
-function getCharacterJsonDataWorker() {
-    if (characterJsonDataWorker || typeof Worker === 'undefined') {
-        return characterJsonDataWorker;
-    }
-
-    characterJsonDataWorker = new Worker(new URL('./workers/character-json-data-worker.js', import.meta.url), { type: 'module' });
-    characterJsonDataWorker.addEventListener('message', (event) => {
-        const id = Number(event?.data?.id);
-        if (!Number.isInteger(id)) {
-            return;
-        }
-
-        const pending = characterJsonDataWorkerPending.get(id);
-        if (!pending) {
-            return;
-        }
-
-        characterJsonDataWorkerPending.delete(id);
-        if (event?.data?.ok && typeof event.data.jsonData === 'string') {
-            pending.resolve(event.data.jsonData);
-            return;
-        }
-
-        pending.reject(new Error(String(event?.data?.error || 'Character JSON data worker failed.')));
-    });
-    characterJsonDataWorker.addEventListener('error', (event) => {
-        const error = new Error(event?.message || 'Character JSON data worker failed.');
-        for (const pending of characterJsonDataWorkerPending.values()) {
-            pending.reject(error);
-        }
-        characterJsonDataWorkerPending.clear();
-        characterJsonDataWorker?.terminate();
-        characterJsonDataWorker = null;
-    });
-
-    return characterJsonDataWorker;
-}
-
-function updateCharacterJsonDataSnapshot(jsonDataText, boundPreset) {
-    const jsonData = JSON.parse(String(jsonDataText || ''));
-    jsonData.data = jsonData.data && typeof jsonData.data === 'object' && !Array.isArray(jsonData.data)
-        ? jsonData.data
-        : {};
-    jsonData.data.extensions = jsonData.data.extensions && typeof jsonData.data.extensions === 'object' && !Array.isArray(jsonData.data.extensions)
-        ? jsonData.data.extensions
-        : {};
-    jsonData.data.extensions.luker = jsonData.data.extensions.luker && typeof jsonData.data.extensions.luker === 'object' && !Array.isArray(jsonData.data.extensions.luker)
-        ? jsonData.data.extensions.luker
-        : {};
-    jsonData.data.extensions.luker.chat_completion_preset = boundPreset;
-    return JSON.stringify(jsonData);
-}
-
-async function syncCharacterBoundPresetJsonData(characterId, boundPreset) {
-    const id = Number(characterId);
-    if (Number(this_chid) !== id) {
-        return;
-    }
-
-    const character = getCharacterById(id);
-    if (!character?.json_data) {
-        return;
-    }
-
-    const sourceJsonData = character.json_data;
-    const worker = getCharacterJsonDataWorker();
-    try {
-        let nextJsonData;
-        if (!worker) {
-            nextJsonData = updateCharacterJsonDataSnapshot(sourceJsonData, boundPreset);
-        } else {
-            const requestId = ++characterJsonDataWorkerRequestId;
-            const responsePromise = new Promise((resolve, reject) => {
-                characterJsonDataWorkerPending.set(requestId, { resolve, reject });
-            });
-            // boundPreset may carry Promises / Proxies / function getters from
-            // upstream callers (e.g. CPA commit after applyEdits). worker.postMessage
-            // uses structuredClone, which would reject them. Round-trip through
-            // JSON to drop non-data fields before sending.
-            worker.postMessage({
-                id: requestId,
-                jsonData: sourceJsonData,
-                boundPreset: JSON.parse(JSON.stringify(boundPreset)),
-            });
-            nextJsonData = await responsePromise;
-        }
-
-        if (Number(this_chid) !== id || character.json_data !== sourceJsonData) {
-            return;
-        }
-
-        character.json_data = nextJsonData;
-        $('#character_json_data').val(nextJsonData);
-    } catch (error) {
-        console.warn('Failed to sync character-bound preset to character JSON snapshot', error);
-    }
-}
-
-function applyPresetByName(presetName, { forceChange = false } = {}) {
+export function applyPresetByName(presetName, { forceChange = false } = {}) {
     const target = findCanonicalNameInList(Object.keys(openai_setting_names || {}), presetName) || String(presetName ?? '').trim();
     if (!target) {
         return false;
@@ -5929,16 +6339,16 @@ function resolveOpenAIPresetRestoreTarget(preferredName = '') {
         || '';
 }
 
-function removeCharacterBoundRuntimeOption() {
+function removeCharacterBoundRuntimeOptions() {
     $('#settings_preset_openai option[data-luker-char-bound="1"]').remove();
-    characterBoundPresetState.runtimePresetName = '';
-    characterBoundPresetState.runtimePresetBody = null;
+    $('#settings_preset_openai optgroup[data-luker-card-bound="1"]').remove();
+    characterBoundPresetState.runtimeOptions.clear();
     updateCharacterBoundPresetBadge(false);
 }
 
 function restoreOpenAIPresetAfterCharacterBound(preferredName = '') {
     const targetPresetName = resolveOpenAIPresetRestoreTarget(preferredName);
-    removeCharacterBoundRuntimeOption();
+    removeCharacterBoundRuntimeOptions();
 
     if (!targetPresetName) {
         $('#settings_preset_openai').prop('selectedIndex', -1);
@@ -5955,26 +6365,63 @@ function restoreOpenAIPresetAfterCharacterBound(preferredName = '') {
     return restored;
 }
 
-function upsertCharacterBoundRuntimeOption(presetName, presetBody) {
-    const name = String(presetName || '').trim();
-    if (!name || !presetBody || typeof presetBody !== 'object') {
-        removeCharacterBoundRuntimeOption();
+/**
+ * Populate the ghost `<optgroup>` inside #settings_preset_openai with one
+ * option per card-bound preset.
+ *
+ * The optgroup is prepended so it appears above the global preset list.
+ * Each option's value is `__luker_card__::<enc(avatar)>::<enc(name)>` —
+ * decoded on the read side by st-context.js:getSelectedPresetRef and on
+ * apply by onSettingsPresetChange via the runtimeOptions map.
+ *
+ * @param {object} character
+ * @param {Array<{name:string, preset:object}>} presets
+ * @returns {boolean} true if at least one option was rendered
+ */
+function upsertCharacterBoundRuntimeOptions(character, presets) {
+    removeCharacterBoundRuntimeOptions();
+    if (!character || !character.avatar || !Array.isArray(presets) || presets.length === 0) {
         return false;
     }
-    const normalizedPreset = stripOpenAIConnectionFieldsFromPreset(structuredClone(presetBody));
-    removeCharacterBoundRuntimeOption();
-    const option = document.createElement('option');
-    option.value = characterBoundPresetState.runtimeOptionValue;
-    option.innerText = name;
-    option.setAttribute('data-luker-char-bound', '1');
-    $('#settings_preset_openai').append(option);
-    characterBoundPresetState.runtimePresetName = name;
-    characterBoundPresetState.runtimePresetBody = normalizedPreset;
+    const $sel = $('#settings_preset_openai');
+    const optgroup = document.createElement('optgroup');
+    optgroup.label = t`Card-bound`;
+    optgroup.setAttribute('data-luker-card-bound', '1');
+    for (const p of presets) {
+        const name = String(p?.name || '').trim();
+        if (!name || !p?.preset || typeof p.preset !== 'object') continue;
+        const body = stripOpenAIConnectionFieldsFromPreset(structuredClone(p.preset));
+        const value = encodeCardBoundOptionValue(character.avatar, name);
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = name;
+        opt.setAttribute('data-luker-char-bound', '1');
+        optgroup.appendChild(opt);
+        characterBoundPresetState.runtimeOptions.set(value, { name, body });
+    }
+    if (optgroup.children.length === 0) {
+        return false;
+    }
+    $sel.prepend(optgroup);
     return true;
 }
 
+function getSelectedCardBoundEntry() {
+    const rawValue = String($('#settings_preset_openai').val() ?? '');
+    if (!rawValue) return null;
+    return characterBoundPresetState.runtimeOptions.get(rawValue) || null;
+}
+
+function getSelectedCardBoundName() {
+    return getSelectedCardBoundEntry()?.name || '';
+}
+
+function getSelectedCardBoundBody() {
+    return getSelectedCardBoundEntry()?.body || null;
+}
+
 function getCurrentPresetBodyForBinding() {
-    if (isCharacterBoundPresetOptionSelected() && characterBoundPresetState.runtimePresetBody) {
+    if (isCharacterBoundPresetOptionSelected() && getSelectedCardBoundBody()) {
         return getChatCompletionPreset(oai_settings, { includeConnectionFields: false });
     }
 
@@ -5987,90 +6434,6 @@ function getCurrentPresetBodyForBinding() {
     return getChatCompletionPreset(oai_settings, { includeConnectionFields: false });
 }
 
-async function setCharacterBoundPresetValue(characterId, presetName, presetBody = null) {
-    const id = Number(characterId);
-    const character = Number.isInteger(id) ? characters[id] : null;
-    if (!character) {
-        return false;
-    }
-
-    const trimmed = String(presetName ?? '').trim();
-    const sanitizedPreset = trimmed && presetBody && typeof presetBody === 'object'
-        ? stripOpenAIConnectionFieldsFromPreset(structuredClone(presetBody))
-        : null;
-    const currentExtensions = character?.data?.extensions && typeof character.data.extensions === 'object' && !Array.isArray(character.data.extensions)
-        ? character.data.extensions
-        : {};
-    const currentLukerExtensions = currentExtensions.luker && typeof currentExtensions.luker === 'object' && !Array.isArray(currentExtensions.luker)
-        ? currentExtensions.luker
-        : {};
-    const currentRaw = currentLukerExtensions.chat_completion_preset;
-    const currentName = typeof currentRaw === 'string'
-        ? currentRaw.trim()
-        : String(currentRaw?.name || '').trim();
-    const currentPreset = currentRaw && typeof currentRaw === 'object' && !Array.isArray(currentRaw)
-        ? currentRaw.preset
-        : null;
-
-    if (currentName === trimmed) {
-        const samePreset = (!trimmed && !currentPreset && !sanitizedPreset)
-            || (trimmed && JSON.stringify(currentPreset || null) === JSON.stringify(sanitizedPreset || null));
-        if (samePreset) {
-            return true;
-        }
-    }
-
-    if (trimmed && !sanitizedPreset) {
-        console.warn('Skipped character-bound preset save: missing preset body.');
-        return true;
-    }
-
-    const nextBoundPreset = trimmed
-        ? {
-            name: trimmed,
-            preset: sanitizedPreset,
-        }
-        : null;
-    const nextLukerExtensions = {
-        ...currentLukerExtensions,
-        // merge-attributes deep-merges nested objects, so deletion-by-omission
-        // would keep the old bound preset on the character card. Persist an
-        // explicit null to clear the field reliably.
-        chat_completion_preset: nextBoundPreset,
-    };
-    const nextExtensions = {
-        ...currentExtensions,
-        luker: nextLukerExtensions,
-    };
-
-    character.data = character.data || {};
-    character.data.extensions = nextExtensions;
-    const jsonDataSyncPromise = syncCharacterBoundPresetJsonData(id, nextBoundPreset);
-
-    const response = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
-            avatar: character.avatar,
-            data: {
-                extensions: {
-                    luker: {
-                        chat_completion_preset: nextBoundPreset,
-                    },
-                },
-            },
-        }),
-    });
-
-    await jsonDataSyncPromise;
-
-    if (!response.ok) {
-        console.error('Failed to save character-bound chat completion preset', response.statusText);
-    }
-
-    return response.ok;
-}
-
 async function maybeApplyCharacterBoundPreset() {
     if (!openai_setting_names || Object.keys(openai_setting_names).length === 0) {
         updateCharacterBoundPresetBadge(false);
@@ -6078,7 +6441,7 @@ async function maybeApplyCharacterBoundPreset() {
     }
 
     if (selected_group) {
-        if (characterBoundPresetState.active) {
+        if (characterBoundPresetState.previousPreset) {
             const restored = restoreOpenAIPresetAfterCharacterBound(characterBoundPresetState.previousPreset);
             if (!restored && characterBoundPresetState.previousPreset) {
                 console.warn(`Failed to restore previous chat completion preset: ${characterBoundPresetState.previousPreset}`);
@@ -6086,17 +6449,32 @@ async function maybeApplyCharacterBoundPreset() {
             characterBoundPresetState.active = false;
             characterBoundPresetState.previousPreset = '';
         } else {
-            removeCharacterBoundRuntimeOption();
+            // Fall-through: no restore target, but we still strip ghost DOM.
+            // removeCharacterBoundRuntimeOptions() removes the ghost <option>,
+            // so isCharacterBoundPresetOptionSelected() becomes false and
+            // Invariant I demands active follow suit. Without this clear,
+            // a stranded active=true after a ghost auto-apply with an
+            // unresolvable stale name would violate Invariant I.
+            removeCharacterBoundRuntimeOptions();
+            clearCharacterBoundActiveAfterRemoval(characterBoundPresetState);
         }
         updateCharacterBoundPresetBadge(false);
         return;
     }
 
     const character = getCharacterById(this_chid);
-    const embeddedPayload = getCharacterBoundPresetPayload(character);
-    const legacyBoundPresetName = getCharacterBoundPresetName(character);
-    if (!embeddedPayload && !legacyBoundPresetName) {
-        if (characterBoundPresetState.active) {
+    // Layer 1 (character/presets.js) normalizes the new multi-slot shape
+    // + migrates legacy shapes (bare string / single {name, preset}) into
+    // an in-memory `{presets, defaultPresetName}` view. A bare-string legacy
+    // binding surfaces as presets:[], defaultPresetName:<name> — the
+    // legacy fallback below handles that case by name lookup in the global
+    // preset library.
+    const boundList = character ? listCharacterBoundPresets(character) : [];
+    const boundState = character ? readCharacterBoundState(character) : { presets: [], defaultPresetName: null };
+    const defaultName = String(boundState?.defaultPresetName || '').trim();
+
+    if (boundList.length === 0 && !defaultName) {
+        if (characterBoundPresetState.previousPreset) {
             const restored = restoreOpenAIPresetAfterCharacterBound(characterBoundPresetState.previousPreset);
             if (!restored && characterBoundPresetState.previousPreset) {
                 console.warn(`Failed to restore previous chat completion preset: ${characterBoundPresetState.previousPreset}`);
@@ -6104,7 +6482,15 @@ async function maybeApplyCharacterBoundPreset() {
             characterBoundPresetState.active = false;
             characterBoundPresetState.previousPreset = '';
         } else {
-            removeCharacterBoundRuntimeOption();
+            // Fall-through: no restore target, but we still strip ghost DOM.
+            // Same rationale as the selected_group branch above — Invariant I
+            // requires active to follow the ghost DOM signal, and
+            // removeCharacterBoundRuntimeOptions() has just made that signal
+            // false. Without this clear, a character switch from a card-bound
+            // char (whose ghost auto-applied against an unresolvable stale
+            // global name) to a non-bound char would strand active=true.
+            removeCharacterBoundRuntimeOptions();
+            clearCharacterBoundActiveAfterRemoval(characterBoundPresetState);
         }
         updateCharacterBoundPresetBadge(false);
         return;
@@ -6116,89 +6502,268 @@ async function maybeApplyCharacterBoundPreset() {
         characterBoundPresetState.active = true;
     }
 
-    if (embeddedPayload) {
-        const prepared = upsertCharacterBoundRuntimeOption(embeddedPayload.name, embeddedPayload.preset);
+    if (boundList.length > 0) {
+        // Render ghost optgroup with one option per card-bound preset.
+        const prepared = upsertCharacterBoundRuntimeOptions(character, boundList);
         if (!prepared) {
-            toastr.warning(t`Bound chat completion preset '${embeddedPayload.name}' was not found.`, t`Preset Not Found`);
+            updateCharacterBoundPresetBadge(false);
             return;
         }
-        if ($('#settings_preset_openai').val() !== characterBoundPresetState.runtimeOptionValue) {
-            $('#settings_preset_openai').val(characterBoundPresetState.runtimeOptionValue).trigger('change');
-        } else {
-            updateCharacterBoundPresetBadge(true);
+        // Only auto-select an option when the card has a default; otherwise
+        // leave the current selection alone so the user's manual pick
+        // survives a re-render (e.g. after saveSettingsDebounced).
+        const targetName = defaultName || '';
+        if (!targetName) {
+            updateCharacterBoundPresetBadge(false);
+            return;
         }
+        const targetValue = encodeCardBoundOptionValue(character.avatar, targetName);
+        // If the default matches an actual card-bound preset, apply that body
+        // via the normal selector-change path — onSettingsPresetChange reads
+        // the body from characterBoundPresetState.runtimeOptions via the
+        // getSelectedCardBoundBody() helper.
+        if (characterBoundPresetState.runtimeOptions.has(targetValue)) {
+            if ($('#settings_preset_openai').val() !== targetValue) {
+                $('#settings_preset_openai').val(targetValue).trigger('change');
+            } else {
+                updateCharacterBoundPresetBadge(true);
+            }
+            return;
+        }
+        // defaultPresetName points to a name not present in presets[]:
+        // fall through to legacy name-based global-library lookup below.
+    }
+
+    // Legacy fallback: bare-string binding or defaultPresetName pointing
+    // at a global preset name (no body embedded on the card). Apply by
+    // name from the global library; remove ghost group first so the
+    // selector reflects the global option that was picked.
+    if (boundList.length === 0) {
+        removeCharacterBoundRuntimeOptions();
+    }
+    const changed = applyPresetByName(defaultName);
+    if (!changed) {
+        toastr.warning(t`Bound chat completion preset '${defaultName}' was not found.`, t`Preset Not Found`);
+    }
+}
+
+let syncCharacterBoundPresetFromSettingsInFlight = false;
+let syncCharacterBoundPresetFromSettingsQueued = false;
+
+/**
+ * Mirror the current oai_settings back into the selected card-bound preset
+ * slot. Without this, edits made while a card-bound preset is active
+ * (sampler tweaks, prompt edits, prompt-group changes) live only in
+ * settings.json — the next character switch / reload calls
+ * maybeApplyCharacterBoundPreset, which loads the stale snapshot from the
+ * card and overwrites oai_settings.extensions, silently dropping the
+ * user's work.
+ *
+ * Multi-slot (Task 3): writes to the specific preset the user has selected
+ * in the ghost optgroup via Layer 1's updateCharacterBoundPreset. Sibling
+ * slots and defaultPresetName are preserved by Layer 1's read-spread-overlay.
+ *
+ * Safe to call from SETTINGS_UPDATED: Layer 1 short-circuits equal-body
+ * writes so the round-trip after onSettingsPresetChange does not loop.
+ */
+async function syncCharacterBoundPresetFromSettings() {
+    if (!characterBoundPresetState.active) {
+        return;
+    }
+    if (!isCharacterBoundPresetOptionSelected()) {
+        return;
+    }
+    const presetName = getSelectedCardBoundName();
+    if (!presetName) {
+        return;
+    }
+    const characterId = Number(this_chid);
+    if (!Number.isInteger(characterId)) {
+        return;
+    }
+    // Layer 1's persistCharacterBoundState calls context.characters.indexOf
+    // to route the write through writeExtensionField(id, …). context.characters
+    // is a Proxy that yields per-item wrapping proxies with identity caching;
+    // indexOf compares by strict equality against those wrapped items. A raw
+    // `characters[id]` reference from the module scope would miss (indexOf
+    // returns -1 → Layer 1 throws), so grab the wrapped element through the
+    // context accessor instead.
+    const ctx = getContext();
+    const character = ctx.characters?.[characterId];
+    if (!character) {
         return;
     }
 
-    // Legacy fallback: name-only binding, use global preset if present.
-    removeCharacterBoundRuntimeOption();
-    const changed = applyPresetByName(legacyBoundPresetName);
-    if (!changed) {
-        toastr.warning(t`Bound chat completion preset '${legacyBoundPresetName}' was not found.`, t`Preset Not Found`);
+    if (syncCharacterBoundPresetFromSettingsInFlight) {
+        syncCharacterBoundPresetFromSettingsQueued = true;
+        return;
+    }
+    syncCharacterBoundPresetFromSettingsInFlight = true;
+    try {
+        do {
+            syncCharacterBoundPresetFromSettingsQueued = false;
+            const presetBody = getChatCompletionPreset(oai_settings, { includeConnectionFields: false });
+            const stripped = stripOpenAIConnectionFieldsFromPreset(structuredClone(presetBody));
+            // Confirm the target slot still exists on the card (may have
+            // been removed by another window / a card reimport). Layer 1
+            // throws if not — swallow that specific failure without
+            // clobbering settings, since the state has diverged from the
+            // card and re-applying the card would drop the user's live edits.
+            const before = getCharacterBoundPreset(character, presetName);
+            if (!before) {
+                console.warn(`syncCharacterBoundPresetFromSettings: preset '${presetName}' not present on card ${character.avatar}; skipping`);
+                break;
+            }
+            if (JSON.stringify(before.preset || null) !== JSON.stringify(stripped || null)) {
+                await updateCharacterBoundPreset(character, presetName, stripped);
+            }
+            // Refresh the runtime cache so subsequent reads see the latest body.
+            const selectedValue = String($('#settings_preset_openai').val() ?? '');
+            const cached = characterBoundPresetState.runtimeOptions.get(selectedValue);
+            if (cached) {
+                cached.body = stripped;
+            }
+        } while (syncCharacterBoundPresetFromSettingsQueued);
+    } catch (error) {
+        console.error('Failed to sync character-bound chat completion preset from settings', error);
+    } finally {
+        syncCharacterBoundPresetFromSettingsInFlight = false;
     }
 }
 
 async function bindCurrentChatCompletionPresetToCharacter(characterId = this_chid) {
-    const character = getCharacterById(characterId);
+    const id = Number(characterId);
+    if (!Number.isInteger(id)) {
+        toastr.warning(t`No character selected.`);
+        return;
+    }
+    // Layer 1's persistCharacterBoundState calls context.characters.indexOf,
+    // which compares by strict equality against the proxy-wrapped items the
+    // context accessor yields. A raw `characters[id]` module-scope reference
+    // would miss (see the matching comment in syncCharacterBoundPresetFromSettings).
+    const ctx = getContext();
+    const character = ctx.characters?.[id];
     if (!character) {
         toastr.warning(t`No character selected.`);
         return;
     }
 
-    const currentPreset = String($('#settings_preset_openai').find(':selected').text() || '').trim();
+    // Inspect the current selector to decide origin. If the user has a
+    // card-bound ghost option selected, "Bind current" is a no-op — the
+    // preset is already on the card. Surface an info toast and return so
+    // the user gets a clear signal instead of a redundant confirm.
+    const selectValue = String($('#settings_preset_openai').val() ?? '');
+    const fallbackName = String(oai_settings.preset_settings_openai ?? '').trim();
+    const currentRef = readSelectedPresetRef({ selectValue, fallbackName });
+    if (currentRef.origin?.kind === 'character') {
+        toastr.info(t`This preset is already bound to the current character card.`);
+        return;
+    }
+    const currentPreset = String(currentRef.name || '').trim();
     if (!currentPreset) {
         toastr.warning(t`No chat completion preset selected.`);
         return;
     }
     const presetBody = getCurrentPresetBodyForBinding();
+    if (!presetBody || typeof presetBody !== 'object') {
+        toastr.error(t`Failed to bind character preset.`);
+        return;
+    }
 
-    const confirmation = await Popup.show.confirm(
-        t`Bind Character Preset`,
-        t`Bind current chat completion preset '${currentPreset}' to character '${character.name}'?`,
-    );
+    // Duplicate detection: if a slot with this name already exists on the
+    // card, prompt the user with different wording so they know they are
+    // OVERWRITING the card copy, not creating a new one. Otherwise the
+    // additive Bind is what they expect.
+    const existing = getCharacterBoundPreset(character, currentPreset);
+    const confirmation = existing
+        ? await Popup.show.confirm(
+            t`Bind Character Preset`,
+            t`Preset '${currentPreset}' is already bound to '${character.name}'. Overwrite the card copy?`,
+        )
+        : await Popup.show.confirm(
+            t`Bind Character Preset`,
+            t`Bind current chat completion preset '${currentPreset}' to character '${character.name}'?`,
+        );
 
     if (!confirmation) {
         return;
     }
 
-    const ok = await setCharacterBoundPresetValue(characterId, currentPreset, presetBody);
-    if (ok) {
-        toastr.success(t`Bound preset '${currentPreset}' to '${character.name}'.`, t`Character Preset Bound`);
-        await maybeApplyCharacterBoundPreset();
-    } else {
+    try {
+        if (existing) {
+            await updateCharacterBoundPreset(character, currentPreset, presetBody);
+        } else {
+            await addCharacterBoundPreset(character, currentPreset, presetBody);
+        }
+        // Bind always sets the freshly-bound slot as default, not just on
+        // first-add. Layer 1's bootstrap-on-first-add covers the initial
+        // case; setDefault handles subsequent binds where the user's clear
+        // intent is "make this the one that auto-applies".
+        await setCharacterBoundDefault(character, currentPreset);
+    } catch (error) {
+        console.error('Failed to bind character preset', error);
         toastr.error(t`Failed to bind character preset.`);
+        return;
     }
+    toastr.success(t`Bound preset '${currentPreset}' to '${character.name}'.`, t`Character Preset Bound`);
+    await maybeApplyCharacterBoundPreset();
 }
 
 async function clearCharacterBoundChatCompletionPreset(characterId = this_chid) {
-    const character = getCharacterById(characterId);
+    const id = Number(characterId);
+    if (!Number.isInteger(id)) {
+        toastr.warning(t`No character selected.`);
+        return;
+    }
+    const ctx = getContext();
+    const character = ctx.characters?.[id];
     if (!character) {
         toastr.warning(t`No character selected.`);
         return;
     }
 
-    const current = getCharacterBoundPresetName(character);
-    if (!current) {
+    const state = readCharacterBoundState(character);
+    if (!state.defaultPresetName && state.presets.length === 0) {
         toastr.info(t`This character has no bound chat completion preset.`);
         return;
     }
 
+    // Prefer the salvage dialog when the card has real per-slot snapshots
+    // to protect. This lets the user promote each snapshot to a reusable
+    // global preset before the card field is wiped — the previous
+    // behavior silently threw away every Prompt-Manager edit made while
+    // a preset was card-bound, since those edits only lived in the card
+    // snapshot and never on the global (see #43b tests). Dynamic import
+    // breaks the openai.js ↔ manage-bound-presets-dialog.js cycle that a
+    // top-of-file import would introduce.
+    if (state.presets.length > 0) {
+        const { openClearWithSalvageDialog } = await import('./character/manage-bound-presets-dialog.js');
+        await openClearWithSalvageDialog(character);
+        return;
+    }
+
+    // Legacy fallback: bare-string binding (defaultPresetName only, no
+    // presets[]). There is nothing to salvage in that case — the binding
+    // is a plain name reference to a global preset the user retains
+    // control of. Just confirm and wipe.
     const confirmation = await Popup.show.confirm(
         t`Clear Character Preset`,
-        t`Clear bound chat completion preset '${current}' from '${character.name}'?`,
+        t`Clear ALL bound chat completion presets from '${character.name}'?`,
     );
 
     if (!confirmation) {
         return;
     }
 
-    const ok = await setCharacterBoundPresetValue(characterId, '');
-    if (ok) {
-        toastr.success(t`Cleared bound preset from '${character.name}'.`, t`Character Preset Cleared`);
-        await maybeApplyCharacterBoundPreset();
-    } else {
+    try {
+        await clearAllCharacterBoundPresets(character);
+    } catch (error) {
+        console.error('Failed to clear character preset', error);
         toastr.error(t`Failed to clear character preset.`);
+        return;
     }
+    toastr.success(t`Cleared all bound presets from '${character.name}'.`, t`Character Preset Cleared`);
+    await maybeApplyCharacterBoundPreset();
 }
 
 function setToolReasoningControls() {
@@ -6208,6 +6773,20 @@ function setToolReasoningControls() {
 }
 
 async function getStatusOpen() {
+    // Arm the readiness promise BEFORE any early-return path below, so that
+    // consumers who race us with `whenChatCompletionModelListReady()` between
+    // "we entered getStatusOpen" and "we bailed early" don't wait forever.
+    // Every code path in this function must settle it in `finally`.
+    beginChatCompletionModelListLoad();
+
+    try {
+        return await getStatusOpenInner();
+    } finally {
+        settleChatCompletionModelListLoad();
+    }
+}
+
+async function getStatusOpenInner() {
     const noValidateSources = [
         chat_completion_sources.AI21,
         chat_completion_sources.PERPLEXITY,
@@ -6223,6 +6802,12 @@ async function getStatusOpen() {
 
     if (oai_settings.chat_completion_source === chat_completion_sources.CUSTOM && !isValidUrl(oai_settings.custom_url)) {
         console.debug('Invalid endpoint URL of Custom OpenAI API:', oai_settings.custom_url);
+        setOnlineStatus(t`Invalid endpoint URL. Requests may fail.`);
+        return resultCheckStatus();
+    }
+
+    if (oai_settings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES && oai_settings.responses_url && !isValidUrl(oai_settings.responses_url)) {
+        console.debug('Invalid endpoint URL of OpenAI Responses API:', oai_settings.responses_url);
         setOnlineStatus(t`Invalid endpoint URL. Requests may fail.`);
         return resultCheckStatus();
     }
@@ -6259,7 +6844,11 @@ async function getStatusOpen() {
         data.custom_url = oai_settings.custom_url;
     }
 
-    if ([chat_completion_sources.CUSTOM, chat_completion_sources.DEEPSEEK, chat_completion_sources.CLAUDE].includes(oai_settings.chat_completion_source)) {
+    if (oai_settings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES) {
+        data.responses_url = oai_settings.responses_url;
+    }
+
+    if ([chat_completion_sources.CUSTOM, chat_completion_sources.DEEPSEEK, chat_completion_sources.CLAUDE, chat_completion_sources.OPENAI_RESPONSES].includes(oai_settings.chat_completion_source)) {
         data.custom_include_headers = oai_settings.custom_include_headers;
     }
 
@@ -6426,6 +7015,37 @@ async function saveOpenAIPresetBody(name, presetBody, triggerUi = true) {
  */
 async function saveOpenAIPreset(name, settings, triggerUi = true) {
     const presetBody = getChatCompletionPreset(settings, { clone: false, includeConnectionFields: false });
+
+    // Origin dispatch: when the DOM selector currently points at a
+    // card-bound ghost option AND the caller asked to save under the same
+    // name, route the write through Layer 1 (updateCharacterBoundPreset)
+    // so the character card body is the source of truth. A name mismatch
+    // (e.g. user opened "New Preset" while a card-bound entry was active)
+    // stays on the global path to create a new global preset.
+    const currentRef = readSelectedPresetRef({
+        selectValue: typeof $ === 'function' ? String($('#settings_preset_openai').val() ?? '') : '',
+        fallbackName: oai_settings?.preset_settings_openai || '',
+    });
+    const decision = decideSavePresetDispatch(currentRef, name);
+    if (decision.mode === 'character') {
+        const ctx = getContext();
+        const character = ctx?.characters?.find(c => c && c.avatar === decision.avatar);
+        if (!character) {
+            throw new Error(`saveOpenAIPreset: character not found for avatar ${decision.avatar}`);
+        }
+        // updateCharacterBoundPreset applies stripOpenAIConnectionFieldsFromPreset
+        // internally, so we don't strip again here. It also read-spread-overlays
+        // sibling luker.* fields so writeExtensionField's REPLACE semantics
+        // don't clobber e.g. luker.prompt_groups (see public/scripts/character/
+        // presets.js:persistCharacterBoundState).
+        await updateCharacterBoundPreset(character, decision.name, presetBody);
+        // Skip the selector `.trigger('change')` — the card-bound option is
+        // already the current selection, and firing change would re-enter
+        // onSettingsPresetChange → getSelectedCardBoundBody → re-apply loop.
+        // The `triggerUi` flag is intentionally ignored on this branch.
+        return;
+    }
+
     await saveOpenAIPresetBody(name, presetBody, triggerUi);
 }
 
@@ -6595,24 +7215,50 @@ async function onPresetImportFileChange(e) {
 }
 
 async function onExportPresetClick() {
-    const presetName = String(oai_settings.preset_settings_openai || '').trim();
+    const currentRef = readSelectedPresetRef({
+        selectValue: String($('#settings_preset_openai').val() ?? ''),
+        fallbackName: oai_settings?.preset_settings_openai || '',
+    });
+    const presetName = currentRef?.name ? String(currentRef.name).trim() : '';
     if (!presetName) {
         toastr.error(t`No preset selected`);
         return;
     }
 
-    let preset = getOpenAIPresetByName(presetName);
-    if (!preset) {
-        await ensureFullSettingsLoaded();
+    let preset;
+    if (currentRef.origin?.kind === 'character') {
+        const ctx = getContext();
+        const character = ctx?.characters?.find(c => c && c.avatar === currentRef.origin.avatar);
+        if (!character) {
+            toastr.error(t`Card no longer available for export`);
+            return;
+        }
+        const hit = getCharacterBoundPreset(character, presetName);
+        if (!hit || typeof hit.preset !== 'object') {
+            toastr.error(t`Card-bound preset '${presetName}' not found`);
+            return;
+        }
+        preset = hit.preset;
+    } else {
         preset = getOpenAIPresetByName(presetName);
-    }
-    if (!preset || typeof preset !== 'object') {
-        toastr.error(t`Failed to resolve preset for export`);
-        return;
+        if (!preset) {
+            await ensureFullSettingsLoaded();
+            preset = getOpenAIPresetByName(presetName);
+        }
+        if (!preset || typeof preset !== 'object') {
+            toastr.error(t`Failed to resolve preset for export`);
+            return;
+        }
     }
 
     const presetBody = structuredClone(preset);
-    await eventSource.emit(event_types.OAI_PRESET_EXPORT_READY, presetBody);
+    // Payload shape mirrors OAI_PRESET_IMPORT_READY (see :6910) —
+    // listeners receive `{data, presetName}` and may mutate `data` in
+    // place before download. The real slot name (card-bound or global)
+    // travels alongside the body so hooks don't have to re-derive it
+    // from `oai_settings.preset_settings_openai` (that variable is stale
+    // global while a card-bound ghost is selected).
+    await eventSource.emit(event_types.OAI_PRESET_EXPORT_READY, { data: presetBody, presetName });
     const presetJsonString = JSON.stringify(presetBody, null, 4);
     const presetFileName = `${presetName}.json`;
     download(presetJsonString, presetFileName, 'application/json');
@@ -6672,6 +7318,18 @@ function onLogitBiasPresetExportClick() {
 }
 
 async function onDeletePresetClick() {
+    // 卡绑 ghost 选中态下,oai_settings.preset_settings_openai 保留的是
+    // 进入 ghost 前的 stale 全局名。无 guard 时后续 nameToDelete 会指
+    // 向那个 stale 全局 preset,/api/presets/delete 会真的删掉磁盘上
+    // 用户没打算删的文件(数据破坏级)。这里直接拒绝并提示用户改走
+    // "Manage Bound Chat Completion Presets" dialog 显式操作 card 内
+    // slot 删除。读 DOM 而非 characterBoundPresetState.active,与
+    // #update_oai_preset 的 guard 保持一致 —— 抗回归,不依赖内存字段。
+    if (isCharacterBoundPresetOptionSelected()) {
+        toastr.error(t`Cannot delete card-bound preset from this button. Use the "Manage Bound Chat Completion Presets" dialog instead.`);
+        return;
+    }
+
     const confirm = await callGenericPopup(t`Delete the preset? This action is irreversible and your current settings will be overwritten.`, POPUP_TYPE.CONFIRM);
 
     if (!confirm) {
@@ -6704,7 +7362,6 @@ async function onDeletePresetClick() {
         if (!presetBodyToDelete || typeof presetBodyToDelete !== 'object' || !Object.keys(presetBodyToDelete).length) {
             toastr.success(t`Preset deleted`);
             await eventSource.emit(event_types.PRESET_DELETED, { apiId: 'openai', name: nameToDelete });
-            await deleteAllPresetState({ apiId: 'openai', name: nameToDelete });
             await maybeDeleteLinkedLorebookForPresetDeletion({ presetName: nameToDelete, extensions: presetBodyToDelete.extensions });
         } else {
             showUndoToast({
@@ -6719,7 +7376,6 @@ async function onDeletePresetClick() {
                 },
                 onCommit: async () => {
                     await eventSource.emit(event_types.PRESET_DELETED, { apiId: 'openai', name: nameToDelete });
-                    await deleteAllPresetState({ apiId: 'openai', name: nameToDelete });
                     await maybeDeleteLinkedLorebookForPresetDeletion({ presetName: nameToDelete, extensions: presetBodyToDelete.extensions });
                 },
             });
@@ -6809,6 +7465,9 @@ function normalizePromptEntryForUnsavedCheck(prompt, index) {
         injection_depth: normalizeNumber(source.injection_depth, 4),
         injection_order: normalizeNumber(source.injection_order, 100),
         injection_trigger: normalizedTriggers,
+        attach_role: String(source.attach_role ?? 'user'),
+        attach_index: normalizeNumber(source.attach_index, 1),
+        attach_side: String(source.attach_side ?? 'end'),
         forbid_overrides: Boolean(source.forbid_overrides),
         plugin_extra: Boolean(source.plugin_extra),
         extension: Boolean(source.extension),
@@ -6916,23 +7575,14 @@ export function areComparableOpenAIPresetBodiesEqual(leftPresetBody, rightPreset
     return JSON.stringify(canonicalLeft) === JSON.stringify(canonicalRight);
 }
 
-function hasUnsavedOpenAIPresetChanges(presetName) {
-    const normalizedName = String(presetName || '').trim();
-    if (!normalizedName) {
-        return false;
-    }
-
-    const presetIndex = openai_setting_names?.[normalizedName];
-    if (!Number.isInteger(presetIndex)) {
-        return false;
-    }
-
-    const savedPresetBody = openai_settings?.[presetIndex];
-    if (!savedPresetBody || typeof savedPresetBody !== 'object') {
-        return false;
-    }
-
-    return !areComparableOpenAIPresetBodiesEqual(getChatCompletionPreset(oai_settings, { clone: false }), savedPresetBody);
+function hasUnsavedOpenAIPresetChanges(presetName, options) {
+    return hasUnsavedOpenAIPresetChangesImpl(presetName, options, {
+        openaiSettingNames: openai_setting_names,
+        openaiSettings: openai_settings,
+        oaiSettings: oai_settings,
+        getChatCompletionPreset,
+        areComparableOpenAIPresetBodiesEqual,
+    });
 }
 
 async function confirmOpenAIPresetSwitch(presetNameBefore) {
@@ -6963,12 +7613,15 @@ async function onSettingsPresetChange(event) {
     const presetNameBefore = oai_settings.preset_settings_openai;
     const previousSelectValue = lastOpenAIPresetSelectValue;
     const currentSelectValue = String($('#settings_preset_openai').val() ?? '');
-    const wasCharacterBoundPreset = previousSelectValue === characterBoundPresetState.runtimeOptionValue;
+    // Multi-slot (Task 3): the previous option was card-bound iff its value
+    // decoded via the ghost-option prefix. Fixes the pre-Task-3 check that
+    // compared against the single sentinel string.
+    const wasCharacterBoundPreset = Boolean(decodeCardBoundOptionValue(previousSelectValue));
     const selectedOption = $('#settings_preset_openai').find(':selected');
     const usingCharacterBoundPreset = selectedOption.attr('data-luker-char-bound') === '1';
     const presetName = selectedOption.text();
 
-    if (Boolean(event?.originalEvent) && !wasCharacterBoundPreset && !usingCharacterBoundPreset && presetNameBefore && presetName !== presetNameBefore && hasUnsavedOpenAIPresetChanges(presetNameBefore)) {
+    if (Boolean(event?.originalEvent) && !wasCharacterBoundPreset && !usingCharacterBoundPreset && presetNameBefore && presetName !== presetNameBefore && hasUnsavedOpenAIPresetChanges(presetNameBefore, { selectValue: previousSelectValue })) {
         try {
             const shouldSwitch = await confirmOpenAIPresetSwitch(presetNameBefore);
             if (!shouldSwitch) {
@@ -6990,13 +7643,24 @@ async function onSettingsPresetChange(event) {
         oai_settings.preset_settings_openai = presetName;
     }
     let preset = usingCharacterBoundPreset
-        ? structuredClone(characterBoundPresetState.runtimePresetBody || {})
+        ? structuredClone(getSelectedCardBoundBody() || {})
         : structuredClone(openai_settings[openai_setting_names[oai_settings.preset_settings_openai]]);
     if (!usingCharacterBoundPreset && (!preset || typeof preset !== 'object')) {
         await ensureFullSettingsLoaded();
         preset = structuredClone(openai_settings[openai_setting_names[oai_settings.preset_settings_openai]]);
     }
     updateCharacterBoundPresetBadge(usingCharacterBoundPreset);
+    // Invariant I: keep characterBoundPresetState.active ≡ ghost DOM-selected
+    // (see public/scripts/character/character-bound-preset-state-sync.js).
+    // Also stashes the stale global name into previousPreset on first entry
+    // into ghost selection so the restore path inside
+    // maybeApplyCharacterBoundPreset has a target.
+    updateCharacterBoundPresetActiveState({
+        state: characterBoundPresetState,
+        usingCharacterBoundPreset,
+        oaiSettingsPresetName: oai_settings.preset_settings_openai,
+        resolveExistingOpenAIPresetName,
+    });
 
     if (!preset || typeof preset !== 'object') {
         lastOpenAIPresetSelectValue = currentSelectValue;
@@ -7036,6 +7700,15 @@ async function onSettingsPresetChange(event) {
 
             if (preset[key] !== undefined) {
                 oai_settings[setting] = preset[key];
+                // Mirror the preset-body key onto oai_settings as well when it
+                // differs from the runtime settings key (e.g. preset body uses
+                // `temperature`, runtime uses `temp_openai`). Without this,
+                // reads via the preset-body alias return whatever the previous
+                // session left behind, which can disagree with the active
+                // preset after a switch-away/back cycle.
+                if (key !== setting) {
+                    oai_settings[key] = preset[key];
+                }
 
                 if (!selector || selector === '#NULL_SELECTOR') {
                     continue;
@@ -7532,6 +8205,15 @@ async function onModelChange() {
         oai_settings.groq_model = value;
     }
 
+    if ($(this).is('#model_responses_select')) {
+        if (!value || !hasModelsLoaded) {
+            console.debug('Null OpenAI Responses model selected. Ignoring.');
+            return;
+        }
+        console.log('OpenAI Responses model changed to', value);
+        oai_settings.openai_responses_model = value;
+    }
+
     if ($(this).is('#model_siliconflow_select')) {
         if (!value) {
             console.debug('Null SiliconFlow model selected. Ignoring.');
@@ -8001,7 +8683,10 @@ async function onModelChange() {
 }
 
 async function onNewPresetClick() {
-    const name = await Popup.show.input(t`Preset name:`, t`Hint: Use a character/group name to bind preset to a specific chat.`, oai_settings.preset_settings_openai);
+    const defaultName = characterBoundPresetState.active && isCharacterBoundPresetOptionSelected()
+        ? getSelectedCardBoundName()
+        : oai_settings.preset_settings_openai;
+    const name = await Popup.show.input(t`Preset name:`, t`Hint: Use a character/group name to bind preset to a specific chat.`, defaultName);
 
     if (!name) {
         return;
@@ -8028,6 +8713,7 @@ async function onConnectButtonClick(e) {
         [chat_completion_sources.AI21]: { key: SECRET_KEYS.AI21, selector: '#api_key_ai21', proxy: false },
         [chat_completion_sources.MISTRALAI]: { key: SECRET_KEYS.MISTRALAI, selector: '#api_key_mistralai', proxy: true },
         [chat_completion_sources.CUSTOM]: { key: SECRET_KEYS.CUSTOM, selector: '#api_key_custom', proxy: false, keyless: true },
+        [chat_completion_sources.OPENAI_RESPONSES]: { key: SECRET_KEYS.OPENAI_RESPONSES, selector: '#api_key_responses', proxy: true },
         [chat_completion_sources.COHERE]: { key: SECRET_KEYS.COHERE, selector: '#api_key_cohere', proxy: false },
         [chat_completion_sources.PERPLEXITY]: { key: SECRET_KEYS.PERPLEXITY, selector: '#api_key_perplexity', proxy: false },
         [chat_completion_sources.GROQ]: { key: SECRET_KEYS.GROQ, selector: '#api_key_groq', proxy: false },
@@ -8080,6 +8766,10 @@ async function onConnectButtonClick(e) {
     await getStatusOpen();
 }
 
+function updateKimiPartialNameVisibility() {
+    $('#kimi_partial_name_block').toggleClass('displayNone', oai_settings.kimi_partial_name_source !== 'manual');
+}
+
 function toggleChatCompletionForms() {
     if (oai_settings.chat_completion_source == chat_completion_sources.CLAUDE) {
         // Claude model id is a free-form text input, no select to re-trigger.
@@ -8102,6 +8792,8 @@ function toggleChatCompletionForms() {
         $('#model_perplexity_select').trigger('change');
     } else if (oai_settings.chat_completion_source == chat_completion_sources.GROQ) {
         $('#model_groq_select').trigger('change');
+    } else if (oai_settings.chat_completion_source == chat_completion_sources.OPENAI_RESPONSES) {
+        $('#model_responses_select').trigger('change');
     } else if (oai_settings.chat_completion_source == chat_completion_sources.CHUTES) {
         $('#model_chutes_select').trigger('change');
     } else if (oai_settings.chat_completion_source == chat_completion_sources.SILICONFLOW) {
@@ -8143,9 +8835,9 @@ function toggleChatCompletionForms() {
         $(this).toggle(mode !== 'except' ? matchesSource : !matchesSource);
     });
 
-    applyCustomModelsToCurrentSource({ triggerModelChange: true });
-    refreshCustomModelsEditorForCurrentSource();
+    syncCustomModelsToModelPicker({ triggerModelChange: true });
     setToolReasoningControls();
+    updateKimiPartialNameVisibility();
 }
 
 async function testApiConnection() {
@@ -8294,6 +8986,7 @@ export function isImageInliningSupported() {
             return visionSupportedModels.some(model => oai_settings.claude_model.includes(model));
         case chat_completion_sources.OPENROUTER:
             return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('image'));
+        case chat_completion_sources.OPENAI_RESPONSES:
         case chat_completion_sources.CUSTOM:
             return true;
         case chat_completion_sources.MISTRALAI:
@@ -9035,7 +9728,7 @@ function registerConnectionProfileAdditionalParameterSlashCommands() {
     // kebab-case profile keys back into oai_settings when a profile is loaded.
     // Without the registration the profile field exists but never reaches
     // generate_data on the request path.
-    const registerCacheBooleanCommand = (commandName, settingKey, label, help) => {
+    const registerCacheBooleanCommand = (commandName, settingKey, label, help, syncSelector = '') => {
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({
             name: commandName,
             callback: (args, value) => {
@@ -9044,6 +9737,9 @@ function registerConnectionProfileAdditionalParameterSlashCommands() {
                     return String(Boolean(oai_settings[settingKey]));
                 }
                 oai_settings[settingKey] = parseBooleanValue(value);
+                if (syncSelector) {
+                    $(syncSelector).prop('checked', Boolean(oai_settings[settingKey]));
+                }
                 saveSettingsDebounced();
                 return String(Boolean(oai_settings[settingKey]));
             },
@@ -9077,6 +9773,33 @@ function registerConnectionProfileAdditionalParameterSlashCommands() {
         t`OpenRouter Gemini system prompt cache toggle state`,
         t`Sets OpenRouter Gemini system prompt caching on/off. Gets current value if no argument is provided.`,
     );
+    registerCacheBooleanCommand(
+        'gemini-enable-history-cache',
+        'gemini_enable_history_cache',
+        t`OpenRouter Gemini history cache toggle state`,
+        t`Sets OpenRouter Gemini stable history caching on/off. Gets current value if no argument is provided.`,
+    );
+
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'gemini-cache-keep-recent-turns',
+        callback: (args, value) => {
+            if (!String(value ?? '').trim() && String(args?.force || '').toLowerCase() !== 'true') {
+                return String(oai_settings.gemini_cache_keep_recent_turns ?? 2);
+            }
+            const turns = Number(value);
+            if (!Number.isInteger(turns) || turns < 1) {
+                throw new Error(t`Uncached turns must be a positive integer.`);
+            }
+            oai_settings.gemini_cache_keep_recent_turns = turns;
+            saveSettingsDebounced();
+            return String(turns);
+        },
+        returns: t`Number of recent turns excluded from Gemini history caching`,
+        unnamedArgumentList: [SlashCommandArgument.fromProps({
+            description: t`value`, typeList: [ARGUMENT_TYPE.NUMBER], isRequired: false,
+        })],
+        helpString: t`Keeps this many completed turns plus the current input outside the cache. Default: 2.`,
+    }));
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'claude-caching-at-depth',
@@ -9103,6 +9826,153 @@ function registerConnectionProfileAdditionalParameterSlashCommands() {
         ],
         helpString: t`Sets Claude caching-at-depth (-1 to disable). Gets current value if no argument is provided.`,
     }));
+
+    // OpenRouter per-source knobs. Without a slash command they have no
+    // hook into connection-manager's per-profile snapshot/apply pipeline,
+    // so they end up sharing a single global value across profiles.
+    const registerOpenRouterListCommand = (commandName, settingKey, selector, onAfterApply, label, help) => {
+        SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+            name: commandName,
+            callback: (args, value) => {
+                const forceApply = String(args?.force || '').toLowerCase() === 'true';
+                const raw = String(value ?? '').trim();
+                if (!raw && !forceApply) {
+                    return JSON.stringify(Array.isArray(oai_settings[settingKey]) ? oai_settings[settingKey] : []);
+                }
+                const parsed = raw ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : [];
+                if (!Array.isArray(parsed)) {
+                    throw new Error(t`Value must be a JSON-serialized array of strings.`);
+                }
+                const normalized = parsed.map(item => String(item));
+                oai_settings[settingKey] = normalized;
+                $(selector).val(normalized).trigger('change');
+                if (typeof onAfterApply === 'function') {
+                    onAfterApply();
+                }
+                saveSettingsDebounced();
+                return JSON.stringify(oai_settings[settingKey]);
+            },
+            returns: label,
+            namedArgumentList: [
+                SlashCommandNamedArgument.fromProps({
+                    name: 'force',
+                    description: t`force set an empty value`,
+                    typeList: [ARGUMENT_TYPE.BOOLEAN],
+                    defaultValue: 'false',
+                    enumList: commonEnumProviders.boolean('trueFalse')(),
+                }),
+            ],
+            unnamedArgumentList: [
+                SlashCommandArgument.fromProps({
+                    description: t`JSON-encoded list`,
+                    typeList: [ARGUMENT_TYPE.LIST, ARGUMENT_TYPE.STRING],
+                    isRequired: false,
+                }),
+            ],
+            helpString: help,
+        }));
+    };
+
+    registerOpenRouterListCommand(
+        'openrouter-providers',
+        'openrouter_providers',
+        '#openrouter_providers_chat',
+        () => updateOpenRouterProvidersWarning('#openrouter_providers_chat'),
+        t`OpenRouter provider allowlist`,
+        t`Sets the OpenRouter Model Providers allowlist (JSON-encoded array). Gets the current list if no value is provided.`,
+    );
+
+    registerOpenRouterListCommand(
+        'openrouter-quantizations',
+        'openrouter_quantizations',
+        '#openrouter_quantizations_chat',
+        null,
+        t`OpenRouter quantization allowlist`,
+        t`Sets the OpenRouter Model Quantizations allowlist (JSON-encoded array). Gets the current list if no value is provided.`,
+    );
+
+    registerCacheBooleanCommand(
+        'openrouter-allow-fallbacks',
+        'openrouter_allow_fallbacks',
+        t`OpenRouter allow fallback providers state`,
+        t`Sets OpenRouter "Allow fallback providers" on/off. Gets current value if no argument is provided.`,
+        '#openrouter_allow_fallbacks',
+    );
+
+    registerCacheBooleanCommand(
+        'openrouter-use-fallback',
+        'openrouter_use_fallback',
+        t`OpenRouter allow fallback models state`,
+        t`Sets OpenRouter "Allow fallback models" on/off. Gets current value if no argument is provided.`,
+        '#openrouter_use_fallback',
+    );
+
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'openrouter-middleout',
+        callback: (args, value) => {
+            const forceApply = String(args?.force || '').toLowerCase() === 'true';
+            const raw = String(value ?? '').trim().toLowerCase();
+            if (!raw && !forceApply) {
+                return String(oai_settings.openrouter_middleout || openrouter_middleout_types.ON);
+            }
+            const allowed = Object.values(openrouter_middleout_types);
+            if (!allowed.includes(raw)) {
+                throw new Error(t`Value must be one of: ${allowed.join(', ')}.`);
+            }
+            oai_settings.openrouter_middleout = raw;
+            $('#openrouter_middleout').val(raw).trigger('change');
+            saveSettingsDebounced();
+            return String(oai_settings.openrouter_middleout);
+        },
+        returns: t`OpenRouter middle-out transform mode`,
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({
+                description: t`auto | on | off`,
+                typeList: [ARGUMENT_TYPE.STRING],
+                isRequired: false,
+                enumList: Object.values(openrouter_middleout_types).map(v => new SlashCommandEnumValue(v)),
+            }),
+        ],
+        helpString: t`Sets the OpenRouter Middle-out transform mode. Gets current value if no argument is provided.`,
+    }));
+
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'custom-models',
+        callback: (args, value) => {
+            const forceApply = String(args?.force || '').toLowerCase() === 'true';
+            const raw = String(value ?? '').trim();
+            if (!raw && !forceApply) {
+                return JSON.stringify(getCustomModels());
+            }
+            const parsed = raw ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : [];
+            if (!Array.isArray(parsed)) {
+                throw new Error(t`Value must be a JSON-serialized array of strings.`);
+            }
+            setCustomModels(parsed);
+            refreshCustomModelsEditor();
+            syncCustomModelsToModelPicker({ triggerModelChange: true });
+            saveSettingsDebounced();
+            return JSON.stringify(getCustomModels());
+        },
+        returns: t`custom models list`,
+        namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({
+                name: 'force',
+                description: t`force set an empty value`,
+                typeList: [ARGUMENT_TYPE.BOOLEAN],
+                defaultValue: 'false',
+                enumList: commonEnumProviders.boolean('trueFalse')(),
+            }),
+        ],
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({
+                description: t`JSON-encoded list of model IDs`,
+                typeList: [ARGUMENT_TYPE.LIST, ARGUMENT_TYPE.STRING],
+                isRequired: false,
+            }),
+        ],
+        helpString: t`Sets the custom model IDs list (JSON-encoded array). Saved with the current connection profile. Gets current list if no argument is provided.`,
+    }));
 }
 
 export function initOpenAI() {
@@ -9125,6 +9995,7 @@ export function initOpenAI() {
     }));
 
     $('#test_api_button').on('click', testApiConnection);
+    $('#encoding_tokenizer').on('change', () => biasCache = undefined);
 
     $('#temp_openai').on('input', function () {
         oai_settings.temp_openai = Number($(this).val());
@@ -9252,6 +10123,16 @@ export function initOpenAI() {
     });
 
     $('#update_oai_preset').on('click', async function () {
+        if (isCharacterBoundPresetOptionSelected()) {
+            // The "update preset" button targets oai_settings.preset_settings_openai,
+            // which during character-bound mode still points to the pre-bind preset
+            // (onSettingsPresetChange skips updating it). Writing to that name would
+            // silently overwrite an unrelated global preset with the bound body.
+            // Instead, force-flush the snapshot back to the character card.
+            await syncCharacterBoundPresetFromSettings();
+            toastr.success(t`Preset updated`);
+            return;
+        }
         const name = oai_settings.preset_settings_openai;
         await saveOpenAIPreset(name, oai_settings, false);
         saveSettingsDebounced(0, { directSave: true });
@@ -9331,16 +10212,10 @@ export function initOpenAI() {
     });
 
     $('#chat_completion_custom_models_apply').on('click', async function () {
-        const source = oai_settings.chat_completion_source;
-        const binding = getModelBindingForSource(source);
-        if (!binding) {
-            return;
-        }
-
         const modelIds = parseCustomModelList(String($('#chat_completion_custom_models_text').val() || ''));
-        setCustomModelsForSource(source, modelIds);
-        applyCustomModelsToCurrentSource({ triggerModelChange: true });
-        refreshCustomModelsEditorForCurrentSource();
+        setCustomModels(modelIds);
+        syncCustomModelsToModelPicker({ triggerModelChange: true });
+        refreshCustomModelsEditor();
         saveSettingsDebounced();
         startStatusLoading();
         try {
@@ -9384,6 +10259,27 @@ export function initOpenAI() {
 
     $('#claude_assistant_impersonation').on('input', function () {
         oai_settings.assistant_impersonation = String($(this).val());
+        saveSettingsDebounced();
+    });
+
+    $('#kimi_partial_mode').on('input', function () {
+        oai_settings.kimi_partial_mode = !!$(this).prop('checked');
+        saveSettingsDebounced();
+    });
+
+    $('#kimi_partial_content').on('input', function () {
+        oai_settings.kimi_partial_content = String($(this).val());
+        saveSettingsDebounced();
+    });
+
+    $('#kimi_partial_name_source').on('change', function () {
+        oai_settings.kimi_partial_name_source = String($(this).val());
+        saveSettingsDebounced();
+        updateKimiPartialNameVisibility();
+    });
+
+    $('#kimi_partial_name').on('input', function () {
+        oai_settings.kimi_partial_name = String($(this).val());
         saveSettingsDebounced();
     });
 
@@ -9457,6 +10353,11 @@ export function initOpenAI() {
 
     $('#custom_api_url_text').on('input', function () {
         oai_settings.custom_url = String($(this).val());
+        saveSettingsDebounced();
+    });
+
+    $('#responses_url_text').on('input', function () {
+        oai_settings.responses_url = String($(this).val());
         saveSettingsDebounced();
     });
 
@@ -9696,10 +10597,14 @@ export function initOpenAI() {
             const value = String($(this).val() || '').trim();
             oai_settings[key] = value;
             const $picker = $(select);
+            const pickerEl = $picker.get(0);
             if (value && $picker.find(`option[value="${CSS.escape(value)}"]`).length > 0) {
                 $picker.val(value);
-            } else {
-                $picker.val('');
+            } else if (pickerEl) {
+                // .val('') is a no-op on a <select> without an empty option — it
+                // leaves selectedIndex on options[0], so the picker visually
+                // "selects" an unrelated model. Clear the highlight properly.
+                pickerEl.selectedIndex = -1;
             }
             saveSettingsDebounced();
         });
@@ -9739,6 +10644,7 @@ export function initOpenAI() {
     $('#model_cohere_select').on('change', onModelChange);
     $('#model_perplexity_select').on('change', onModelChange);
     $('#model_groq_select').on('change', onModelChange);
+    $('#model_responses_select').on('change', onModelChange);
     $('#model_chutes_select').on('change', onModelChange);
     $('#model_siliconflow_select').on('change', onModelChange);
     $('#model_minimax_select').on('change', onModelChange);
@@ -9768,6 +10674,7 @@ export function initOpenAI() {
     $('#openai_proxy_preset').on('change', onProxyPresetChange);
 
     eventSource.makeFirst(event_types.CHAT_CHANGED, onOpenAIChatChanged);
+    eventSource.on(event_types.SETTINGS_UPDATED, syncCharacterBoundPresetFromSettings);
 }
 
 async function onOpenAIChatChanged() {

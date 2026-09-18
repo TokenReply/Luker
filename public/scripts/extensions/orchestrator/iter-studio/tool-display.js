@@ -94,6 +94,18 @@ export const ORCH_TOOL_DISPLAY = {
         type: 'edit',
         summarize: (a, r, i18n) => (typeof i18n === 'function' ? i18n('tools') : 'tools'),
     },
+    luker_orch_patch_director_main_agent_system_prompt: {
+        icon: '🩹',
+        label: 'Patch director main agent system prompt',
+        type: 'edit',
+        summarize: (a, r, i18n) => (typeof i18n === 'function' ? i18n('main agent') : 'main agent'),
+    },
+    luker_orch_patch_director_subagent_system_prompt: {
+        icon: '🩹',
+        label: 'Patch director sub-agent system prompt',
+        type: 'edit',
+        summarize: (a) => String(a?.id || ''),
+    },
 
     // ── Loop mode ───────────────────────────────────────────────────
     luker_orch_set_loop_profile: {
@@ -101,6 +113,12 @@ export const ORCH_TOOL_DISPLAY = {
         label: 'Update loop profile',
         type: 'edit',
         summarize: (a, r, i18n) => (typeof i18n === 'function' ? i18n('loop profile') : 'loop profile'),
+    },
+    luker_orch_patch_loop_system_prompt: {
+        icon: '🩹',
+        label: 'Patch loop system prompt',
+        type: 'edit',
+        summarize: (a, r, i18n) => (typeof i18n === 'function' ? i18n('system_prompt') : 'system_prompt'),
     },
 
     // ── Agenda mode ─────────────────────────────────────────────────
@@ -115,6 +133,18 @@ export const ORCH_TOOL_DISPLAY = {
         label: 'Upsert agenda agent',
         type: 'edit',
         summarize: (a) => String(a?.id || ''),
+    },
+    luker_orch_patch_agenda_planner_system_prompt: {
+        icon: '🩹',
+        label: 'Patch agenda planner system prompt',
+        type: 'edit',
+        summarize: (a, r, i18n) => (typeof i18n === 'function' ? i18n('planner') : 'planner'),
+    },
+    luker_orch_patch_agenda_agent_system_prompt: {
+        icon: '🩹',
+        label: 'Patch agenda agent system prompt',
+        type: 'edit',
+        summarize: (a) => String(a?.agent_id || ''),
     },
     luker_orch_remove_agenda_agent: {
         icon: '🗑️',
@@ -183,6 +213,35 @@ export const ORCH_TOOL_DISPLAY = {
             return input ? input.slice(0, 60) : '';
         },
     },
+    // Per-mode `luker_orch_read_<mode>_fields` — read exact live
+    // working-profile values by lodash paths. Registered under each of
+    // the four mode names since the popup shows the concrete tool
+    // string, not a family prefix. Summarize surfaces the joined paths
+    // so the chip preview shows what the AI is inspecting.
+    luker_orch_read_director_fields: {
+        icon: '🔎',
+        label: 'Read director fields',
+        type: 'read',
+        summarize: (a) => Array.isArray(a?.paths) ? a.paths.join(', ') : '',
+    },
+    luker_orch_read_loop_fields: {
+        icon: '🔎',
+        label: 'Read loop fields',
+        type: 'read',
+        summarize: (a) => Array.isArray(a?.paths) ? a.paths.join(', ') : '',
+    },
+    luker_orch_read_agenda_fields: {
+        icon: '🔎',
+        label: 'Read agenda fields',
+        type: 'read',
+        summarize: (a) => Array.isArray(a?.paths) ? a.paths.join(', ') : '',
+    },
+    luker_orch_read_spec_fields: {
+        icon: '🔎',
+        label: 'Read spec fields',
+        type: 'read',
+        summarize: (a) => Array.isArray(a?.paths) ? a.paths.join(', ') : '',
+    },
 
     // ── Control tools (character scope) ───────────────────────────
     luker_orch_reset_live_to_blank: {
@@ -194,6 +253,42 @@ export const ORCH_TOOL_DISPLAY = {
         icon: '⬇️',
         label: 'Reset working profile to global',
         type: 'control',
+    },
+
+    // ── Lorebook filter tools (shared across all four modes) ──────
+    // Wired by main.js#buildAiIterationToolSet into every mode's tool
+    // list; the executor branches in main.js dispatch through
+    // dispatchLorebookFilterToolCall which thin-wraps
+    // applyLorebookFilterPatchArgs. `summarize` surfaces the first line of
+    // the pattern (multiline patterns get truncated) so the chip shows
+    // what the AI is filtering without expanding args.
+    luker_orch_set_lorebook_book_filter: {
+        icon: '✏️',
+        label: 'Set lorebook book filter',
+        type: 'edit',
+        summarize: (a) => {
+            const first = String(a?.pattern || '').split('\n')[0] || '';
+            return first.length > 60 ? `${first.slice(0, 60)}…` : first;
+        },
+    },
+    luker_orch_set_lorebook_entry_filter: {
+        icon: '✏️',
+        label: 'Set lorebook entry filter',
+        type: 'edit',
+        summarize: (a) => {
+            const first = String(a?.pattern || '').split('\n')[0] || '';
+            return first.length > 60 ? `${first.slice(0, 60)}…` : first;
+        },
+    },
+    luker_orch_clear_lorebook_book_filter: {
+        icon: '🗑️',
+        label: 'Clear lorebook book filter',
+        type: 'edit',
+    },
+    luker_orch_clear_lorebook_entry_filter: {
+        icon: '🗑️',
+        label: 'Clear lorebook entry filter',
+        type: 'edit',
     },
 
     // ── Lorebook read tools (borrowed surface from the CEA editor) ──
@@ -232,8 +327,10 @@ export const ORCH_TOOL_DISPLAY = {
         type: 'read',
         summarize: (a, r, i18n) => {
             if (r && typeof r === 'object') {
-                const count = Array.isArray(r.matches) ? r.matches.length : Number(r.count || 0);
-                return fmt(i18n, '${0} hits', count);
+                const total = Number.isFinite(r.total_hits)
+                    ? Number(r.total_hits)
+                    : (Array.isArray(r.entries) ? r.entries.length : 0);
+                return fmt(i18n, '${0} hits', total);
             }
             const book = a?.book_name ? String(a.book_name) : '';
             const text = a?.text ? String(a.text) : (a?.query ? String(a.query) : '');
@@ -252,6 +349,35 @@ export const ORCH_TOOL_DISPLAY = {
             const uids = Array.isArray(a?.uids) ? a.uids.join(',') : '';
             const book = a?.book_name ? String(a.book_name) : '';
             return [book, uids].filter(Boolean).join(' ');
+        },
+    },
+    // Lorebook write tools. Same character-scope gate as the read tools above —
+    // the legacy helper-tool dispatcher is per-character so they only appear
+    // when the popup is scoped to a card. `type: 'write'` keeps them out of
+    // the read-only-round hint (their results aren't a "waiting to act" cue;
+    // the AI already mutated the lorebook).
+    lorebook_update_entry: {
+        icon: '✏️',
+        label: 'Update lorebook entry',
+        type: 'write',
+        summarize: (a, r, i18n) => {
+            const book = a?.book_name ? String(a.book_name) : '';
+            const uid = Number.isFinite(a?.uid) ? `#${a.uid}` : '';
+            const fields = (r && typeof r === 'object' && Array.isArray(r.updated_fields))
+                ? r.updated_fields.join(',')
+                : (a?.patch && typeof a.patch === 'object' ? Object.keys(a.patch).join(',') : '');
+            const head = [book, uid].filter(Boolean).join(' ');
+            return fields ? fmt(i18n, '${0} → ${1}', head, fields) : head;
+        },
+    },
+    lorebook_str_replace_in_entry: {
+        icon: '🩹',
+        label: 'Patch lorebook entry text',
+        type: 'write',
+        summarize: (a, r) => {
+            const book = a?.book_name ? String(a.book_name) : '';
+            const uid = Number.isFinite(a?.uid) ? `#${a.uid}` : '';
+            return [book, uid].filter(Boolean).join(' ');
         },
     },
 };

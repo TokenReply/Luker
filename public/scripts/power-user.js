@@ -2,6 +2,7 @@ import { Fuse, Handlebars } from '../lib.js';
 
 import {
     saveSettingsDebounced,
+    setImmersiveMode,
     scrollChatToBottom,
     characters,
     reloadMarkdownProcessor,
@@ -34,6 +35,15 @@ import {
 } from '../script.js';
 import { isMobile, initMovingUI, favsToHotswap } from './RossAscends-mods.js';
 import {
+    getActiveKeepAliveMode,
+    getAvailableWebModes,
+    getKeepAlivePlatform,
+    initKeepAlive,
+    isKeepAliveSupported,
+    onKeepAliveStateChanged,
+    setKeepAliveMode,
+} from './luker-keep-alive.js';
+import {
     groups,
     resetSelectedGroup,
 } from './group-chats.js';
@@ -46,7 +56,7 @@ import {
 } from './instruct-mode.js';
 
 import { getTagsList, tag_import_setting, tag_map, tag_sort_mode, tags } from './tags.js';
-import { tokenizers } from './tokenizers.js';
+import { initTokenizerSelects, isSelectableTokenizer, tokenizers } from './tokenizers.js';
 import { BIAS_CACHE } from './logit-bias.js';
 import { renderTemplateAsync } from './templates.js';
 
@@ -68,6 +78,7 @@ import { DEFAULT_REASONING_TEMPLATE, loadReasoningTemplates } from './reasoning.
 import { bindModelTemplates } from './chat-templates.js';
 import { IMAGE_OVERSWIPE, MEDIA_DISPLAY } from './constants.js';
 import { setFrontendConsoleDebugLoggingEnabled } from './frontend-log-manager.js';
+import { setAndroidDebugRecordingEnabled, isAndroidDebugTrailAvailable, getAndroidDebugRecordingActualState } from './luker-android-debug-trail.js';
 import { t } from './i18n.js';
 import { getBackgroundPath, isCustomBackgroundUrl } from './backgrounds.js';
 import { downloadCurrentSelfProfileReport, setSelfProfilerPreference, syncSelfProfilerEnabled } from './self-profiler.js';
@@ -137,7 +148,8 @@ function normalizeBeforeUnloadGuardMode(value) {
 
 export const power_user = {
     charListGrid: false,
-    tokenizer: tokenizers.BEST_MATCH,
+    counting_tokenizer: tokenizers.BEST_MATCH,
+    encoding_tokenizer: tokenizers.BEST_MATCH,
     token_padding: 64,
     fast_token_preview: false,
     collapse_newlines: false,
@@ -211,12 +223,17 @@ export const power_user = {
     auto_fix_generated_markdown: true,
     send_on_enter: send_on_enter_options.AUTO,
     frontend_debug_logging: false,
+    android_debug_recording: false,
     self_profiling_enabled: false,
     console_log_prompts: false,
     request_token_probabilities: false,
     show_group_chat_queue: false,
     allow_name1_display: false,
     allow_name2_display: false,
+    immersive_mode_last_state: false,
+    immersive_mode_keep_top_bar: false,
+    luker_mobile_keep_alive_android_enabled: false,
+    luker_mobile_keep_alive_web_audio_enabled: false,
     hotswap_enabled: true,
     timer_enabled: true,
     timestamps_enabled: true,
@@ -372,6 +389,17 @@ export const power_user = {
     image_overswipe: IMAGE_OVERSWIPE.GENERATE,
 };
 
+// Keep the legacy extension API without persisting the ambiguous setting.
+Object.defineProperty(power_user, 'tokenizer', {
+    configurable: true,
+    get() {
+        return this.counting_tokenizer;
+    },
+    set(value) {
+        this.counting_tokenizer = value;
+    },
+});
+
 let themes = [];
 let movingUIPresets = [];
 /** @type {ContextSettings[]} */
@@ -445,6 +473,264 @@ function canUseAndroidBridgeProgressNotifications() {
         && typeof window.LukerAndroid === 'object'
         && typeof window.LukerAndroid.notifyMessageProgress === 'function'
         && typeof window.LukerAndroid.clearMessageProgressNotification === 'function';
+}
+
+function canUseAndroidSystemBarsColorBridge() {
+    return typeof window !== 'undefined'
+        && typeof window.LukerAndroid === 'object'
+        && typeof window.LukerAndroid.setSystemBarsColor === 'function';
+}
+
+function syncAndroidSystemBarsColor() {
+    if (!canUseAndroidSystemBarsColorBridge()) {
+        return;
+    }
+    const statusBarColor = power_user.blur_tint_color;
+    if (!statusBarColor) {
+        return;
+    }
+    try {
+        window.LukerAndroid.setSystemBarsColor(statusBarColor, statusBarColor);
+    } catch (error) {
+        console.warn('Failed to sync Android system bars color via bridge', error);
+    }
+}
+
+function syncMobileKeepAliveCheckbox() {
+    const platform = getKeepAlivePlatform();
+    // Web audio mode reflects the setting, not the live active mode — the
+    // session is only built up during generations, but the checkbox should
+    // stay checked across idle gaps.
+    const checked = platform === 'android'
+        ? !!power_user.luker_mobile_keep_alive_android_enabled
+        : platform === 'web'
+            ? !!power_user.luker_mobile_keep_alive_web_audio_enabled || getActiveKeepAliveMode() === 'pip'
+            : false;
+    $('#luker_mobile_keep_alive').prop('checked', checked);
+}
+
+// Audio keep-alive is event-driven: while the audio setting is enabled,
+// GENERATION_STARTED enters audio mode (full build of oscillator + <audio> +
+// MediaSession) and GENERATION_ENDED schedules exiting it after a grace
+// window. The grace covers chained generations (orchestrator multi-node runs,
+// agent tool loops) so audio doesn't tear down between one node's ENDED and
+// the next node's STARTED. Reference-counted because a single user action can
+// trigger nested quiet generations.
+const AUDIO_DEACTIVATE_GRACE_MS = 10000;
+let audioActivationCount = 0;
+let audioDeactivateTimer = null;
+
+function isAudioKeepAliveSettingEnabled() {
+    return getKeepAlivePlatform() === 'web'
+        && !!power_user.luker_mobile_keep_alive_web_audio_enabled;
+}
+
+function audioActivationSync() {
+    if (!isAudioKeepAliveSettingEnabled()) return;
+    if (audioActivationCount > 0) {
+        if (audioDeactivateTimer) {
+            clearTimeout(audioDeactivateTimer);
+            audioDeactivateTimer = null;
+        }
+        if (getActiveKeepAliveMode() !== 'audio') {
+            setKeepAliveMode('audio').catch((error) => {
+                console.warn('[Luker] Failed to enter audio keep-alive', error);
+            });
+        }
+    } else if (!audioDeactivateTimer) {
+        audioDeactivateTimer = setTimeout(() => {
+            audioDeactivateTimer = null;
+            if (audioActivationCount > 0) return;
+            if (getActiveKeepAliveMode() === 'audio') {
+                setKeepAliveMode('off').catch((error) => {
+                    console.warn('[Luker] Failed to exit audio keep-alive', error);
+                });
+            }
+        }, AUDIO_DEACTIVATE_GRACE_MS);
+    }
+}
+
+// dryRun generations (token-count predictions on chat open, lorebook scan
+// previews) emit GENERATION_STARTED but never GENERATION_ENDED — see Generate()
+// in script.js where dryRun returns before finishGenerating. Counting them
+// would pin the counter above zero forever.
+function onAudioActivationStarted(_type, _params, dryRun) {
+    if (dryRun) return;
+    if (!isAudioKeepAliveSettingEnabled()) return;
+    audioActivationCount += 1;
+    audioActivationSync();
+}
+
+function onAudioActivationEnded() {
+    if (!isAudioKeepAliveSettingEnabled()) return;
+    audioActivationCount = Math.max(0, audioActivationCount - 1);
+    audioActivationSync();
+}
+
+// Image generation shares the same counter so the audio session covers any
+// image request in flight even when no LLM generation is active (e.g. wand
+// button image generation while reading a long reply).
+function onImageActivationStarted() {
+    if (!isAudioKeepAliveSettingEnabled()) return;
+    audioActivationCount += 1;
+    audioActivationSync();
+}
+
+function onImageActivationEnded() {
+    if (!isAudioKeepAliveSettingEnabled()) return;
+    audioActivationCount = Math.max(0, audioActivationCount - 1);
+    audioActivationSync();
+}
+
+function cancelAudioDeactivateTimer() {
+    if (audioDeactivateTimer) {
+        clearTimeout(audioDeactivateTimer);
+        audioDeactivateTimer = null;
+    }
+}
+
+function syncMobileKeepAliveUi() {
+    // isMobile() gates the entire subsystem, not just UI visibility. The
+    // audio-mode setting persists in settings.json across devices; if a user
+    // enables it on their phone and then loads the same account on a desktop
+    // browser, initKeepAlive() would report platform === 'web' (AudioContext
+    // exists everywhere) and the GENERATION_STARTED listener would enter
+    // audio mode on every generation — pausing the user's Spotify/YouTube
+    // and showing a MediaSession card, with no UI to turn it off. Skip init
+    // entirely on non-mobile so the persisted flag is inert off-device.
+    if (!isMobile()) {
+        $('#luker_mobile_keep_alive').closest('label.checkbox_label').hide();
+        return;
+    }
+
+    if (!syncMobileKeepAliveUi._initialized) {
+        initKeepAlive();
+        eventSource.on(event_types.GENERATION_STARTED, onAudioActivationStarted);
+        eventSource.on(event_types.GENERATION_ENDED, onAudioActivationEnded);
+        eventSource.on(event_types.IMAGE_GENERATION_STARTED, onImageActivationStarted);
+        eventSource.on(event_types.IMAGE_GENERATION_ENDED, onImageActivationEnded);
+        onKeepAliveStateChanged(() => {
+            // Reflect whatever the module says is currently in effect — the user closing the
+            // PiP window from the OS UI or autoplay being denied both land here.
+            const active = getActiveKeepAliveMode();
+            const platform = getKeepAlivePlatform();
+            if (platform === 'android') {
+                power_user.luker_mobile_keep_alive_android_enabled = active === 'android';
+                saveSettingsDebounced();
+            }
+            syncMobileKeepAliveCheckbox();
+        });
+        syncMobileKeepAliveUi._initialized = true;
+    }
+    const supported = isKeepAliveSupported();
+    const $row = $('#luker_mobile_keep_alive').closest('label.checkbox_label');
+    $row.toggle(supported);
+    syncMobileKeepAliveCheckbox();
+
+    if (!supported) return;
+
+    const platform = getKeepAlivePlatform();
+
+    // Android bridge accepts toggling without a user gesture: restore immediately.
+    if (
+        platform === 'android'
+        && power_user.luker_mobile_keep_alive_android_enabled
+        && getActiveKeepAliveMode() !== 'android'
+    ) {
+        setKeepAliveMode('android')
+            .then(syncMobileKeepAliveCheckbox)
+            .catch((error) => {
+                console.warn('[Luker] Failed to restore Android background keep-alive', error);
+            });
+    }
+}
+
+async function chooseWebKeepAliveMode() {
+    const available = getAvailableWebModes();
+    if (!available.pip && !available.audio) return null;
+    if (available.pip && !available.audio) return 'pip';
+    if (!available.pip && available.audio) return 'audio';
+
+    // Both available — let the user pick. Use customButtons so the choice itself is the answer.
+    const message = $('<div></div>').append(
+        $('<h4></h4>').attr('data-i18n', 'Background keep-alive').text(t`Background keep-alive`),
+        $('<p></p>').attr('data-i18n', 'Picture-in-Picture: a small floating window stays on screen. Does not interrupt music.').text(
+            t`Picture-in-Picture: a small floating window stays on screen. Does not interrupt music.`,
+        ),
+        $('<p></p>').attr('data-i18n', 'Audio: automatically keeps AI requests alive only while a message is generating. A media card appears on the lock screen during that time, and other music or video apps will be paused.').text(
+            t`Audio: automatically keeps AI requests alive only while a message is generating. A media card appears on the lock screen during that time, and other music or video apps will be paused.`,
+        ),
+    );
+    const result = await callGenericPopup(message, POPUP_TYPE.TEXT, '', {
+        okButton: false,
+        cancelButton: t`Cancel`,
+        customButtons: [t`Picture-in-Picture`, t`Audio`],
+    });
+    if (result === 2) return 'pip';
+    if (result === 3) return 'audio';
+    return null;
+}
+
+async function applyMobileKeepAliveFromUser(checked) {
+    if (!checked) {
+        // Audio session may already be playing for an in-flight generation;
+        // shut it down explicitly along with the reference counter so a future
+        // STARTED with the setting off doesn't reactivate a stale count.
+        audioActivationCount = 0;
+        cancelAudioDeactivateTimer();
+        try { await setKeepAliveMode('off'); } catch (_) { /* noop */ }
+        const platform = getKeepAlivePlatform();
+        if (platform === 'android') {
+            power_user.luker_mobile_keep_alive_android_enabled = false;
+            saveSettingsDebounced();
+        } else if (platform === 'web') {
+            power_user.luker_mobile_keep_alive_web_audio_enabled = false;
+            saveSettingsDebounced();
+        }
+        syncMobileKeepAliveCheckbox();
+        return;
+    }
+
+    if (getKeepAlivePlatform() === 'android') {
+        try {
+            await setKeepAliveMode('android');
+            power_user.luker_mobile_keep_alive_android_enabled = true;
+            saveSettingsDebounced();
+        } catch (error) {
+            console.warn('[Luker] Failed to enable Android keep-alive', error);
+            power_user.luker_mobile_keep_alive_android_enabled = false;
+            saveSettingsDebounced();
+        }
+        syncMobileKeepAliveCheckbox();
+        return;
+    }
+
+    // Web platform: ask which mode. Audio only takes effect on the next
+    // GENERATION_STARTED — the toggle click itself is the user gesture that
+    // would be required, but we don't want to claim audio focus until there's
+    // an actual generation to keep alive.
+    const desired = await chooseWebKeepAliveMode();
+    if (!desired) {
+        syncMobileKeepAliveCheckbox();
+        return;
+    }
+    if (desired === 'pip') {
+        try {
+            await setKeepAliveMode('pip');
+            power_user.luker_mobile_keep_alive_web_audio_enabled = false;
+            saveSettingsDebounced();
+        } catch (_error) {
+            power_user.luker_mobile_keep_alive_web_audio_enabled = false;
+            saveSettingsDebounced();
+            toastr.warning(t`Background keep-alive could not be enabled. Try again from a tap on the page.`);
+        }
+    } else {
+        // audio: just flag the setting on. The next GENERATION_STARTED enters
+        // audio mode automatically; nothing should happen right now.
+        power_user.luker_mobile_keep_alive_web_audio_enabled = true;
+        saveSettingsDebounced();
+    }
+    syncMobileKeepAliveCheckbox();
 }
 
 function shouldSuppressBackgroundNotification() {
@@ -1374,22 +1660,10 @@ function applyToastrPosition() {
 }
 
 function shouldForceAndroidFullWidthChatLayout() {
-    if (!(typeof window !== 'undefined' && typeof window.LukerAndroid === 'object')) {
-        return false;
-    }
-
-    const viewportWidth = Number(window.innerWidth) || 0;
-    const screenWidth = Number(window.screen?.width) || 0;
-    const screenHeight = Number(window.screen?.height) || 0;
-    const hasScreenSize = screenWidth > 0 && screenHeight > 0;
-    const minScreenDimension = hasScreenSize ? Math.min(screenWidth, screenHeight) : 0;
-    const isLikelyPhoneByScreen = hasScreenSize && minScreenDimension <= 600;
-    // Android phone UAs include "Mobile"; tablet UAs do not. Avoid catching tablets here.
-    const isLikelyPhoneByUA = typeof navigator !== 'undefined' && /Android.*Mobile/i.test(String(navigator.userAgent || ''));
-
-    // Some Android WebView builds occasionally report a desktop-sized viewport on phones.
-    // In that case, force full-width layout to avoid rendering the app in a narrow desktop column.
-    return viewportWidth > 1000 && (isLikelyPhoneByScreen || isLikelyPhoneByUA);
+    // The LukerAndroid bridge is authoritative: when we're inside the app shell,
+    // collapse sheld to full width so it doesn't render as a narrow desktop column
+    // on WebView builds that mis-report viewport size.
+    return typeof window !== 'undefined' && typeof window.LukerAndroid === 'object';
 }
 
 function getAppliedChatWidthValue() {
@@ -1443,6 +1717,7 @@ function applyThemeColor(type) {
         let metaThemeColor = document.querySelector('meta[name=theme-color]');
         document.documentElement.style.setProperty('--SmartThemeBlurTintColor', power_user.blur_tint_color);
         metaThemeColor.setAttribute('content', power_user.blur_tint_color);
+        syncAndroidSystemBarsColor();
     }
     if (type === 'chatTint') {
         document.documentElement.style.setProperty('--SmartThemeChatTintColor', power_user.chat_tint_color);
@@ -1791,9 +2066,25 @@ async function showDebugMenu() {
 
 export function applyPowerUserSettings() {
     setFrontendConsoleDebugLoggingEnabled(power_user.frontend_debug_logging, { announce: false });
+    // Do NOT push power_user.android_debug_recording down to native here.
+    // The native side owns this pref (LukerAndroidDebugConfig) and we
+    // read it back to keep the JS setting and checkbox honest — pushing
+    // would silently disable recording after a renderer crash that
+    // happens before saveSettingsDebounced() flushes the enable action
+    // to settings.json.
+    const nativeDebugPref = getAndroidDebugRecordingActualState();
+    if (nativeDebugPref !== null) {
+        power_user.android_debug_recording = nativeDebugPref;
+        // loadPowerUserSettings already reflected the stale JS value into
+        // the checkbox before us — overwrite it so the UI matches the
+        // native truth (and next saveSettingsDebounced writes the truth
+        // back to settings.json instead of resurrecting the stale value).
+        $('#android_debug_recording').prop('checked', nativeDebugPref);
+    }
     switchUiMode();
     applyFontScale('forced');
     applyThemeColor();
+    syncAndroidSystemBarsColor();
     applyChatWidth('forced');
     applyAvatarStyle();
     applyBlurStrength();
@@ -1869,8 +2160,26 @@ function getExampleMessagesBehavior() {
 }
 
 //MARK: loadPowerUser
+
+/**
+ * Normalizes a persisted tokenizer value to a selectable tokenizer type.
+ * @param {unknown} tokenizer Persisted tokenizer value.
+ * @returns {number} Normalized tokenizer type.
+ */
+function normalizePowerUserTokenizer(tokenizer) {
+    const tokenizerType = Number(tokenizer);
+    if (tokenizerType === tokenizers.OPENAI) {
+        return tokenizers.GPT2;
+    }
+    if (!Number.isInteger(tokenizerType) || !isSelectableTokenizer(tokenizerType)) {
+        return tokenizers.BEST_MATCH;
+    }
+    return tokenizerType;
+}
+
 export async function loadPowerUserSettings(settings, data) {
     const defaultStscript = JSON.parse(JSON.stringify(power_user.stscript));
+    initTokenizerSelects();
     // Load from settings.json
     if (settings.power_user !== undefined) {
         // Migrate old preference to a new setting
@@ -1880,6 +2189,16 @@ export async function loadPowerUserSettings(settings, data) {
         if (Object.hasOwn(settings.power_user, 'auto_sort_tags') && !Object.hasOwn(settings.power_user, 'tag_sort_mode')) {
             settings.power_user.tag_sort_mode = settings.power_user.auto_sort_tags ? tag_sort_mode.ALPHABETICAL : tag_sort_mode.MANUAL;
             delete settings.power_user.auto_sort_tags;
+        }
+        if (Object.hasOwn(settings.power_user, 'tokenizer')) {
+            const tokenizer = normalizePowerUserTokenizer(settings.power_user.tokenizer);
+            if (!Object.hasOwn(settings.power_user, 'counting_tokenizer')) {
+                settings.power_user.counting_tokenizer = tokenizer;
+            }
+            if (!Object.hasOwn(settings.power_user, 'encoding_tokenizer')) {
+                settings.power_user.encoding_tokenizer = tokenizer;
+            }
+            delete settings.power_user.tokenizer;
         }
         Object.assign(power_user, settings.power_user);
     }
@@ -1946,9 +2265,8 @@ export async function loadPowerUserSettings(settings, data) {
         power_user.chat_width = 50;
     }
 
-    if (power_user.tokenizer === tokenizers.LEGACY) {
-        power_user.tokenizer = tokenizers.GPT2;
-    }
+    power_user.counting_tokenizer = normalizePowerUserTokenizer(power_user.counting_tokenizer);
+    power_user.encoding_tokenizer = normalizePowerUserTokenizer(power_user.encoding_tokenizer);
 
     // Clean up old/legacy settings
     if (power_user.import_card_tags !== undefined) {
@@ -1995,6 +2313,10 @@ export async function loadPowerUserSettings(settings, data) {
     $('#context_size_derived').prop('checked', !!power_user.context_size_derived);
 
     $('#frontend_debug_logging').prop('checked', power_user.frontend_debug_logging);
+    $('#android_debug_recording').prop('checked', !!power_user.android_debug_recording);
+    if (!isAndroidDebugTrailAvailable()) {
+        document.documentElement.classList.add('luker-no-android');
+    }
     $('#self_profiling_enabled').prop('checked', power_user.self_profiling_enabled);
     $('#console_log_prompts').prop('checked', power_user.console_log_prompts);
     $('#request_token_probabilities').prop('checked', power_user.request_token_probabilities);
@@ -2003,7 +2325,8 @@ export async function loadPowerUserSettings(settings, data) {
     $('#auto_scroll_chat_to_bottom').prop('checked', power_user.auto_scroll_chat_to_bottom);
     $('#bogus_folders').prop('checked', power_user.bogus_folders);
     $('#zoomed_avatar_magnification').prop('checked', power_user.zoomed_avatar_magnification);
-    $(`#tokenizer option[value="${power_user.tokenizer}"]`).prop('selected', true);
+    $(`#tokenizer option[value="${power_user.counting_tokenizer}"]`).prop('selected', true);
+    $(`#encoding_tokenizer option[value="${power_user.encoding_tokenizer}"]`).prop('selected', true);
     $(`#send_on_enter option[value=${power_user.send_on_enter}]`).prop('selected', true);
     $('#confirm_message_delete').prop('checked', power_user.confirm_message_delete !== undefined ? !!power_user.confirm_message_delete : true);
     $('#before_unload_guard_mode').val(power_user.before_unload_guard_mode);
@@ -2035,6 +2358,8 @@ export async function loadPowerUserSettings(settings, data) {
     $('#allow_name2_display').prop('checked', power_user.allow_name2_display);
     //$("#removeXML").prop("checked", power_user.removeXML);
     $('#hotswapEnabled').prop('checked', power_user.hotswap_enabled);
+    $('#immersiveKeepTopBar').prop('checked', power_user.immersive_mode_keep_top_bar);
+    syncMobileKeepAliveUi();
     $('#messageTimerEnabled').prop('checked', power_user.timer_enabled);
     $('#messageTimestampsEnabled').prop('checked', power_user.timestamps_enabled);
     $('#messageModelIconEnabled').prop('checked', power_user.timestamp_model_icon);
@@ -2146,6 +2471,13 @@ export async function loadPowerUserSettings(settings, data) {
     loadCharListState();
     toggleMDHotkeyIconDisplay();
     applyToastrPosition();
+
+    if (power_user.immersive_mode_last_state) {
+        const alreadyOn = document.body.classList.contains('luker-immersive-mode');
+        if (!alreadyOn) {
+            void setImmersiveMode(true, { useFullscreen: false, persist: false });
+        }
+    }
 }
 
 function toggleMDHotkeyIconDisplay() {
@@ -3973,6 +4305,19 @@ jQuery(() => {
         saveSettingsDebounced();
     });
 
+    $('#android_debug_recording').on('input', function () {
+        power_user.android_debug_recording = !!$(this).prop('checked');
+        const needsRestart = setAndroidDebugRecordingEnabled(power_user.android_debug_recording);
+        if (needsRestart) {
+            toastr.warning(
+                t`The current WebView won't be inspected until you fully restart the app. Turning it on now only covers renderers created after this point.`,
+                t`Debug recording enabled`,
+                { timeOut: 10000, extendedTimeOut: 5000 },
+            );
+        }
+        saveSettingsDebounced();
+    });
+
     $('#self_profiling_enabled').on('input', async function () {
         power_user.self_profiling_enabled = !!$(this).prop('checked');
         setSelfProfilerPreference(power_user.self_profiling_enabled);
@@ -4030,12 +4375,18 @@ jQuery(() => {
 
     $('#tokenizer').on('change', function () {
         const value = $(this).find(':selected').val();
-        power_user.tokenizer = Number(value);
-        BIAS_CACHE.clear();
+        power_user.counting_tokenizer = Number(value);
         saveSettingsDebounced();
 
         // Trigger character editor re-tokenize
         forceCharacterEditorTokenize();
+    });
+
+    $('#encoding_tokenizer').on('change', function () {
+        const value = $(this).find(':selected').val();
+        power_user.encoding_tokenizer = Number(value);
+        BIAS_CACHE.clear();
+        saveSettingsDebounced();
     });
 
     $('#send_on_enter').on('change', function () {
@@ -4162,6 +4513,20 @@ jQuery(() => {
         power_user.hotswap_enabled = value;
         switchHotswap();
         saveSettingsDebounced();
+    });
+
+    $('#immersiveKeepTopBar').on('input', function () {
+        const value = !!$(this).prop('checked');
+        power_user.immersive_mode_keep_top_bar = value;
+        if (document.body.classList.contains('luker-immersive-mode')) {
+            document.body.classList.toggle('luker-immersive-keep-top-bar', value);
+        }
+        saveSettingsDebounced();
+    });
+
+    $('#luker_mobile_keep_alive').on('change', function () {
+        const desired = !!$(this).prop('checked');
+        applyMobileKeepAliveFromUser(desired);
     });
 
     $('#prefer_character_prompt').on('input', function () {

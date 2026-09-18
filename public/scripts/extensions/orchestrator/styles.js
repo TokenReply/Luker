@@ -24,18 +24,21 @@ export function ensureStyles(uiBlockId) {
     min-width: max-content;
     white-space: nowrap;
 }
-#${uiBlockId} .luker_orch_board {
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.5));
-    border-radius: 10px;
-    padding: 10px;
-    background: linear-gradient(160deg, rgba(29,46,39,0.28), rgba(21,31,43,0.2));
+#${uiBlockId} .luker_orch_mode_row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 6px 0;
+}
+#${uiBlockId} .luker_orch_mode_hint {
+    flex-basis: 100%;
+    opacity: 0.75;
+    margin-top: 2px;
 }
 #${uiBlockId} .luker_orch_button_disabled {
     opacity: 0.45;
     pointer-events: none;
-}
-#${uiBlockId} .luker_orch_single_mode_tools {
-    margin-top: 8px;
 }
 #${uiBlockId} .luker_orch_state_summary {
     display: block;
@@ -546,6 +549,193 @@ export function ensureStyles(uiBlockId) {
     padding: 12px;
     text-align: center;
 }
+/* Custom Tools section (Unit 3 — Layer-2 / Layer-3 panels per mode) */
+.luker_orch_ct_section {
+    margin-top: 12px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.5));
+    border-radius: 8px;
+    padding: 8px;
+}
+.luker_orch_ct_section > summary {
+    cursor: pointer;
+    font-weight: 600;
+    padding: 4px 0;
+}
+.luker_orch_ct_actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 8px 0;
+}
+.luker_orch_ct_subgroup {
+    margin-top: 8px;
+}
+.luker_orch_ct_subgroup_title {
+    font-size: 0.9em;
+    opacity: 0.7;
+    margin-bottom: 4px;
+}
+.luker_orch_ct_row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 0;
+    border-bottom: 1px dashed rgba(130,130,130,0.2);
+}
+.luker_orch_ct_row:last-child {
+    border-bottom: none;
+}
+.luker_orch_ct_row_label {
+    flex: 1 1 auto;
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+.luker_orch_ct_name {
+    font-weight: 500;
+}
+.luker_orch_ct_mode {
+    opacity: 0.7;
+    font-size: 0.85em;
+}
+.luker_orch_ct_desc {
+    opacity: 0.7;
+    font-size: 0.85em;
+    flex: 1 1 100%;
+    min-width: 0;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
+.luker_orch_ct_actions_inline {
+    display: inline-flex;
+    gap: 4px;
+}
+.luker_orch_ct_empty {
+    opacity: 0.6;
+    font-style: italic;
+    padding: 4px 0;
+}
+/* Custom tool editor popup */
+.luker_orch_ct_editor {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    text-align: left;
+}
+.luker_orch_ct_warning {
+    background: rgba(255, 180, 0, 0.12);
+    border: 1px solid rgba(255, 180, 0, 0.45);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 0.9em;
+}
+.luker_orch_ct_field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.luker_orch_ct_label {
+    font-weight: 500;
+    font-size: 0.9em;
+}
+.luker_orch_ct_validation_msg {
+    background: rgba(255, 80, 80, 0.12);
+    border: 1px solid rgba(255, 80, 80, 0.4);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 0.9em;
+}
+.luker_orch_ct_validation_msg[hidden] {
+    display: none;
+}
+/* ST tool bridge picker */
+.luker_orch_st_picker {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    text-align: left;
+}
+.luker_orch_st_picker_title {
+    font-weight: 600;
+    font-size: 1em;
+}
+.luker_orch_st_picker_row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 0;
+    border-bottom: 1px dashed rgba(130,130,130,0.2);
+}
+.luker_orch_st_picker_row:last-child {
+    border-bottom: none;
+}
+.luker_orch_st_picker_check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.luker_orch_st_picker_mode {
+    display: inline-flex;
+    gap: 12px;
+    opacity: 0.85;
+    font-size: 0.9em;
+}
+.luker_orch_st_picker_desc {
+    opacity: 0.7;
+    font-size: 0.85em;
+}
+.luker_orch_st_picker_empty {
+    opacity: 0.6;
+    font-style: italic;
+    padding: 8px 0;
+}
+/* Character import review popup */
+.luker_orch_ct_import_review {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    text-align: left;
+}
+.luker_orch_ct_import_list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.luker_orch_ct_import_item {
+    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.5));
+    border-radius: 6px;
+    padding: 8px;
+}
+.luker_orch_ct_import_head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.luker_orch_ct_import_name {
+    font-weight: 600;
+}
+.luker_orch_ct_import_desc {
+    opacity: 0.8;
+    font-size: 0.9em;
+    margin-top: 4px;
+}
+.luker_orch_ct_import_body {
+    margin-top: 6px;
+}
+.luker_orch_ct_import_pre {
+    max-height: 200px;
+    overflow: auto;
+    background: rgba(0,0,0,0.2);
+    padding: 6px;
+    border-radius: 4px;
+    font-size: 0.85em;
+}
 @media (max-width: 980px) {
     #${uiBlockId} .luker_orch_workspace_grid {
         grid-template-columns: 1fr;
@@ -565,6 +755,201 @@ export function ensureStyles(uiBlockId) {
     .luker_iter_diff_ln {
         width: 3.2em;
     }
+}
+
+/* Skill chips component */
+.luker_skill_chips_block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 6px 0;
+}
+.luker_skill_chips_label {
+    opacity: 0.78;
+    font-size: 0.85rem;
+}
+.luker_skill_chips_loading {
+    opacity: 0.65;
+    font-size: 0.85rem;
+    font-style: italic;
+}
+.luker_skill_chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    align-items: center;
+    padding: 4px 0;
+}
+.luker_skill_chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px 2px 8px;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    line-height: 1.2;
+    border: 1px solid rgba(140, 140, 140, 0.35);
+    background: rgba(140, 140, 140, 0.12);
+    cursor: pointer;
+    user-select: none;
+}
+.luker_skill_chip_visible {
+    border-color: rgba(56, 161, 105, 0.55);
+    background: rgba(56, 161, 105, 0.16);
+}
+.luker_skill_chip_deny {
+    border-color: rgba(220, 80, 80, 0.55);
+    background: rgba(220, 80, 80, 0.16);
+}
+.luker_skill_chip_inherit {
+    border-color: rgba(39, 117, 215, 0.55);
+    background: rgba(39, 117, 215, 0.16);
+    font-style: italic;
+    cursor: default;
+}
+.luker_skill_chip_missing {
+    opacity: 0.55;
+    border-style: dashed;
+}
+.luker_skill_chip_x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.2em;
+    height: 1.2em;
+    padding: 0 2px;
+    border-radius: 999px;
+    font-size: 0.95rem;
+    opacity: 0.75;
+}
+.luker_skill_chip_x:hover {
+    opacity: 1;
+    background: rgba(0, 0, 0, 0.18);
+}
+.luker_skill_chip_add {
+    display: inline-flex;
+    align-items: stretch;
+    gap: 0;
+    border: 1px dashed rgba(140, 140, 140, 0.55);
+    border-radius: 999px;
+    background: rgba(140, 140, 140, 0.06);
+    overflow: hidden;
+    position: relative;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+.luker_skill_chip_add:hover {
+    border-color: rgba(140, 140, 140, 0.85);
+    background: rgba(140, 140, 140, 0.12);
+}
+.luker_skill_chip_add::before {
+    content: '+';
+    display: inline-flex;
+    align-items: center;
+    padding: 0 8px;
+    font-size: 0.95rem;
+    font-weight: 700;
+    opacity: 0.7;
+    border-right: 1px solid rgba(140, 140, 140, 0.25);
+    background: rgba(140, 140, 140, 0.08);
+}
+.luker_skill_chip_add_select {
+    height: 1.9rem;
+    padding: 1px 22px 1px 8px;
+    font-size: 0.8rem;
+    min-width: 11em;
+    border: none !important;
+    background: transparent !important;
+    cursor: pointer;
+}
+.luker_skill_chip_add > [data-skill-chip-action="open-add"] {
+    /* The select auto-commits on change; keep the button as an
+       accessibility/keyboard fallback but visually hide it so the
+       control reads as a single pill. */
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+}
+.luker_skill_chip_add_empty {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+.luker_skill_chip_add_empty::before {
+    opacity: 0.4;
+}
+.luker_skill_chip_add_inherit {
+    font-size: 0.78rem !important;
+    padding: 2px 8px !important;
+    border-radius: 999px !important;
+}
+.luker_orch_tools_section,
+.luker_orch_skills_section,
+.luker_orch_wi_filter_section {
+    margin: 6px 0;
+}
+.luker_orch_tools_section > summary,
+.luker_orch_skills_section > summary,
+.luker_orch_wi_filter_section > summary {
+    cursor: pointer;
+    padding: 4px 8px;
+    background: rgba(180, 180, 180, 0.07);
+    border-radius: 4px;
+    font-size: 1rem;
+    font-weight: 500;
+}
+.luker_orch_tools_section > summary:hover,
+.luker_orch_skills_section > summary:hover,
+.luker_orch_wi_filter_section > summary:hover {
+    background: rgba(180, 180, 180, 0.14);
+}
+.luker_orch_wi_filter_body {
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.luker_orch_wi_filter_body label {
+    font-size: 0.9rem;
+    opacity: 0.85;
+}
+.luker_orch_wi_filter_body textarea {
+    font-family: var(--monoFontFamily, monospace);
+    font-size: 0.9rem;
+    min-height: 60px;
+    resize: vertical;
+}
+.luker_orch_wi_filter_hint {
+    opacity: 0.7;
+    font-size: 0.85rem;
+}
+.luker_orch_preset_bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 8px;
+    margin-bottom: 8px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 4px;
+    flex-wrap: wrap;
+}
+.luker_orch_preset_bar--disabled {
+    opacity: 0.6;
+}
+.luker_orch_preset_bar_label {
+    font-weight: 600;
+    margin-right: 4px;
+}
+.luker_orch_preset_select {
+    flex: 1 1 200px;
+    min-width: 160px;
+}
+.luker_orch_btn_danger {
+    color: var(--warning);
 }
 </style>`);
 }

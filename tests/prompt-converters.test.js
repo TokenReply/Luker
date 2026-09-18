@@ -107,9 +107,13 @@ describe('calculateClaudeBudgetTokens', () => {
         });
 
         test('min returns "low"', () => expect(mod.calculateClaudeBudgetTokens(8192, 'min', true, true)).toBe('low'));
+
         test('low returns "low"', () => expect(mod.calculateClaudeBudgetTokens(8192, 'low', true, true)).toBe('low'));
+
         test('medium returns "medium"', () => expect(mod.calculateClaudeBudgetTokens(8192, 'medium', true, true)).toBe('medium'));
+
         test('high returns "high"', () => expect(mod.calculateClaudeBudgetTokens(8192, 'high', true, true)).toBe('high'));
+
         test('max returns "max"', () => expect(mod.calculateClaudeBudgetTokens(8192, 'max', true, true)).toBe('max'));
     });
 
@@ -159,25 +163,35 @@ describe('calculateGoogleBudgetTokens', () => {
 
     describe('gemini-3 flash', () => {
         test('auto returns null', () => expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-3.5-flash')).toBeNull());
+
         test('min returns minimal', () => expect(mod.calculateGoogleBudgetTokens(8192, 'min', 'gemini-3.5-flash')).toBe('minimal'));
+
         test('low returns low', () => expect(mod.calculateGoogleBudgetTokens(8192, 'low', 'gemini-3.5-flash')).toBe('low'));
+
         test('medium returns medium', () => expect(mod.calculateGoogleBudgetTokens(8192, 'medium', 'gemini-3.5-flash')).toBe('medium'));
+
         test('high returns high', () => expect(mod.calculateGoogleBudgetTokens(8192, 'high', 'gemini-3.5-flash')).toBe('high'));
+
         test('max returns high', () => expect(mod.calculateGoogleBudgetTokens(8192, 'max', 'gemini-3.5-flash')).toBe('high'));
     });
 
     describe('gemini-3 pro', () => {
         test('auto returns null', () => expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-3.0-pro')).toBeNull());
+
         test('min returns low', () => expect(mod.calculateGoogleBudgetTokens(8192, 'min', 'gemini-3.0-pro')).toBe('low'));
+
         test('low returns low', () => expect(mod.calculateGoogleBudgetTokens(8192, 'low', 'gemini-3.0-pro')).toBe('low'));
+
         test('medium returns low', () => expect(mod.calculateGoogleBudgetTokens(8192, 'medium', 'gemini-3.0-pro')).toBe('low'));
+
         test('high returns high', () => expect(mod.calculateGoogleBudgetTokens(8192, 'high', 'gemini-3.0-pro')).toBe('high'));
+
         test('max returns high', () => expect(mod.calculateGoogleBudgetTokens(8192, 'max', 'gemini-3.0-pro')).toBe('high'));
     });
 
     describe('flash (non-gemini-3)', () => {
-        test('auto returns -1', () => {
-            expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-2.0-flash')).toBe(-1);
+        test('auto returns null', () => {
+            expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-2.0-flash')).toBeNull();
         });
 
         test('min returns 0', () => {
@@ -225,32 +239,67 @@ describe('calculateGoogleBudgetTokens', () => {
 });
 
 
-describe('addReasoningContentToToolCalls', () => {
-    test('adds reasoning_content to messages with tool_calls', () => {
+describe('ensureDeepSeekReasoningContent', () => {
+    test('seeds a single space on every assistant message without reasoning', () => {
         const messages = [
-            { role: 'assistant', tool_calls: [{ id: '1', function: { name: 'f' } }] },
+            { role: 'user', content: 'weather?' },
+            { role: 'assistant', content: 'Let me check.' },
+            { role: 'user', content: 'ok' },
+            {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{ id: '1', function: { name: 'weather', arguments: '{}' } }],
+            },
+            { role: 'tool', tool_call_id: '1', content: 'cloudy' },
+            { role: 'assistant', content: '<think>', prefix: true },
         ];
-        mod.addReasoningContentToToolCalls(messages);
-        expect(messages[0].reasoning_content).toBe('');
+        mod.ensureDeepSeekReasoningContent(messages);
+        expect(messages[0].reasoning_content).toBeUndefined(); // user untouched
+        expect(messages[1].reasoning_content).toBe(' ');       // plain assistant
+        expect(messages[2].reasoning_content).toBeUndefined(); // user untouched
+        expect(messages[3].reasoning_content).toBe(' ');       // tool_calls assistant
+        expect(messages[4].reasoning_content).toBeUndefined(); // tool role untouched
+        expect(messages[5].reasoning_content).toBe(' ');       // prefix assistant
     });
 
-    test('does not overwrite existing reasoning_content', () => {
+    test('promotes existing `reasoning` field to reasoning_content verbatim and deletes reasoning', () => {
         const messages = [
-            { role: 'assistant', tool_calls: [{ id: '1' }], reasoning_content: 'existing' },
+            { role: 'assistant', content: 'x', reasoning: 'prior CoT' },
+            { role: 'assistant', content: 'y', tool_calls: [{ id: '1' }], reasoning: 'tool CoT' },
         ];
-        mod.addReasoningContentToToolCalls(messages);
-        expect(messages[0].reasoning_content).toBe('existing');
+        mod.ensureDeepSeekReasoningContent(messages);
+        expect(messages[0].reasoning_content).toBe('prior CoT');
+        expect(messages[0].reasoning).toBeUndefined();
+        expect(messages[1].reasoning_content).toBe('tool CoT');
+        expect(messages[1].reasoning).toBeUndefined();
     });
 
-    test('skips messages without tool_calls', () => {
-        const messages = [{ role: 'user', content: 'hi' }];
-        mod.addReasoningContentToToolCalls(messages);
+    test('does not overwrite existing string reasoning_content (including empty string)', () => {
+        const messages = [
+            { role: 'assistant', content: 'x', reasoning_content: 'kept' },
+            { role: 'assistant', content: 'y', reasoning_content: '' },
+        ];
+        mod.ensureDeepSeekReasoningContent(messages);
+        expect(messages[0].reasoning_content).toBe('kept');
+        expect(messages[1].reasoning_content).toBe('');
+    });
+
+    test('does not touch non-assistant roles', () => {
+        const messages = [
+            { role: 'user', content: 'hi' },
+            { role: 'tool', tool_call_id: '1', content: 'result' },
+            { role: 'system', content: 'sys' },
+        ];
+        mod.ensureDeepSeekReasoningContent(messages);
         expect(messages[0].reasoning_content).toBeUndefined();
+        expect(messages[1].reasoning_content).toBeUndefined();
+        expect(messages[2].reasoning_content).toBeUndefined();
     });
 
-    test('handles non-array input gracefully', () => {
-        expect(() => mod.addReasoningContentToToolCalls(null)).not.toThrow();
-        expect(() => mod.addReasoningContentToToolCalls('string')).not.toThrow();
+    test('handles empty and non-array input gracefully', () => {
+        expect(() => mod.ensureDeepSeekReasoningContent([])).not.toThrow();
+        expect(() => mod.ensureDeepSeekReasoningContent(null)).not.toThrow();
+        expect(() => mod.ensureDeepSeekReasoningContent('nope')).not.toThrow();
     });
 });
 
@@ -717,6 +766,66 @@ describe('addOpenRouterSignatures', () => {
         mod.addOpenRouterSignatures(messages, 'anthropic/claude-sonnet-4');
         expect(messages[0].tool_calls[0].signature).toBeUndefined();
     });
+
+    test('passes through message.reasoning_details verbatim when present', () => {
+        const preExisting = [
+            { index: 0, id: 'r0', type: 'reasoning.encrypted', data: 'block1data', format: 'anthropic-claude-v1' },
+            { index: 1, id: 'r1', type: 'reasoning.encrypted', data: 'block2data', format: 'anthropic-claude-v1' },
+        ];
+        const messages = [{
+            role: 'assistant',
+            content: 'hi',
+            reasoning_details: preExisting,
+        }];
+        mod.addOpenRouterSignatures(messages, 'anthropic/claude-sonnet-4');
+        expect(messages[0].reasoning_details).toBe(preExisting);
+        expect(messages[0].reasoning_details).toHaveLength(2);
+        expect(messages[0].reasoning_details[0].data).toBe('block1data');
+        expect(messages[0].reasoning_details[1].data).toBe('block2data');
+    });
+
+    test('does not overwrite multi-block reasoning_details with single-signature build', () => {
+        const preExisting = [
+            { index: 0, id: 'r0', type: 'reasoning.encrypted', data: 'realblock', format: 'anthropic-claude-v1' },
+        ];
+        const messages = [{
+            role: 'assistant',
+            content: 'hi',
+            signature: 'shouldbestripped',
+            reasoning_details: preExisting,
+        }];
+        mod.addOpenRouterSignatures(messages, 'anthropic/claude-sonnet-4');
+        expect(messages[0].reasoning_details).toBe(preExisting);
+        expect(messages[0].signature).toBeUndefined();
+    });
+
+    test('strips tool_calls[].signature when reasoning_details already present', () => {
+        const preExisting = [
+            { index: 0, id: 'r0', type: 'reasoning.encrypted', data: 'block1', format: 'anthropic-claude-v1' },
+        ];
+        const messages = [{
+            role: 'assistant',
+            content: '',
+            reasoning_details: preExisting,
+            tool_calls: [{ id: 'tc1', function: { name: 'f' }, signature: 'shouldalsostrip' }],
+        }];
+        mod.addOpenRouterSignatures(messages, 'anthropic/claude-sonnet-4');
+        expect(messages[0].tool_calls[0].signature).toBeUndefined();
+        expect(messages[0].reasoning_details).toBe(preExisting);
+    });
+
+    test('legacy single-signature build still runs when reasoning_details absent', () => {
+        const messages = [{
+            role: 'assistant',
+            content: 'hi',
+            signature: 'legacysig',
+        }];
+        mod.addOpenRouterSignatures(messages, 'anthropic/claude-sonnet-4');
+        expect(messages[0].reasoning_details).toBeDefined();
+        expect(messages[0].reasoning_details).toHaveLength(1);
+        expect(messages[0].reasoning_details[0].data).toBe('legacysig');
+        expect(messages[0].signature).toBeUndefined();
+    });
 });
 
 
@@ -950,12 +1059,57 @@ describe('convertClaudeMessages', () => {
         expect(toolResult.content).toBe('Found results');
     });
 
-    test('replaces empty text content with zero-width space', () => {
+    test('drops messages whose only content is empty or whitespace-only text', () => {
         const messages = [
             { role: 'user', content: [{ type: 'text', text: '' }] },
         ];
         const result = mod.convertClaudeMessages(messages, '', false, false, names);
-        expect(result.messages[0].content[0].text).toBe('\u200b');
+        // Empty text leaves the message with zero content blocks, so the message
+        // is dropped and the placeholder takes its place to keep Anthropic happy.
+        expect(result.messages).toHaveLength(1);
+        expect(result.messages[0].role).toBe('user');
+        expect(result.messages[0].content[0].text).not.toBe('');
+        expect(result.messages[0].content[0].text.trim()).not.toBe('');
+    });
+
+    test('drops whitespace-only string user message and re-merges neighbours', () => {
+        const messages = [
+            { role: 'user', content: 'Hello' },
+            { role: 'assistant', content: '   \n\t  ' },
+            { role: 'user', content: 'Still there?' },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        // The whitespace assistant turn is dropped; the two user turns become
+        // neighbours and get merged into a single user message.
+        expect(result.messages).toHaveLength(1);
+        expect(result.messages[0].role).toBe('user');
+        const texts = result.messages[0].content.map(c => c.text);
+        expect(texts).toEqual(['Hello', 'Still there?']);
+    });
+
+    test('strips whitespace-only blocks but keeps the message when other blocks survive', () => {
+        const messages = [
+            { role: 'user', content: [
+                { type: 'text', text: '   ' },
+                { type: 'text', text: 'real content' },
+                { type: 'text', text: '\n\n' },
+            ] },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        expect(result.messages).toHaveLength(1);
+        expect(result.messages[0].content).toEqual([{ type: 'text', text: 'real content' }]);
+    });
+
+    test('falls back to placeholder when every message is whitespace-only', () => {
+        const messages = [
+            { role: 'user', content: '   ' },
+            { role: 'assistant', content: '\n' },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        expect(result.messages).toHaveLength(1);
+        expect(result.messages[0].role).toBe('user');
+        expect(result.messages[0].content[0].type).toBe('text');
+        expect(result.messages[0].content[0].text.trim()).not.toBe('');
     });
 
     test('prepends example_assistant name with charName in system prompt', () => {
@@ -976,6 +1130,181 @@ describe('convertClaudeMessages', () => {
         expect(msg.name).toBeUndefined();
         expect(msg.tool_calls).toBeUndefined();
         expect(msg.tool_call_id).toBeUndefined();
+    });
+
+    test('prepends thinking blocks with signature ahead of tool_use blocks on assistant', () => {
+        const messages = [
+            { role: 'user', content: 'search please' },
+            {
+                role: 'assistant',
+                content: '',
+                reasoning_blocks: [
+                    { type: 'thinking', thinking: 'let me plan', signature: 'sig-1' },
+                ],
+                tool_calls: [
+                    { id: 'tc1', function: { name: 'search', arguments: '{"q":"cats"}' } },
+                ],
+            },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, true, names);
+        const assistant = result.messages.find(m => m.role === 'assistant');
+        expect(assistant.content[0]).toEqual({
+            type: 'thinking',
+            thinking: 'let me plan',
+            signature: 'sig-1',
+        });
+        // tool_use must follow thinking blocks per Anthropic Extended Thinking contract
+        const toolUse = assistant.content.find(c => c.type === 'tool_use');
+        expect(toolUse).toBeDefined();
+        const thinkingIdx = assistant.content.findIndex(c => c.type === 'thinking');
+        const toolUseIdx = assistant.content.findIndex(c => c.type === 'tool_use');
+        expect(thinkingIdx).toBeLessThan(toolUseIdx);
+    });
+
+    test('preserves redacted_thinking data field on assistant content', () => {
+        const messages = [
+            { role: 'user', content: 'ok' },
+            {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'reply' }],
+                reasoning_blocks: [
+                    { type: 'redacted_thinking', data: 'encrypted-blob' },
+                ],
+            },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        const assistant = result.messages.find(m => m.role === 'assistant');
+        expect(assistant.content[0]).toEqual({ type: 'redacted_thinking', data: 'encrypted-blob' });
+    });
+
+    test('drops thinking block with empty thinking string but keeps type marker', () => {
+        // Anthropic requires the block to be sent back verbatim, including empty thinking.
+        // Signature is what carries the state; the block itself must exist even if thinking is ''.
+        const messages = [
+            { role: 'user', content: 'q' },
+            {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'reply' }],
+                reasoning_blocks: [
+                    { type: 'thinking', thinking: '', signature: 'sig-only' },
+                ],
+            },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        const assistant = result.messages.find(m => m.role === 'assistant');
+        expect(assistant.content[0]).toEqual({
+            type: 'thinking',
+            thinking: '',
+            signature: 'sig-only',
+        });
+    });
+
+    test('preserves order of multiple reasoning_blocks entries', () => {
+        const messages = [
+            { role: 'user', content: 'x' },
+            {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'y' }],
+                reasoning_blocks: [
+                    { type: 'thinking', thinking: 'first', signature: 's1' },
+                    { type: 'redacted_thinking', data: 'blob' },
+                    { type: 'thinking', thinking: 'second', signature: 's2' },
+                ],
+            },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        const assistant = result.messages.find(m => m.role === 'assistant');
+        const types = assistant.content.slice(0, 3).map(c => c.type);
+        expect(types).toEqual(['thinking', 'redacted_thinking', 'thinking']);
+        expect(assistant.content[0].thinking).toBe('first');
+        expect(assistant.content[2].thinking).toBe('second');
+    });
+
+    test('deletes reasoning_blocks from output message', () => {
+        const messages = [
+            { role: 'user', content: 'q' },
+            {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'a' }],
+                reasoning_blocks: [{ type: 'thinking', thinking: 't', signature: 's' }],
+            },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        const assistant = result.messages.find(m => m.role === 'assistant');
+        expect(assistant.reasoning_blocks).toBeUndefined();
+    });
+
+    test('ignores reasoning_blocks on non-assistant messages', () => {
+        // Only assistant turns can carry thinking blocks per Anthropic spec.
+        // User-role reasoning_blocks (nonsensical shape) must not leak into content.
+        const messages = [
+            {
+                role: 'user',
+                content: 'question',
+                reasoning_blocks: [{ type: 'thinking', thinking: 'should-be-ignored', signature: 'x' }],
+            },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        const user = result.messages.find(m => m.role === 'user');
+        const hasThinking = user.content.some(c => c.type === 'thinking');
+        expect(hasThinking).toBe(false);
+    });
+
+    test('leaves content unchanged when reasoning_blocks is missing or empty', () => {
+        const messages = [
+            { role: 'user', content: 'q' },
+            { role: 'assistant', content: [{ type: 'text', text: 'a' }] },
+            { role: 'user', content: 'q2' },
+            { role: 'assistant', content: [{ type: 'text', text: 'a2' }], reasoning_blocks: [] },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        const assistants = result.messages.filter(m => m.role === 'assistant');
+        for (const assistant of assistants) {
+            const types = assistant.content.map(c => c.type);
+            expect(types).not.toContain('thinking');
+            expect(types).not.toContain('redacted_thinking');
+        }
+    });
+
+    test('drops malformed blocks (non-object entries and unknown types)', () => {
+        const messages = [
+            { role: 'user', content: 'q' },
+            {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'a' }],
+                reasoning_blocks: [
+                    null,
+                    { type: 'unknown', payload: 'x' },
+                    { type: 'thinking', thinking: 'kept', signature: 'sig' },
+                    'not-an-object',
+                ],
+            },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        const assistant = result.messages.find(m => m.role === 'assistant');
+        const thinkingBlocks = assistant.content.filter(c => c.type === 'thinking');
+        expect(thinkingBlocks).toHaveLength(1);
+        expect(thinkingBlocks[0].thinking).toBe('kept');
+    });
+
+    test('drops redacted_thinking block missing data field', () => {
+        const messages = [
+            { role: 'user', content: 'q' },
+            {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'a' }],
+                reasoning_blocks: [
+                    { type: 'redacted_thinking' },
+                    { type: 'redacted_thinking', data: '' },
+                    { type: 'redacted_thinking', data: 'valid' },
+                ],
+            },
+        ];
+        const result = mod.convertClaudeMessages(messages, '', false, false, names);
+        const assistant = result.messages.find(m => m.role === 'assistant');
+        const redacted = assistant.content.filter(c => c.type === 'redacted_thinking');
+        expect(redacted).toHaveLength(1);
+        expect(redacted[0].data).toBe('valid');
     });
 });
 
@@ -1018,14 +1347,41 @@ describe('convertGooglePrompt', () => {
         expect(roles).not.toContain('tool');
     });
 
-    test('merges consecutive same-role messages', () => {
+    test('does not merge consecutive same-role messages (users get to choose via postProcessPrompt)', () => {
+        // convertGooglePrompt is a pure format converter: role name mapping
+        // (assistant -> model) and content shape (string -> parts:[{text}]).
+        // It must NOT collapse consecutive same-role messages: the Google
+        // API does not require alternating roles, and users who want that
+        // behavior can pick a "Merge consecutive roles" prompt post-
+        // processing option in Settings (postProcessPrompt runs in the
+        // handler preamble before this converter).
         const messages = [
             { role: 'user', content: 'A' },
             { role: 'user', content: 'B' },
             { role: 'assistant', content: 'Reply' },
         ];
         const result = mod.convertGooglePrompt(messages, 'gemini-2.0-flash', false, names);
+        const userContents = result.contents.filter(c => c.role === 'user');
+        expect(userContents).toHaveLength(2);
+        expect(userContents[0].parts).toEqual([{ text: 'A' }]);
+        expect(userContents[1].parts).toEqual([{ text: 'B' }]);
+        expect(result.contents.find(c => c.role === 'model').parts).toEqual([{ text: 'Reply' }]);
+    });
+
+    test('postProcessPrompt MERGE, run before this converter, does collapse consecutive same-role messages', () => {
+        // Documents the composition path: users who want the old "merge
+        // consecutive user messages" Google behavior get it by selecting
+        // PROMPT_PROCESSING_TYPE.MERGE, which the handler applies before
+        // dispatching to convertGooglePrompt.
+        const messages = [
+            { role: 'user', content: 'A' },
+            { role: 'user', content: 'B' },
+            { role: 'assistant', content: 'Reply' },
+        ];
+        const merged = mod.postProcessPrompt(messages, mod.PROMPT_PROCESSING_TYPE.MERGE, names);
+        const result = mod.convertGooglePrompt(merged, 'gemini-2.0-flash', false, names);
         expect(result.contents.filter(c => c.role === 'user')).toHaveLength(1);
+        expect(result.contents[0].parts[0].text).toBe('A\n\nB');
     });
 
     test('converts image_url to inlineData', () => {

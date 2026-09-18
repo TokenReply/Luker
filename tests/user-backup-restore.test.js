@@ -8,6 +8,7 @@ import archiver from 'archiver';
 
 import { USER_DIRECTORY_TEMPLATE } from '../src/constants.js';
 import { restoreUserBackupArchive } from '../src/endpoints/users-private.js';
+import { initStorage } from '../src/storage/index.js';
 import { normalizeUserBackupSelection } from '../src/users.js';
 
 const temporaryRoots = [];
@@ -52,6 +53,9 @@ describe('SillyTavern user data ZIP compatibility', () => {
             const archivePath = path.join(root, 'default-user-backup.zip');
             const targetRoot = path.join(root, 'target-user');
             const directories = buildUserDirectories(targetRoot);
+            // Restore now goes through the storage layer, which the server
+            // initializes at startup; do the same for the test.
+            initStorage({ directoriesByHandle: () => directories });
             const entries = {
                 [`${prefix}settings.json`]: '{"username":"ST User"}',
                 [`${prefix}characters/Test Character.png`]: 'character-card',

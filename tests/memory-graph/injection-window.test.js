@@ -4,12 +4,8 @@
  * Covers spec docs/superpowers/specs/2026-05-18-memory-graph-injection-window.md
  * §5 acceptance criteria + §6 boundary case.
  *
- * `collectAlwaysInjectNodes` is **not exported** from main.js — and main.js
- * itself transitively imports `../../../script.js` / `./lib.js` which touch
- * DOM at module-load (jQuery / Popper / webpack-bundled `lib.core.bundle.js`
- * that does not exist outside a build). We therefore re-implement the small
- * post-filter contract here as a reference helper, matching the production
- * semantics in main.js#collectAlwaysInjectNodes verbatim:
+ * The unit tests below use a reference `collectAlwaysInjectNodesRef` helper
+ * that mirrors production semantics verbatim for compact edge-case coverage:
  *
  *   1. Filter schema specs to those with `alwaysInject: true` or
  *      `tableName === 'event_table'`.
@@ -17,25 +13,23 @@
  *      of that type (compression semantics out of scope here — tests use
  *      mode: 'none' fixtures so `selectVisibleNodesForType` is a no-op pass).
  *   3. POST-filter: if `options.seqWindowFrom` is a finite number, drop
- *      any picked node whose `seqTo < seqWindowFrom`. Boundary inclusive
- *      via `>=` (NOT `>`).
+ *      any picked node whose `seqTo >= seqWindowFrom`. Boundary exclusive
+ *      on the kept side: keep `seqTo < seqWindowFrom` only. `seqWindowFrom`
+ *      is the lower bound of the raw-visible recent-turns window; nodes
+ *      that end inside that window are already covered by raw text in the
+ *      main prompt, so injecting their semantic form is redundant.
  *   4. Sort by `compareNodesByTimeline` semantics (seqTo asc → id asc tiebreak).
  *
- * The point of these tests is to lock the **contract**, not exercise the
- * **internal** implementation. The Phase-3 UI/i18n changes are not separately
- * unit-tested — those are glue verified by the integration of the entries
- * existing (test §5.6 below).
- *
- * The recall-pool / recall-selected acceptance criteria (§5.3, §5.4) are
- * already enforced by code structure: the recall callers at
- * main.js:syncPersistentLorebookProjection are the **only** site that
- * passes the new `seqWindowFrom`; both recall paths
- * (`runLLMDrivenRecall` and `runRecallPipeline`) keep calling
- * `collectAlwaysInjectNodes(store, settings, context)` with three args.
- * Those are stated as test.todo with the structural-enforcement note.
+ * The §5.3 behavior test at the bottom imports the real
+ * `collectAlwaysInjectNodes` from main.js (via the shared module-stack shim)
+ * and asserts that a recall-context call without seqWindowFrom keeps a
+ * node that a sync-context call with seqWindowFrom would drop. This is
+ * stronger than the previous source-scan structural assertion (which was
+ * blind to whether the call actually behaves as intended).
  */
 
-import { describe, test, expect } from '@jest/globals';
+import { describe, test, expect, beforeAll } from '@jest/globals';
+import './_mocks/main-module-stack.js';
 
 // ---------------------------------------------------------------------------
 // Reference implementation — mirrors main.js#collectAlwaysInjectNodes
@@ -82,7 +76,7 @@ function collectAlwaysInjectNodesRef(store, schema, options = {}) {
     }
     const seqWindowFromRaw = Number(options?.seqWindowFrom);
     const windowed = Number.isFinite(seqWindowFromRaw)
-        ? picked.filter(node => Number.isFinite(Number(node?.seqTo)) && Number(node.seqTo) >= seqWindowFromRaw)
+        ? picked.filter(node => Number.isFinite(Number(node?.seqTo)) && Number(node.seqTo) < seqWindowFromRaw)
         : picked;
     return windowed.sort(_compareNodesByTimeline);
 }
@@ -175,29 +169,29 @@ describe('spec §5.1 — default behavior (window = 0 / unset)', () => {
     });
 });
 
-describe('spec §5.2 — window in effect (node.seqTo >= seqWindowFrom kept)', () => {
-    test('seqWindowFrom = 12 with seqTos {1, 5, 10, 20} → only evt_20 kept', () => {
+describe('window in effect — keep nodes with seqTo < seqWindowFrom', () => {
+    test('seqWindowFrom = 12 with seqTos {1, 5, 10, 20} → evt_1, evt_5, evt_10 kept (raw window covers 12+)', () => {
         const store = buildEventStore([1, 5, 10, 20]);
         const out = collectAlwaysInjectNodesRef(store, eventSchema(), { seqWindowFrom: 12 });
-        expect(out.map(n => n.id)).toEqual(['evt_20']);
+        expect(out.map(n => n.id)).toEqual(['evt_1', 'evt_5', 'evt_10']);
     });
 
-    test('seqWindowFrom = 5 with seqTos {1, 5, 10, 20} → evt_5, evt_10, evt_20 kept (boundary inclusive)', () => {
+    test('seqWindowFrom = 5 with seqTos {1, 5, 10, 20} → only evt_1 kept (boundary exclusive: evt_5 dropped)', () => {
         const store = buildEventStore([1, 5, 10, 20]);
         const out = collectAlwaysInjectNodesRef(store, eventSchema(), { seqWindowFrom: 5 });
-        expect(out.map(n => n.id)).toEqual(['evt_5', 'evt_10', 'evt_20']);
+        expect(out.map(n => n.id)).toEqual(['evt_1']);
     });
 
-    test('seqWindowFrom = 0 → all non-negative-seqTo nodes kept (effectively no filter)', () => {
+    test('seqWindowFrom = 0 → all nodes dropped (every seqTo >= 0)', () => {
         const store = buildEventStore([0, 1, 5, 10]);
         const out = collectAlwaysInjectNodesRef(store, eventSchema(), { seqWindowFrom: 0 });
-        expect(out.map(n => n.id)).toEqual(['evt_0', 'evt_1', 'evt_5', 'evt_10']);
+        expect(out.map(n => n.id)).toEqual([]);
     });
 
-    test('seqWindowFrom larger than max seqTo → empty', () => {
+    test('seqWindowFrom larger than max seqTo → all kept (every node ends before the raw window)', () => {
         const store = buildEventStore([1, 5, 10]);
         const out = collectAlwaysInjectNodesRef(store, eventSchema(), { seqWindowFrom: 100 });
-        expect(out).toEqual([]);
+        expect(out.map(n => n.id)).toEqual(['evt_1', 'evt_5', 'evt_10']);
     });
 
     test('event_table forced inject is also windowed', () => {
@@ -208,26 +202,27 @@ describe('spec §5.2 — window in effect (node.seqTo >= seqWindowFrom kept)', (
         ];
         const store = buildEventStore([1, 5, 10, 20]);
         const out = collectAlwaysInjectNodesRef(store, schema, { seqWindowFrom: 8 });
-        expect(out.map(n => n.id)).toEqual(['evt_10', 'evt_20']);
+        expect(out.map(n => n.id)).toEqual(['evt_1', 'evt_5']);
     });
 });
 
-describe('spec §6 boundary semantics — exact-cutoff node is included (>= not >)', () => {
-    test('node at seqTo = seqWindowFrom is INCLUDED', () => {
+describe('boundary semantics — kept side is strict <, exact-cutoff node is dropped', () => {
+    test('node at seqTo = seqWindowFrom is EXCLUDED (boundary belongs to the raw-visible window)', () => {
         const store = buildEventStore([5, 10, 12, 15]);
         const out = collectAlwaysInjectNodesRef(store, eventSchema(), { seqWindowFrom: 12 });
         const ids = out.map(n => n.id);
-        // evt_12 (exact boundary) must be included; evt_10 must be dropped.
-        expect(ids).toContain('evt_12');
-        expect(ids).toContain('evt_15');
-        expect(ids).not.toContain('evt_10');
-        expect(ids).not.toContain('evt_5');
+        // evt_12 (exact boundary) is dropped — its seqTo lands in the raw window.
+        // evt_5 and evt_10 are kept (they end before the raw window).
+        expect(ids).toContain('evt_5');
+        expect(ids).toContain('evt_10');
+        expect(ids).not.toContain('evt_12');
+        expect(ids).not.toContain('evt_15');
     });
 
-    test('node at seqTo = seqWindowFrom - 1 is EXCLUDED', () => {
+    test('node at seqTo = seqWindowFrom - 1 is INCLUDED', () => {
         const store = buildEventStore([11, 12]);
         const out = collectAlwaysInjectNodesRef(store, eventSchema(), { seqWindowFrom: 12 });
-        expect(out.map(n => n.id)).toEqual(['evt_12']);
+        expect(out.map(n => n.id)).toEqual(['evt_11']);
     });
 });
 
@@ -305,27 +300,87 @@ describe('spec §5.6 — i18n entries present in zh-CN and zh-TW', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Acceptance criteria enforced by code structure — recorded as test.todo
+// Acceptance criteria enforced by code structure — asserted against the
+// actual main.js source so a regression cannot land silently.
 // ---------------------------------------------------------------------------
 
-describe('spec §5.3 — recall candidate pool unaffected by window', () => {
-    // Structural enforcement: `collectRootCandidates` is invoked downstream of
-    // `collectAlwaysInjectNodes(store, settings, context)` (no options arg) from
-    // `runLLMDrivenRecall` (main.js around line 6698). The new
-    // `mainInjectionAssistantTurnsWindow` setting is read only inside
-    // `syncPersistentLorebookProjection` (the main-context site). Therefore the
-    // recall pool cannot observe the window — there is no plumbing for it to
-    // do so. A runtime regression here would require explicitly threading the
-    // window through the recall call sites, which the spec explicitly forbids.
-    test.todo('recall paths at main.js:6698 and main.js:7182 continue to call collectAlwaysInjectNodes with 3 args');
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve as resolvePath } from 'node:path';
+
+const __mgInjectionTestDir = dirname(fileURLToPath(import.meta.url));
+const MG_MAIN_SOURCE = readFileSync(
+    resolvePath(__mgInjectionTestDir, '..', '..', 'public', 'scripts', 'extensions', 'memory-graph', 'main.js'),
+    'utf8',
+);
+
+describe('recall candidate pool unaffected by window (behavior)', () => {
+    // The recall pipeline pipes seqCutoffFrom (persistent-injection recency
+    // horizon) into collectAlwaysInjectNodes — that's how horizon-dropped
+    // nodes fall back to being recallable. But it must NOT pipe
+    // seqWindowFrom (raw-visible recent-turns window) — new always-inject
+    // nodes covered by raw text remain valid recall candidates because
+    // their semantic form can still be selected for the focus packet.
+    //
+    // We verify this by importing the real collectAlwaysInjectNodes from
+    // main.js and calling it with two option shapes: one mimicking the
+    // sync-persistent site (with seqWindowFrom), one mimicking the recall
+    // site (without seqWindowFrom). A node inside the raw-visible window
+    // must be dropped by the former and kept by the latter.
+    let collectAlwaysInjectNodes;
+
+    beforeAll(async () => {
+        const mainMod = await import('../../public/scripts/extensions/memory-graph/main.js');
+        collectAlwaysInjectNodes = mainMod.collectAlwaysInjectNodes;
+    });
+
+    test('seqWindowFrom drops new always-inject nodes on sync side but not on recall side', () => {
+        // Two events: evt_old (seqTo=1, well below window) + evt_new (seqTo=14,
+        // inside window when seqWindowFrom=10).
+        const nodes = {
+            evt_old: {
+                id: 'evt_old', type: 'event', level: 'semantic', seqTo: 1,
+                archived: false, title: 'evt_old', fields: {}, parentId: '', childrenIds: [],
+                semanticRollup: false, semanticDepth: 0,
+            },
+            evt_new: {
+                id: 'evt_new', type: 'event', level: 'semantic', seqTo: 14,
+                archived: false, title: 'evt_new', fields: {}, parentId: '', childrenIds: [],
+                semanticRollup: false, semanticDepth: 0,
+            },
+        };
+        const store = { nodes, edges: [], appliedSeqTo: 15, loggedSeqTo: 0 };
+        const settings = {
+            nodeTypeSchema: [
+                {
+                    id: 'event', tableName: 'event_table', alwaysInject: true,
+                    latestOnly: false, compression: { mode: 'none' },
+                },
+            ],
+        };
+
+        // Sync-persistent call: passes seqWindowFrom=10 → drops evt_new (inside window).
+        const syncNodes = collectAlwaysInjectNodes(store, settings, null, { seqWindowFrom: 10 });
+        expect(syncNodes.map((n) => n.id).sort()).toEqual(['evt_old']);
+
+        // Recall call: omits seqWindowFrom → keeps evt_new.
+        const recallNodes = collectAlwaysInjectNodes(store, settings, null, {});
+        expect(recallNodes.map((n) => n.id).sort()).toEqual(['evt_new', 'evt_old']);
+    });
 });
 
 describe('spec §5.4 — recall-selected node bypasses the window', () => {
-    // Structural enforcement: nodes selected by the recall pipeline reach the
-    // main context through the `focusPacket` projection (via
-    // `syncRuntimeLorebookProjection` reading `getLastRecallProjection`), NOT
-    // through `collectAlwaysInjectNodes`. The window only filters the latter;
-    // a node X with seqTo well outside the window that is recall-selected
-    // therefore still surfaces in the runtime focus packet unaffected.
-    test.todo('recall-selected nodes are routed via focusPacket path, never through collectAlwaysInjectNodes');
+    // Recall results flow into runtime injection through the focus-packet
+    // path: `runLLMDrivenRecall` (or hybrid recall) populates
+    // `store.lastRecallProjection`; `syncRuntimeLorebookProjection` reads
+    // it and writes `focusPacket`. That path must NEVER pass through
+    // `collectAlwaysInjectNodes` (which is window-gated).
+    test('syncRuntimeLorebookProjection reads getLastRecallProjection, not collectAlwaysInjectNodes', () => {
+        const fnMatch = MG_MAIN_SOURCE.match(/async function syncRuntimeLorebookProjection\([^)]*\)\s*\{([\s\S]*?)\n\}\n/);
+        expect(fnMatch).not.toBeNull();
+        const body = fnMatch[1];
+        expect(body).toMatch(/getLastRecallProjection\s*\(/);
+        expect(body).toMatch(/focusPacket/);
+        expect(body).not.toMatch(/collectAlwaysInjectNodes/);
+    });
 });

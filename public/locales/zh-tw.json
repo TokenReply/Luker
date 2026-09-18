@@ -1,5 +1,4 @@
 {
-    "Use streaming transport (avoid timeout on slow APIs)": "使用串流傳輸（避免慢速 API 逾時）",
     "Favorite": "我的最愛",
     "Tag": "標籤",
     "Duplicate": "複製",
@@ -98,10 +97,10 @@
     "Set to get deterministic results. Use -1 for random seed.": "設定數值以取得可重現的結果。使用 -1 作為隨機種子",
     "Temperature controls the randomness in token selection": "溫度（Temperature）控制符元選擇的隨機性。\n- 低溫（<1.0）：產生更可預測且具邏輯性的文字，優先選擇機率較高的符元。\n- 高溫（>1.0）：提升創造性與輸出的多樣性，更常選擇機率較低的符元。\n將值設為 1.0 可使用原始機率。",
     "Top_K_desc": "Top K 設定可以選擇的最高符元數量。\n例如，Top K 為 20，這意味著只保留排名前 20 的符元（無論它們的機率是多樣還是有限的）。\n設定為 0 以停用。",
-    "Top_P_desc": "Top P(又名核心取樣) 會將所有頂級符元加總，直到達到目標百分比。\n例如，如果前兩個符元都是 25%，而 Top P 設為 0.5，那麼只有前兩個符元會被考慮。\n設定為 1.0 以停用。",
+    "Top_P_desc": "Top P（又名核心取樣） 會將所有頂級符元加總，直到達到目標百分比。\n例如，如果前兩個符元都是 25%，而 Top P 設為 0.5，那麼只有前兩個符元會被考慮。\n設定為 1.0 以停用。",
     "Typical P": "Typical P",
     "Typical_P_desc": "Typical P 取樣根據符元偏離集合平均熵的程度進行優先排序。\n它會保留累積機率接近預設閾值（例如 0.5）的符元，強調那些具有平均資訊量的符元。\n設定為 1.0 以停用。",
-    "Min_P_desc": "Min P 設定基本最小機率。\n這個值會根據最高符元的機率進行調整。例如，如果最高符元機率為 80%,而 Min P 設為 0.1，那麼只有機率高於 8% 的符元會被考慮。\n設定為 0 以停用。",
+    "Min_P_desc": "Min P 設定基本最小機率。\n這個值會根據最高符元的機率進行調整。例如，如果最高符元機率為 80%，而 Min P 設為 0.1，那麼只有機率高於 8% 的符元會被考慮。\n設定為 0 以停用。",
     "Top_A_desc": "Top A 根據最高符元機率的平方設定符元選擇的門檻。\n例如，如果 Top A 值為 0.2，而最高符元機率為 50%，那麼低於 5%(0.2 * 0.5^2) 的符元機率就會被排除。\n設定為 0 以停用。",
     "Tail_Free_Sampling_desc": "無尾取樣（Tail-Free Sampling, TFS）會透過分析符元機率的變化率（使用導數）來尋找分佈中的低機率符元尾部。\n它會根據標準化的二階導數，保留直到某個閾值（例如 0.3）的符元。\n數值越接近 0，表示會棄去越多符元。設定為 1.0 以停用。",
     "rep.pen range": "重複懲罰範圍",
@@ -253,6 +252,16 @@
     "Assistant Prefill": "預先填充助理訊息",
     "Start Claude's answer with...": "開始 Claude 的回答⋯",
     "Assistant Impersonation Prefill": "助理扮演時的預先填充",
+    "Kimi Partial Mode": "Kimi 部分預填充模式",
+    "Kimi Partial Content": "部分預填充內容",
+    "Start Kimi's answer with...": "以如下內容開始Kimi的回答...",
+    "Name from Character Card": "使用角色卡名稱",
+    "Manually Enter Name": "手動輸入名稱",
+    "Do Not Set a Name": "不設定名稱",
+    "Kimi Partial Name Source": "預填充名稱來源",
+    "Kimi Partial Name": "預填充名稱",
+    "Prefill name that anchors the reply voice": "錨定回覆口吻的預填充名稱",
+    "Partial prefill is ignored when function calling registers tools or structured output is enabled.": "註冊工具或啟用結構化輸出時，部分預填充將被忽略。",
     "Send the system prompt for supported models. If disabled, the user message is added to the beginning of the prompt.": "為支援的模型傳送系統提示詞。停用時，使用者訊息將新增到提示詞的開頭。",
     "User first message": "使用者第一則訊息",
     "Restore User first message": "還原使用者第一則訊息",
@@ -396,6 +405,10 @@
     "Cohere Model": "Cohere 模型",
     "Custom Endpoint (Base URL)": "自訂端點（Base URL）",
     "Custom API Key": "自訂 API 金鑰",
+    "OpenAI Responses": "OpenAI Responses",
+    "Responses Endpoint (Base URL)": "Responses 端點（Base URL）",
+    "Leave empty for the official endpoint.": "留空使用官方端點。",
+    "Responses API Key": "Responses API 金鑰",
     "Available Models": "可用模型",
     "-- Select a model --": "—— 選擇一個模型 ——",
     "Prompt Post-Processing": "提示詞後處理",
@@ -477,6 +490,12 @@
     "Collapse Consecutive Newlines": "折疊連續的換行符號",
     "Trim spaces": "修剪空格",
     "Tokenizer": "分詞器 Tokenizer",
+    "Counting Tokenizer": "計數分詞器",
+    "Encoding Tokenizer": "編碼分詞器",
+    "tokenizer setting to update": "要更新的分詞器設定",
+    "Selects the counting and/or encoding tokenizer by name. Gets the current counting tokenizer if no name is provided.": "依名稱選擇計數和／或編碼分詞器。若未提供名稱，則傳回目前的計數分詞器。",
+    "Use <code>target=counting</code>, <code>target=encoding</code>, or <code>target=both</code> to choose which setting to update.": "使用 <code>target=counting</code>、<code>target=encoding</code> 或 <code>target=both</code> 選擇要更新的設定。",
+    "When setting <code>target=both</code>, provide one tokenizer name to apply to both settings.": "設定 <code>target=both</code> 時，請提供一個分詞器名稱以同時套用到兩項設定。",
     "Token Padding": "符元填充",
     "Start Reply With": "開始回覆",
     "AI reply prefix": "AI 回覆前綴",
@@ -1259,7 +1278,7 @@
     "ext_regex_max_depth_desc": "當應用於提示或顯示時，僅影響不超過 N 層深度的訊息。0 = 最後一則訊息，1 = 倒數第二個訊息等。",
     "ext_regex_other_options": "其他選項",
     "Only Format Display": "僅修改聊天顯示",
-    "ext_regex_only_format_prompt_desc": "不修改聊天記錄，僅修改傳送訊息（請求文字生成時）時的系統提示詞。",
+    "ext_regex_only_format_prompt_desc": "僅作用於主聊天的出站提示詞。不會應用於插件請求（子代理、記憶擷取等）——那些由「僅修改插件訊息」控制。",
     "Only Format Prompt (?)": "僅修改系統提示詞",
     "Run On Edit": "編輯時執行",
     "ext_regex_substitute_regex_desc": "在執行「尋找正規表達式」前，將 {{macros}}（巨集）替換為對應內容",
@@ -1294,7 +1313,7 @@
     "Source": "來源",
     "sd_auto_url": "範例：{{auto_url}}",
     "Authentication (optional)": "授權驗證（選填）",
-    "Example: username:password": "範例：帳號:密碼",
+    "Example: username:password": "範例：帳號：密碼",
     "Important:": "重要：",
     "sd_auto_auth_warning_1": "使用",
     "sd_auto_auth_warning_2": "旗標執行 SD Web UI！伺服器必須能夠被 Luker 主機存取。",
@@ -1582,7 +1601,7 @@
     "Character Expressions": "角色情緒立繪",
     "Character Node Color": "角色節點顏色",
     "character_names_none": "避免使用角色名稱作為前綴。此功能在群組中可能表現不理想，需謹慎考慮。",
-    "Characters": "角色",
+    "Characters": "角色卡",
     "Chat Message Visibility (by source)": "聊天訊息可見性（按來源）",
     "Chat vectorization settings": "聊天向量化設定",
     "Checked: all entries except ❌ status can be activated.": "勾選：除 ❌ 狀態外的所有條目均可啟動。",
@@ -1651,7 +1670,16 @@
     "Image Captioning": "圖片註解",
     "Generate Caption": "產生圖片註解",
     "Injection Position": "插入位置",
-    "Relative (to other prompts in prompt manager) or In-chat @ Depth.": "插入位置（與提示詞管理器中的其他提示相比）或聊天中的深度位置。",
+    "Relative (to other prompts in prompt manager), In-chat @ Depth, or attached to an existing message.": "相對（相對於提示詞管理器中的其他提示）、在聊天中 @ 深度，或者附著到已有的聊天訊息上。",
+    "Attach to existing message": "附著到已有訊息",
+    "Attach to Role": "附著目標角色",
+    "Select the role of the message you want to target.": "選擇你想要附著的目標訊息角色。",
+    "Message Index": "訊息順序編號",
+    "Positive: count from start (1 = first). Negative: count from end (-1 = last). 0 defaults to 1. Only counts messages of selected role.": "正數從前往後數（1 = 第一條），負數從後往前數（-1 = 最後一條）。0 會按 1 處理。只計算符合所選角色的訊息。",
+    "Attach Side": "附著拼接位置",
+    "Prepend to the start or append to the end of the message content.": "拼接到訊息內容的開頭或結尾。",
+    "Append": "後置",
+    "Prepend": "前置",
     "Injection Template": "插入範本",
     "Insert#": "插入#",
     "Instruct Sequences": "指令序列",
@@ -1878,7 +1906,7 @@
     "Substitute (raw)": "原始替換（不處理 *、. 等特殊字元）",
     "Substitute (escaped)": "轉義替換（將特殊字元 *、. 等當作普通文字處理）",
     "Ephemerality": "暫時性",
-    "ext_regex_only_format_visual_desc": "僅改變聊天介面顯示的訊息，不修改聊天記錄檔案內容。",
+    "ext_regex_only_format_visual_desc": "僅改變聊天介面顯示的訊息，不修改聊天記錄檔案內容。不會影響傳送給 LLM 的內容。",
     "Hint: Save an API key in Horde KoboldAI API settings to use it here.": "提示：請於 Horde KoboldAI API 設定中儲存 API 金鑰以進行使用。",
     "Prompt Upsampling": "提示提升（Upsampling）",
     "Uncheck to hide the extension's messages in chat prompts.": "取消選取可在聊天提示詞中隱藏擴充功能的訊息。",
@@ -2277,6 +2305,14 @@
     "Enter the Git URL of the extension to install": "輸入欲安裝的擴充功能 Git URL",
     "Disclaimer:": "免責聲明：",
     "Please be aware that using external extensions can have unintended side effects and may pose security risks. Always make sure you trust the source before importing an extension. We are not responsible for any damage caused by third-party extensions.": "請注意，使用外部擴充功能可能會導致意想不到的副作用並存在安全風險。匯入前，請務必確保您信任其來源。我們對於第三方擴充功能所引起的任何損害概不負責。",
+    "Install a third-party extension?": "安裝第三方擴充功能？",
+    "Don't show this warning again": "不再顯示此警告",
+    "Yes, install it": "是，安裝",
+    "No, cancel": "否，取消",
+    "The URL you provided does not seem to be an official SillyTavern extension repository.": "您提供的 URL 似乎不是官方 SillyTavern 擴充功能儲存庫。",
+    "Using third-party extensions can have unintended side effects and may pose security risks.": "使用第三方擴充功能可能會導致意想不到的副作用並存在安全風險。",
+    "Always make sure you trust the source before importing an extension. We are not responsible for any damage caused by third-party extensions.": "匯入前，請務必確保您信任其來源。我們對於第三方擴充功能所引起的任何損害概不負責。",
+    "Are you sure you want to proceed?": "您確定要繼續嗎？",
     "Prompt Itemization": "提示詞項目化",
     "API/Model": "API／模型",
     "Preset": "預設設定檔",
@@ -2556,6 +2592,11 @@
     "When using LLM or WebLLM classifier, only show and use expressions that have sprites assigned to them.": "使用 LLM 或 WebLLM 分類器時，僅顯示並使用已指派的表情立繪。",
     "Whenever a persona is selected, it will be locked and automatically selected when the chat is opened.": "若已選擇使用者角色，將在開啟聊天時自動進行綁定。",
     "Additional Matching Sources": "額外匹配來源",
+    "Advanced Settings": "進階設定",
+    "Basic Matching": "基礎匹配",
+    "Advanced Strategy": "進階策略",
+    "Grouping and Timing": "分組與時機",
+    "Scope Filters": "限定範圍",
     "All Classes": "所有類別",
     "Allow multiple persona connections per character": "允許每個角色連接多個使用者角色",
     "Allows the model to return image attachments.": "允許模型返回圖片附件。",
@@ -2716,7 +2757,7 @@
     "Export": "匯出",
     "No scripts found": "未找到腳本",
     "ext_regex_flags_help": "點選此處了解更多關於正規表達式（regex）標誌的資訊。",
-    "ext_regex_other_options_desc": "預設情況下，正規表達式腳本會直接且不可逆地變更聊天檔案。\r\n啟用以下任一（或兩者）選項將防止更改聊天檔案，同時仍會變更指定項目。",
+    "ext_regex_other_options_desc": "預設情況下，正規表達式腳本會直接且不可逆地變更聊天檔案。\r\n啟用以下任一選項將防止更改聊天檔案，同時仍會變更指定項目。三個勾選都不勾選時，規則會改寫聊天記錄本身。",
     "This character has embedded regex script(s).": "此角色包含嵌入式正規表達式腳本。",
     "Would you like to allow using them?": "您想允許使用它們嗎？",
     "If you want to do it later, select \"Regex\" from the extensions menu.": "您可稍後從擴充功能選單中啟用 「正規表達式（Regex）」。",
@@ -2786,17 +2827,30 @@
     "chat_world_template_multi_hint": "這個聊天現在可以同時綁定多個世界書。Alt+點選按鈕會打開第一個已選世界書。",
     "Enter immersive mode": "進入沉浸模式",
     "Exit immersive mode": "退出沉浸模式",
+    "Keep top bar in immersive mode": "沉浸模式下保留頂部欄",
+    "When immersive mode is on, keep the top bar visible instead of hiding it": "沉浸模式開啟時，頂部欄仍然可見而不會被隱藏。",
+    "Background keep-alive on mobile": "行動端後台保活",
+    "Keep AI requests running when the app or browser is in the background on mobile devices.": "當應用程式或瀏覽器在行動裝置後台時，保持 AI 請求繼續執行。",
+    "Background keep-alive could not be primed. Try unchecking and re-checking the option.": "後台保活預熱失敗，請取消勾選後重新勾選。",
+    "Background keep-alive": "後台保活",
+    "The current WebView won't be inspected until you fully restart the app. Turning it on now only covers renderers created after this point.": "目前 WebView 在你完全重啟 app 之前不會被觀察到。現在打開只對之後建立的渲染程序生效。",
+    "Debug recording enabled": "偵錯錄製已開啟",
+    "Picture-in-Picture: a small floating window stays on screen. Does not interrupt music.": "子母畫面：螢幕上多一個懸浮小窗，不會打斷正在播放的音樂。",
+    "Audio: automatically keeps AI requests alive only while a message is generating. A media card appears on the lock screen during that time, and other music or video apps will be paused.": "音訊：僅在訊息生成期間自動保活，期間鎖定畫面會出現一張媒體卡片，其他正在播放的音樂和影片會被暫停。",
+    "Picture-in-Picture": "子母畫面",
+    "Audio": "音訊",
     "Plugin Scripts": "插件正規腳本",
     "Read-only regex rules registered by plugins/scripts at runtime.": "由插件/腳本在執行期間註冊的唯讀正規規則。",
     "No plugin scripts found": "未找到插件腳本",
-    "ext_regex_only_format_plugin_desc": "不會修改聊天記錄檔案，但正則會套用到由插件請求組裝器（例如 buildPresetAwarePromptMessages()）建立的訊息上。可以和其他短暫作用域同時勾選。",
+    "ext_regex_only_format_plugin_desc": "作用於插件通道：插件請求中的樓層文字、插件拼寫的訊息、子代理輸出回流。depth 過濾按樓層在聊天中的真實位置計算。",
     "Alter Plugin Messages": "僅修改插件訊息",
     "Plugin": "插件",
     "Plugin Rules": "插件規則",
     "Abort": "中斷",
     "Settings": "設定",
     "Backup and Restore": "備份與還原",
-    "Pick the data categories you want. The same selection is used for both download and restore.": "選擇要包含的資料類別。下載與還原會使用同一組選擇。",
+    "Data Categories": "資料類別",
+    "This selection applies to every action below: ZIP download, ZIP restore, and LAN migration link.": "下方所有動作都會使用這組選擇：下載 ZIP、從 ZIP 還原、產生區域網路遷移連結。",
     "Use Defaults": "使用預設選項",
     "Use recommended defaults": "使用建議預設值",
     "Clear": "清除",
@@ -2917,6 +2971,15 @@
     "Importing ${0}...": "正在匯入 ${0}…",
     "Uploading ${0}: ${1}% (${2} / ${3})": "正在上傳 ${0}：${1}%（${2} / ${3}）",
     "Processing ${0}...": "正在處理 ${0}…",
+    "Downloading ${0}...": "正在下載 ${0}…",
+    "Analyzing ${0}: ${1} / ${2} entries (${3}%)": "正在分析 ${0}：${1} / ${2} 項（${3}%）",
+    "Analyzing ${0}...": "正在分析 ${0}…",
+    "Snapshotting existing data: ${0} / ${1} (${2}%)": "正在快照現有資料：${0} / ${1}（${2}%）",
+    "Snapshotting existing data...": "正在快照現有資料…",
+    "Restoring files: ${0} / ${1} (${2}%)": "正在還原檔案：${0} / ${1}（${2}%）",
+    "Restoring files...": "正在還原檔案…",
+    "Finalizing restore...": "正在收尾還原…",
+    "migration archive": "遷移壓縮檔",
     "Network error during upload": "上傳發生網路錯誤",
     "Upload aborted": "上傳已中止",
     "Import completed": "匯入完成",
@@ -2952,8 +3015,8 @@
     "Message generation is in progress...": "回覆生成進行中...",
     "Message generation failed.": "回覆生成失敗。",
     "Server cannot be reached.": "無法連線到伺服器。",
-    "Custom Models (Current Source)": "自訂模型（目前來源）",
-    "One model ID per line. Applies to the currently selected API source.": "每行一個模型 ID。僅套用到目前選擇的 API 來源。",
+    "Custom Models": "自訂模型",
+    "One model ID per line. Saved with the current connection profile.": "每行一個模型 ID。隨目前連線設定檔一起儲存。",
     "Apply Custom Models": "套用自訂模型",
     "Custom models updated.": "自訂模型已更新。",
     "Link current World Info to preset": "將目前世界書綁定到預設",
@@ -3156,8 +3219,8 @@
     "Chat sync: integrity drift detected, auto-recovering.": "聊天同步：偵測到完整性漂移，正在自動還原。",
     "Chat sync: snapshot conflict detected, auto-recovering.": "聊天同步：偵測到快照衝突，正在自動還原。",
     "Chat write conflict": "聊天寫入衝突",
-    "server: ${0}": "伺服端:${0}",
-    "diverge: ${0}": "差異:${0}",
+    "server: ${0}": "伺服端：${0}",
+    "diverge: ${0}": "差異：${0}",
     "Chat deleted.": "聊天已刪除。",
     "Chat files associated with deleted characters.": "與已刪除角色相關聯的聊天檔案。",
     "Chat files associated with deleted groups.": "與已刪除群組相關聯的聊天檔案。",
@@ -3238,6 +3301,21 @@
     "Delete Secret: ${secret?.label}": "刪除金鑰：${secret?.label}",
     "Delete Secret: ${0}": "刪除金鑰：${0}",
     "Delete Swipe": "刪除 Swipe",
+    "Swipe Selection": "Swipe 選擇",
+    "Swipe ID": "Swipe ID",
+    "Jump to Swipe": "跳轉到 Swipe",
+    "Jump to swipe history": "跳轉到 Swipe 歷史",
+    "This message has no alternate swipes yet.": "此訊息還沒有其他 Swipe。",
+    "Expand/Collapse": "展開/折疊",
+    "[Current]": "[當前]",
+    "(empty swipe)": "（空 Swipe）",
+    "No swipes available.": "沒有可用的 Swipe。",
+    "Go": "跳轉",
+    "Enter a swipe ID between 1 and ${0}.": "請輸入 1 到 ${0} 之間的 Swipe ID。",
+    "Already showing swipe #${0}.": "已經在顯示 Swipe #${0}。",
+    "Are you sure you want to delete swipe #${0}?": "確定要刪除 Swipe #${0} 嗎？",
+    "Click to jump to a swipe": "點擊跳轉到指定 Swipe",
+    "Click to view swipe history": "點擊查看 Swipe 歷史",
     "Delete all": "全部刪除",
     "Delete backup": "刪除備份",
     "Delete bound lorebook too?": "同時刪除已繫結的世界書？",
@@ -3420,7 +3498,7 @@
     "Global extensions imported: ${result?.importedCount ?? 0} files.": "全域性擴充套件已匯入：${result?.importedCount ?? 0} 個檔案。",
     "Grayed-out options have no effect when Chat Completion API is used.": "使用聊天補全 API 時，灰顯選項不會生效。",
     "Group Chat could not be saved": "群聊無法儲存",
-    "Group Chats": "群聊",
+    "Group Chats": "群組聊天",
     "Group Created": "群組已建立",
     "Group Deleted": "群組已刪除",
     "Group Validation": "群組驗證",
@@ -3448,7 +3526,7 @@
     "Image Generation Notice": "影象生成提示",
     "Image Swipe Behavior:": "圖片滑動行為：",
     "Image deleted successfully.": "圖片刪除成功。",
-    "Images": "圖片",
+    "Images": "圖片資源",
     "Images that are not associated with chat messages. WILL DELETE MANUAL UPLOADS!": "未與聊天訊息關聯的圖片。會刪除手動上傳的檔案！",
     "Import aborted": "匯入已中止",
     "Import all tags from selected characters": "從所選角色匯入全部標籤",
@@ -3520,8 +3598,8 @@
     "Model Id": "模型 ID",
     "Model Name": "模型名稱",
     "Model Quantizations": "模型量化",
-    "More than 100 entries in this world. If you don't choose a number higher than that, the lower entries will default to 0.<br />(Usual default: 100)<br />Minimum: ${entryCount}": "此世界書有超過 100 個條目。如果不選擇比它更高的數字，更靠後的條目將預設變為 0。<br />(通常預設值：100)<br />最小值：${entryCount}",
-    "More than 100 entries in this world. If you don't choose a number higher than that, the lower entries will default to 0.<br />(Usual default: 100)<br />Minimum: ${0}": "此世界書有超過 100 個條目。如果不選擇比它更高的數字，更靠後的條目將預設變為 0。<br />(通常預設值：100)<br />最小值：${0}",
+    "More than 100 entries in this world. If you don't choose a number higher than that, the lower entries will default to 0.<br />(Usual default: 100)<br />Minimum: ${entryCount}": "此世界書有超過 100 個條目。如果不選擇比它更高的數字，更靠後的條目將預設變為 0。<br />（通常預設值：100）<br />最小值：${entryCount}",
+    "More than 100 entries in this world. If you don't choose a number higher than that, the lower entries will default to 0.<br />(Usual default: 100)<br />Minimum: ${0}": "此世界書有超過 100 個條目。如果不選擇比它更高的數字，更靠後的條目將預設變為 0。<br />（通常預設值：100）<br />最小值：${0}",
     "Move": "移動",
     "Move extension": "移動擴充套件",
     "Move/Copy '${sourceName}' to:": "將 '${sourceName}' 移動/複製到：",
@@ -4022,23 +4100,77 @@
     "An update task is already running. Attaching to the current task...": "已有更新任務在執行，正在附加到當前任務…",
     "Android update bridge is unavailable.": "Android 更新橋接不可用。",
     "Are you sure you want to delete selected messages?": "確認刪除已選擇的訊息嗎？",
-    "Backgrounds": "背景",
+    "Backgrounds": "背景圖",
     "Bind Character Preset": "繫結角色預設",
     "Bind Current Chat Completion Preset": "繫結當前對話補全預設",
     "Bind Model to Templates": "將模型與模板繫結",
     "Bind current chat completion preset '${0}' to character '${1}'?": "將當前對話補全預設“${0}”繫結到角色“${1}”嗎？",
     "Bound chat completion preset '${0}' was not found.": "未找到已繫結的對話補全預設“${0}”。",
     "Bound preset '${0}' to '${1}'.": "已將預設“${0}”繫結到“${1}”。",
+    "Card-bound preset '${0}' overwritten with current settings.": "已用當前設定覆蓋角色卡繫結預設“${0}”。",
+    "Card-bound preset '${0}' synced from local.": "已從本地同步角色卡繫結預設“${0}”。",
+    "Card-bound presets for '${0}'": "“${0}”的角色卡繫結預設",
+    "Rename card-bound preset": "重新命名角色卡繫結預設",
+    "Card-bound preset renamed": "角色卡繫結預設已重新命名",
+    "Character card not found": "未找到角色卡",
     "Chaining:": "連結：",
     "Character Preset Bound": "角色預設已繫結",
     "Character Preset Cleared": "角色預設已清除",
     "Character Quick Reply Sets": "角色快速回復集",
+    "Clear ALL bound chat completion presets from '${0}'?": "清除“${0}”上所有已繫結的對話補全預設？",
     "Clear Bound Chat Completion Preset": "清除已繫結的對話補全預設",
     "Clear Character Preset": "清除角色預設",
     "Clear all captured frontend logs?": "要清空所有已捕獲的前端日誌嗎？",
     "Clear bound chat completion preset '${0}' from '${1}'?": "要從“${1}”清除已繫結預設“${0}”嗎？",
     "Clear selection": "清空選擇",
+    "Cleared all bound presets from '${0}'.": "已清除“${0}”的所有繫結預設。",
     "Cleared bound preset from '${0}'.": "已清除“${0}”的繫結預設。",
+    "Added '${0}' to card-bound presets.": "已將“${0}”新增到角色卡繫結預設。",
+    "Add from local preset:": "從本地預設新增：",
+    "Failed to read current preset body.": "無法讀取當前預設內容。",
+    "Local preset '${0}' not found.": "未找到本地預設“${0}”。",
+    "Manage Bound Chat Completion Presets": "管理已繫結的對話補全預設",
+    "No card-bound presets yet.": "尚未繫結任何角色卡預設。",
+    "No local preset with the same name.": "本地沒有同名的預設。",
+    "Overwrite from current": "覆蓋為當前",
+    "Overwrite this card slot with the currently-selected preset's body.": "用當前選中的預設內容覆蓋該角色卡預設槽。",
+    "Preset '${0}' is already bound to '${1}'. Overwrite the card copy?": "預設“${0}”已繫結到“${1}”。是否覆蓋卡上的副本？",
+    "Delete Bound Preset": "刪除繫結預設",
+    "Delete card-bound preset '${0}'. What should happen to its current contents?": "刪除角色卡繫結預設“${0}”。要如何處理它當前的內容？",
+    "Save to global preset": "儲存為全域預設",
+    "Discard": "丟棄",
+    "Save to Global Preset": "儲存為全域預設",
+    "Enter a name for the global preset. The card-bound slot will be removed after saving.": "為全域預設輸入名稱。儲存後角色卡繫結槽位將被移除。",
+    "Preset name already exists": "預設名稱已存在",
+    "A global preset named '${0}' already exists.": "已存在名為“${0}”的全域預設。",
+    "Overwrite": "覆寫",
+    "Cannot read snapshot for '${0}'.": "無法讀取“${0}”的快照。",
+    "Preset manager unavailable.": "預設管理器不可用。",
+    "Saved '${0}' to global preset '${1}' and unbound from character.": "已將“${0}”儲存為全域預設“${1}”並從角色卡解除繫結。",
+    "Save to global preset cancelled.": "已取消儲存為全域預設。",
+    "Clear card-bound presets for '${0}'": "清理「${0}」的角色卡繫結預設",
+    "Choose what to do with each slot. Saved slots become global presets you can reuse on any character. Discarded slots are permanently deleted.": "為每一個槽位選擇處理方式。選擇「儲存」的槽位將變成任意角色都能複用的全域預設，選擇「丟棄」的槽位則會被永久刪除。",
+    "Save all to global": "全部儲存為全域",
+    "Discard all": "全部丟棄",
+    "Global preset name": "全域預設名稱",
+    "This slot is the auto-apply default on character load.": "載入角色時會自動套用該槽位。",
+    "Overwrite existing global presets?": "覆蓋已存在的全域預設？",
+    "The following global presets already exist and will be overwritten if you continue.\n\n${0}": "以下全域預設已經存在，繼續操作會將其覆蓋。\n\n${0}",
+    "Overwrite all": "全部覆蓋",
+    "Empty global preset name for slot '${0}'.": "槽位「${0}」的全域預設名稱為空。",
+    "Cannot read snapshot for slot '${0}'.": "無法讀取槽位「${0}」的快照。",
+    "Failed to save slot '${0}' to global preset '${1}': ${2}": "將槽位「${0}」儲存為全域預設「${1}」失敗：${2}",
+    "Failed to clear card-bound presets: ${0}": "清理角色卡繫結預設失敗：${0}",
+    "Cleared ${0} card-bound preset(s) from '${1}'. ${2} saved to global preset library.": "已清理「${1}」上的 ${0} 個角色卡繫結預設，其中 ${2} 個已儲存到全域預設庫。",
+    "Cleared ${0} card-bound preset(s) from '${1}'.": "已清理「${1}」上的 ${0} 個角色卡繫結預設。",
+    "Cannot delete card-bound preset from this button. Use the \"Manage Bound Chat Completion Presets\" dialog instead.": "無法透過此按鈕刪除角色卡繫結預設。請改用“管理已繫結的對話補全預設”對話框。",
+    "Overwrite Bound Preset": "覆寫已繫結預設",
+    "Overwrite the card copy of '${0}' with current settings?": "用當前設定覆寫角色卡上的“${0}”？",
+    "Select a local preset to add.": "請選擇一個要新增的本地預設。",
+    "Set as default": "設為預設",
+    "This preset is already bound to the current character card.": "該預設已繫結到當前角色卡。",
+    "Update from local": "從本地更新",
+    "— select —": "— 請選擇 —",
     "Click here to reload immediately": "點選此處立即重新載入",
     "Collapse all reasoning blocks": "摺疊所有推理塊",
     "CometAPI API Key": "CometAPI API 金鑰",
@@ -4073,6 +4205,12 @@
     "Fireworks AI Model": "Fireworks AI 模型",
     "Frontend": "前端",
     "Frontend debug logs": "前端除錯日誌",
+    "Android debug recording": "Android 偵錯記錄",
+    "Record additional Android-side diagnostics for crash reports. Off by default. Turn on and reproduce to get more details.": "為當機報告記錄額外的 Android 端診斷資訊。預設為關閉。開啟後重現問題以取得更詳細的資訊。",
+    "Takes effect after the next app restart. Also enables in-app WebView CDP diagnostics collection while on.": "開關切換後需重啟應用程式才會生效。開啟期間同時啟用應用程式內 WebView CDP 診斷擷取。",
+    "Debug logs export started.": "偵錯日誌匯出已開始。",
+    "Export started": "匯出已開始",
+    "Failed to export debug logs.": "匯出偵錯日誌失敗。",
     "Export Debug Logs": "匯出除錯日誌",
     "Export a bundled debug report for troubleshooting.": "匯出用於故障排查的除錯日誌打包檔。",
     "Debug logs have been exported.": "除錯日誌已匯出。",
@@ -4167,7 +4305,6 @@
     "Submitting update request...": "正在提交更新請求…",
     "Supported by the current model": "當前模型支援",
     "Swipe": "滑動",
-    "The current category selection is embedded into newly created migration links.": "當前選擇的資料分類會被寫入新建立的遷移連結。",
     "The selected restore mode still applies when importing from a migration link.": "從遷移連結匯入時，當前選擇的恢復模式仍然生效。",
     "The update has been applied. Please restart your backend process manually to use the new version.": "更新已應用。請手動重啟後端程序以使用新版本。",
     "This character has no bound chat completion preset.": "該角色當前沒有繫結對話補全預設。",
@@ -4780,6 +4917,8 @@
     "Prompt Tokens": "提示詞權杖",
     "Completion Tokens": "補全權杖",
     "Total Tokens": "總權杖數",
+    "Finish Reason": "結束原因",
+    "Provider Reason": "原始結束原因",
     "Cache Read": "快取讀取",
     "Cache Write": "快取寫入",
     "chars": "字元",
@@ -4791,11 +4930,22 @@
     "No wire messages.": "無出站訊息。",
     "Other Params": "其他參數",
     "Response Body": "回應正文",
-    "(empty)": "(空)",
+    "(empty)": "（空）",
     "Search source / model / messages / response...": "搜尋 來源 / 模型 / 訊息 / 回應…",
     "Search in this request...": "在此請求內搜尋…",
     "Function Call": "函式呼叫",
     "function calls": "次函式呼叫",
+    "reasoning parts": "段思考",
+    "Reasoning": "思考",
+    "Thinking": "思考塊",
+    "Redacted Thinking": "隱去的思考",
+    "Reasoning Details": "思考詳情",
+    "Signature": "簽名",
+    "Data": "資料",
+    "reasoning": "思考",
+    "This message carries reasoning artifacts": "此訊息附帶思考資料",
+    "(empty thinking body)": "（思考正文為空）",
+    "(no entries)": "（無條目）",
     "Failed to load request details.": "載入請求詳情失敗。",
     "Type": "類型",
     "Image": "圖像",
@@ -4806,6 +4956,24 @@
     "Output Format": "輸出格式",
     "Output Size": "輸出大小",
     "Dimensions": "尺寸",
+    "Embedding": "嵌入",
+    "Rerank": "重排序",
+    "Rerank Query": "重排查詢",
+    "Documents": "文檔",
+    "Search Text": "搜索文本",
+    "Input Items": "輸入項",
+    "(no input captured)": "（未記錄輸入）",
+    "Reranked Results": "重排結果",
+    "Top Hits": "命中結果",
+    "idx": "索引",
+    "Collection": "集合",
+    "Collections": "集合列表",
+    "Operation": "操作",
+    "Route": "路徑",
+    "Input Count": "輸入數量",
+    "Input Chars": "輸入字元數",
+    "Result Count": "結果數量",
+    "Vector Dim": "向量維度",
     "Rerank settings": "重排序設定",
     "Enable Rerank": "啟用重排序",
     "Rerank Source": "重排序來源",
@@ -4902,7 +5070,7 @@
     ,"On": "開"
     ,"currently On": "目前：開"
     ,"currently Off": "目前：關"
-    ,"New value:": "新值:"
+    ,"New value:": "新值："
     ,"Mixed values across selected entries": "各條目目前值不一致"
     ,"For each option: choose Keep / On / Off": "每列可選：保持不變 / 開 / 關"
     ,"Select…": "選擇…"
@@ -4911,7 +5079,7 @@
     ,"Invalid value": "輸入無效"
     ,"Set ${0}": "設定 ${0}"
     ,"${0} entries selected": "已選 ${0} 個條目"
-    ,"Updated ${0} entries: ${1}": "已更新 ${0} 個條目: ${1}"
+    ,"Updated ${0} entries: ${1}": "已更新 ${0} 個條目： ${1}"
     ,"Reverted ${0} entries": "已撤銷 ${0} 個條目"
     ,"No changes — all selected entries already had this value": "無變化 — 所有選取條目都已是該值"
     ,"No changes — all options are set to Keep": "無變化 — 所有選項都是保持不變"
@@ -4929,7 +5097,7 @@
     ,"var_ops_panel.placeholder.path": "路徑（可選，如 alice.hp）"
     ,"var_ops_panel.placeholder.value": "值"
     ,"Fast token preview": "快速 token 預覽"
-    ,"fast_token_preview_tooltip": "用前端位元組估算替代分詞器介面呼叫。更快但精度降低。logprobs 和 /tokens 斜槓命令的精度會下降。"
+    ,"fast_token_preview_tooltip": "使用快速的位元組估算取代計數分詞器。速度更快但精確度較低，不影響編碼分詞器。"
     ,"Embedding": "嵌入"
     ,"Rerank": "重排序"
     ,"Embedding Profile": "嵌入設定檔"
@@ -4978,8 +5146,10 @@
     ,"A profile with this name already exists.": "已存在同名設定檔。"
     ,"Default tools for all agents": "全 agent 預設工具"
     ,"Default tools for all nodes": "全節點預設工具"
-    ,"Each agent can override these defaults below. Leave empty to keep tools off for all agents.": "下方每個 agent 可以單獨覆寫這裡的預設值。留空 = 所有 agent 都不啟用工具。"
-    ,"Each node can override these defaults below. Leave empty to keep tools off for all nodes.": "下方每個節點可以單獨覆寫這裡的預設值。留空 = 所有節點都不啟用工具。"
+    ,"Every agent can call these tools across multiple rounds by default. Override per agent on the Agents tab.": "所有 agent 預設可跨多輪呼叫這些工具。各 agent 可在 Agents 標籤頁單獨覆寫。"
+    ,"No default tools set — every agent runs without tools. Enable defaults here to let agents call tools across multiple rounds; each agent can still override on the Agents tab.": "未設定預設工具——所有 agent 均不啟用工具。在此啟用預設後 agent 可以跨多輪呼叫工具；各 agent 仍可在 Agents 標籤頁單獨覆寫。"
+    ,"Every node can call these tools across multiple rounds by default. Override per node on the Agents tab.": "所有節點預設可跨多輪呼叫這些工具。各節點可在 Agents 標籤頁單獨覆寫。"
+    ,"No default tools set — every node runs without tools. Enable defaults here to let nodes call tools across multiple rounds; each node can still override on the Agents tab.": "未設定預設工具——所有節點均不啟用工具。在此啟用預設後節點可以跨多輪呼叫工具；各節點仍可在 Agents 標籤頁單獨覆寫。"
     ,"Enable all": "全部啟用"
     ,"Clear": "清空"
     ,"Enable defaults": "啟用預設"
@@ -4991,13 +5161,18 @@
     ,"Loop Orchestration": "迴圈編排"
     ,"Loop Agent": "迴圈 Agent"
     ,"Loop tools": "迴圈工具"
-    ,"note (persistent notes)": "note(持久化便箋)"
-    ,"chat (in-chat history)": "chat(聊天歷史)"
-    ,"lorebook (world info)": "lorebook(世界書)"
-    ,"memory (memory-graph)": "memory(記憶圖)"
-    ,"search (web search)": "search(聯網搜尋)"
+    ,"World book filter (applies to all agents in this preset)": "世界書過濾（該預設下所有 agent 生效）"
+    ,"Book name regex (multiline, any line matches → whole book filtered)": "書名正規表示式（多行，任一命中即攔整本書）"
+    ,"Entry name regex (multiline, matched against entry comment)": "條目名正規表示式（多行，比對 entry comment）"
+    ,"Empty field = no filtering on that dimension; invalid regex lines are skipped with a console warning.": "留空 = 該維度不過濾；非法正規表示式行會略過並在主控台印 warn。"
+    ,"note (persistent notes)": "note（持久化便箋）"
+    ,"chat (in-chat history)": "chat（聊天歷史）"
+    ,"lorebook (world info)": "lorebook（世界書）"
+    ,"custom (extension + profile tools)": "custom（擴充功能與 profile 工具）"
+    ,"memory (memory-graph)": "memory（記憶圖）"
+    ,"search (web search)": "search（聯網搜尋）"
     ,"terminator": "終止器"
-    ,"(forced on)": "(強制開啟)"
+    ,"(forced on)": "（強制開啟）"
     ,"Loop API preset (Connection profile, empty = global orchestration API preset)": "迴圈 API 預設（Connection profile，留空 = 全域編排 API 預設）"
     ,"Loop preset (params + prompt, empty = global orchestration preset)": "迴圈預設（參數 + prompt，留空 = 全域編排預設）"
     ,"Loop system prompt": "迴圈 system prompt"
@@ -5005,6 +5180,9 @@
     ,"Loop wall-clock budget (seconds)": "迴圈 wall-clock 預算（秒）"
     ,"Workflow": "工作流"
     ,"Agent Presets": "Agent 預設"
+    ,"Identity templates — tools attach to nodes, not to presets.": "身分範本——工具掛在節點上，不掛在預設上。"
+    ,"Used by nodes:": "被節點引用："
+    ,"Not referenced by any node.": "未被任何節點引用。"
     ,"Add Stage": "加 Stage"
     ,"Add Node": "加節點"
     ,"Stage ID": "Stage ID"
@@ -5057,7 +5235,7 @@
     ,"User": "使用者"
     ,"Assistant": "助手"
     ,"round ${0}": "第 ${0} 輪"
-    ,"(empty)": "(空)"
+    ,"(empty)": "（空）"
     ,"Todo Board": "任務看板"
     ,"Todo board is empty.": "任務看板為空。"
     ,"Planner Rounds": "Planner 輪次"
@@ -5073,13 +5251,13 @@
     ,"done": "完成"
     ,"blocked": "阻塞"
     ,"dropped": "已丟棄"
-    ,"(none)": "(無)"
+    ,"(none)": "（無）"
     ,"Director (multi-agent)": "導演模式（多 agent）"
     ,"Main agent": "主代理"
     ,"Main agent tools": "主代理工具"
     ,"Default tools": "預設工具"
     ,"Inherit": "繼承"
-    ,"Each agent can override these defaults below. The main agent inherits unless it has its own override.": "下方每個 agent 可以單獨覆寫這裡的預設值。主代理也繼承預設值，除非它自己設定了覆寫。"
+    ,"Every agent can call these tools by default. Override per agent on the Agents tab; the main agent inherits unless it has its own override.": "所有 agent 預設可呼叫這些工具。各 agent 可在 Agents 標籤頁單獨覆寫；主 agent 若無自身覆寫則繼承此預設。"
     ,"Sub-agents": "子代理"
     ,"Add sub-agent": "新增子代理"
     ,"Sub-agent ID": "子代理 ID"
@@ -5096,7 +5274,10 @@
     ,"Reset main-agent system prompt to default? This overwrites the current text.": "重設主代理系統提示詞為預設值？這會覆蓋目前文字。"
     ,"Reset main-agent system prompt to default": "已重設主代理系統提示詞為預設值"
     ,"Limits": "上限"
-    ,"Reset Global": "重設全局設定"
+    ,"Save To Global": "保存到全局"
+    ,"Save To Character Override": "保存到角色卡覆寫"
+    ,"Clear presets from this card": "清除角色卡上的預設"
+    ,"Manage skills...": "管理技能..."
     ,"Notes": "筆記"
     ,"Open notes": "進行中"
     ,"Closed notes": "已關閉"
@@ -5224,6 +5405,13 @@
     ,"Working...": "處理中…"
     ,"No saved sessions": "沒有已保存的會話"
     ,"New session": "新建會話"
+    ,"Import chat": "導入對話"
+    ,"Import selected": "導入選中"
+    ,"No chat is currently open": "當前沒有打開的聊天"
+    ,"The current chat has no importable messages": "當前聊天沒有可導入的消息"
+    ,"No messages selected": "沒有選中任何消息"
+    ,"(${0} messages)": "（共 ${0} 條消息）"
+    ,"Imported ${0} message(s)": "已導入 ${0} 條消息"
     ,"(None)": "（無）"
     ,"Pending changes": "待應用的修改"
     ,"Reject": "拒絕"
@@ -5273,6 +5461,12 @@
     ,"Max request retries (0 = disabled)": "請求重試次數上限（0 表示關閉）"
     ,"Applies to both text and image generation. Retries on network errors and rate-limit / server errors. Streaming responses are not retried after the stream begins.": "對文字生成和影像生成請求都生效。遇到網路錯誤、上游限流或伺服器錯誤時會自動重試。串流回應開始後斷開不會重試。"
     ,"Max request retries": "請求重試次數上限"
+    ,"Retry status whitelist": "重試狀態碼白名單"
+    ,"Whitelist accepts comma-separated HTTP status codes and ranges (100–599). Examples: 429, 500-599, or 429, 500-504. Leave empty to retry the default set (429 and any 5xx). When non-empty, only listed codes are retried.": "白名單接受以逗號分隔的 HTTP 狀態碼或範圍（100–599）。例如：429、500-599、429, 500-504。留空則重試預設集合（429 與所有 5xx）；非空則只重試列出的狀態碼。"
+    ,"Auto-continue when the response is truncated": "回覆被截斷時自動繼續"
+    ,"Max auto-continue attempts": "最大自動繼續次數"
+    ,"Main-chat only. Fires on output cap or safety cutoff. Stops if the last round produced no new content. Counter resets on user input, chat switch, or a normal-finish reply.": "僅作用於主聊天。在觸及輸出上限或被安全策略截斷時觸發。若上一輪未產出任何新內容則停止。計數在使用者發送新訊息、切換聊天或收到正常結束的回覆時重置。"
+    ,"Auto-continue on truncated": "截斷時自動繼續"
     ,"Request failed": "請求失敗"
     ,"Image generation failed": "圖像生成失敗"
     ,"Retrying request… (${0}/${1})": "正在重試請求……（第 ${0}/${1} 次）"
@@ -5283,6 +5477,13 @@
     ,"(untitled)": "（未命名）"
     ,"Delete this session": "刪除該會話"
     ,"Reference preset:": "參考預設："
+    ,"What is a reference preset?": "什麼是參考預設？"
+    ,"A reference preset is a separate preset you pick as a comparison baseline. The AI can:": "參考預設是你額外選定的一份預設，用來作為對照基準。AI 可以："
+    ,"Read its fields (prompts, sampler settings, etc.) as context.": "讀取它的欄位（提示詞、取樣參數等）作為參考。"
+    ,"Diff your target preset against it to spot differences.": "把目標預設與它進行差異比對，找出不同之處。"
+    ,"Copy specific fields from it into your target preset.": "把它的特定欄位複製到目標預設中。"
+    ,"You can merge the strengths of different presets, carrying one preset's ideas and content into another.": "可將不同預設的優點融合起來，將一個預設的思想、內容遷移到另一個預設。"
+    ,"Pick \"(none)\" to skip — the AI will edit your target preset alone.": "選「（無）」即跳過比對，AI 只在目標預設上修改。"
     ,"Editing mode:": "編輯模式："
     ,"Completion Preset Assistant — AI iteration": "聊天補全預設助手 — AI 迭代"
     ,"Describe what to change in the preset...": "描述要修改的預設內容..."
@@ -5306,10 +5507,10 @@
     ,"Preview unavailable": "預覽不可用"
     ,"Max context unlocked": "解鎖最大上下文"
     ,"No data": "暫無資料"
-    ,"(was ${0} → now ${1})": "(待修改:${0} → ${1})"
+    ,"(was ${0} → now ${1})": "（待修改：${0} → ${1}）"
     ,"No preset loaded.": "未載入預設。"
     ,"Live target preview": "即時目標預覽"
-    ,"Pending applied (preview):": "套用後(預覽):"
+    ,"Pending applied (preview):": "套用後（預覽）:"
     ,"Resize columns": "拖動調整寬度"
     ,"New messages while you were on Preview": "在預覽頁面時收到的新訊息"
     ,"Schema": "Schema"
@@ -5321,6 +5522,7 @@
     ,"Loop agent": "循環代理"
     ,"Prompt preset": "提示詞預設"
     ,"API preset": "API 預設"
+    ,"API preset (Connection profile)": "API 預設（Connection profile）"
     ,"Max rounds": "最大輪次"
     ,"Wall-clock budget (s)": "時長預算（秒）"
     ,"System prompt": "系統提示詞"
@@ -5339,7 +5541,7 @@
     ,"Character fields": "角色欄位"
     ,"Bound lorebook": "綁定世界書"
     ,"No character loaded.": "未載入角色。"
-    ,"(click to expand)": "(點擊展開)"
+    ,"(click to expand)": "（點擊展開）"
     ,"World book: ${0}": "世界書：${0}"
     ,"Auto-apply AI proposed changes": "自動套用 AI 提議的變更"
     ,"Draft (not applied)": "草稿（未套用）"
@@ -5368,21 +5570,19 @@
     ,"Apply failed: ${0}": "套用失敗：${0}"
     ,"Applied ${0} edit(s) to ${1}": "已套用 ${0} 條編輯到 ${1}"
     ,"Applied ${0} of ${1} edit(s) to ${2}; ${3} skipped": "已套用 ${0}/${1} 條編輯到 ${2};${3} 條跳過"
-    ,"Applied ${0} of ${1} change(s); ${2} skipped": "已套用 ${0}/${1} 項變更;${2} 項跳過"
+    ,"Applied ${0} of ${1} change(s); ${2} skipped": "已套用 ${0}/${1} 項變更；${2} 項跳過"
     ,"No edits applied to ${0}: all ${1} were skipped (conflicts or already in desired state)": "未套用任何編輯到 ${0}：全部 ${1} 條都被跳過（衝突或已是期望狀態）"
     ,"No edits applied: all ${0} were skipped (conflicts or already in desired state)": "未套用任何編輯：全部 ${0} 條都被跳過（衝突或已是期望狀態）"
     ,"Edit error: ${0}": "編輯錯誤：${0}"
-    ,"Suggested actions: ${0}": "建議操作：${0}"
-    ,"Continuing...": "繼續中……"
     ,"Failed to save preset: ${0}": "儲存預設失敗：${0}"
     ,"Failed to save schema: ${0}": "儲存結構失敗：${0}"
     ,"Failed to save profile: ${0}": "儲存設定失敗：${0}"
     ,"Failed to save character: ${0}": "儲存角色失敗：${0}"
     ,"Session finalized": "會話已完成"
     ,"No presets": "暫無預設"
-    ,"Field updated: ${0}": "欄位已更新:${0}"
+    ,"Field updated: ${0}": "欄位已更新：${0}"
     ,"Show ${0} more entries": "展開剩餘 ${0} 條"
-    ,"Working profile reset to a blank shell — building this card's orchestration from scratch.": "工作中的設定已重置為空白範本,將從零開始為這張角色卡編寫編排。"
+    ,"Working profile reset to a blank shell — building this card's orchestration from scratch.": "工作中的設定已重置為空白範本，將從零開始為這張角色卡編寫編排。"
     ,"Working profile reset to match the current global profile — adjust from there.": "工作中的設定已重置為當前全域設定——請在此基礎上調整。"
     ,"Schema reset to a blank shell — building from scratch.": "結構已重置為空白範本——從零開始搭建。"
     ,"Schema reset to match the current global schema — adjust from there.": "結構已重置為當前全域結構——請在此基礎上調整。"
@@ -5393,16 +5593,16 @@
     ,"✓ Applied at ${0}": "✓ 已套用於 ${0}"
     ,"Apply ${0}": "套用 ${0}"
     ,"Rollback this round": "回退本輪"
-    ,"Roll back ${0} change(s) from this round?": "確認回退本輪的 ${0} 項變更?"
+    ,"Roll back ${0} change(s) from this round?": "確認回退本輪的 ${0} 項變更？"
     ,"Rolled back ${0} change(s).": "已回退 ${0} 項變更。"
-    ,"Batch rollback finished with ${0} failure(s).": "批次回退完成,${0} 項失敗。"
-    ,"(untitled entry)": "(無標題條目)"
+    ,"Batch rollback finished with ${0} failure(s).": "批次回退完成，${0} 項失敗。"
+    ,"(untitled entry)": "（無標題條目）"
     ,"${0} entries": "${0} 條"
     ,"${0} pending": "${0} 項待批准"
     ,"${0} draft": "${0} 項草稿"
     ,"Error: ${0}": "錯誤：${0}"
     ,"Auto-continue": "自動續輪"
-    ,"AI read the indicated data and is waiting to act on the result next round.": "AI 讀取了相關資料,等待下一輪根據結果調整。"
+    ,"AI read the indicated data and is waiting to act on the result next round.": "AI 讀取了相關資料，等待下一輪根據結果調整。"
     ,"Just imported this card — review the baseline and suggest tweaks.": "剛匯入這張卡——回顧基礎設定並提出調整建議。"
 
     ,"Continue iteration": "繼續迭代"
@@ -5461,6 +5661,10 @@
     ,"Upsert preset": "設定預設"
     ,"Remove preset": "移除預設"
     ,"Simulate orchestration": "模擬編排"
+    ,"Set lorebook book filter": "設定世界書書名過濾"
+    ,"Set lorebook entry filter": "設定世界書條目過濾"
+    ,"Clear lorebook book filter": "清除世界書書名過濾"
+    ,"Clear lorebook entry filter": "清除世界書條目過濾"
 
     ,"List world books": "列出世界書"
     ,"List lorebook entries": "列出世界書條目"
@@ -5502,6 +5706,7 @@
 
     ,"(no effective change)": "（無實際變更）"
     ,"Clear all session history?": "清空所有會話歷史？"
+    ,"Save failed — close anyway and lose this turn?": "儲存失敗——仍要關閉並捨棄本輪內容嗎？"
 
     ,"Apply ${0} to \"${1}\"": "將 ${0} 套用到「${1}」"
     ,"Apply ${0} changes (${1})": "套用 ${0} 項變更（${1}）"
@@ -5541,4 +5746,386 @@
     ,"(unnamed character)": "（未命名角色）"
     ,"All card fields empty.": "角色卡所有欄位均為空。"
     ,"Alternate greetings": "備用問候語"
+    ,"What preset should I use for the Agent?": "Agent 這裡該掛什麼樣的提示詞預設？"
+    ,"What preset should I use here?": "這裡該掛什麼樣的提示詞預設？"
+    ,"This selector is for the preset the plugin uses to do its own work — editing configs, editing schemas, extracting facts, building recall queries, etc. It is NOT for drafting RP content.": "這一欄選的是外掛自己幹活時用的預設——改設定、改 Schema、抽取事實、建構召回查詢等等，不是用來產出 RP 正文的。"
+    ,"A clean preset works best here: one that contains only jailbreak / general unblock prompts, with no RP style instructions, character voice, or narrative format requirements.": "這裡最適合掛一份乾淨預設：只保留越獄/通用破限提示詞，不含 RP 文風指令、角色語態、敘事格式要求。"
+    ,"Why? RP presets often force an output format (mandatory schema blocks, forced thinking chains) that conflicts with the structured tool calls these plugins use. Style instructions can also leak into config edits and produce odd results.": "原因：日常 RP 預設常常會強制輸出格式（強制 schema 區塊、強制思維鏈），與這些外掛用的結構化 tool call 互相打架；文風指令也容易滲進設定改寫裡，結果稀奇古怪。"
+    ,"Two ways to get a clean preset:": "兩種拿到乾淨預設的方式："
+    ,"Click \"Import plugin-only preset\" below — imports a pre-built clean preset bundled with Luker, then selects it here.": "點下面的「匯入 plugin-only 預設」——一鍵匯入 Luker 內建的現成乾淨預設，並自動選中。"
+    ,"Open the Completion Preset Assistant and start a new session in \"Jailbreak-only\" mode — it will derive a clean version from your existing RP preset. Your original preset stays untouched.": "打開「聊天補全預設助手」，新開一個「僅保留破限」模式的會話——它會從你現有的 RP 預設派生一份乾淨版本，原預設保持不動。"
+    ,"This selector is for the preset an Agent uses to draft content. Unlike iteration-AI presets, the Agent SHOULD use your RP-style instructions — jailbreak, NSFW guidance, style/voice rules, anti-cliché instructions, etc.": "這一欄選的是 Agent 起草正文時用的預設。和外掛迭代 AI 不一樣，Agent 這裡需要你的 RP 類指令——越獄、NSFW 指導、文風/語態規則、反八股指令等等。"
+    ,"But a raw daily RP preset is also not the right fit: instructions that force an output schema or a fixed thinking-chain format will block the agent's tool calls, and character/world-info that the agent framework already injects will get duplicated.": "但是直接掛日常 RP 預設也不合適：強制輸出 schema、固定思維鏈格式之類的指令會頂壞 Agent 的 tool call；角色卡描述、世界書等占位符在 Agent 框架裡已經會被注入一次，原樣保留會被重複注入。"
+    ,"Recommended: derive an Agent-friendly preset from your RP preset. Open the Completion Preset Assistant, start a new session in \"Adapt for orchestrator\" mode, and ask it to convert. It will keep your style / jailbreak / anti-cliché instructions while disabling format-forcing prompts and duplicate injections. The original preset stays untouched.": "建議：從你的 RP 預設派生一份 Agent 友善版本。打開「聊天補全預設助手」，新開一個「編排器適配」模式的會話，讓它幫你改造——它會保留文風 / 越獄 / 反八股指令，同時停用會強制格式的提示詞和重複注入。原預設保持不動。"
+    ,"For the full multi-Agent setup walkthrough, see the multi-Agent onboarding recipe in the documentation.": "完整的多 Agent 設定流程請見文件中的「多 Agent 上手指南」。"
+    ,"Preset manager unavailable.": "預設管理器不可用。"
+    ,"Failed to save the \"{name}\" preset.": "儲存「{name}」預設失敗。"
+    ,"A preset named \"{name}\" already exists. Overwrite it with the bundled version, or keep your existing copy and just select it?": "已存在名為「{name}」的預設。要用 Luker 內建版本覆蓋，還是保留你現有的版本並直接選中？"
+    ,"Overwrite with bundled version": "用內建版本覆蓋"
+    ,"Keep existing": "保留現有"
+    ,"Overwrote preset: {name}": "已覆蓋預設：{name}"
+    ,"Selecting your existing \"{name}\" preset.": "已為你選中現有的「{name}」預設。"
+    ,"Import plugin-only preset": "匯入 plugin-only 預設"
+    ,"Failed to download the \"{name}\" preset.": "下載「{name}」預設失敗。"
+    ,"Imported preset: {name}": "已匯入預設：{name}"
+    ,"This selector is for the preset a Director-mode Agent uses (main agent or a sub-agent). Director already injects the full RP context (character card, persona, world info, chat history) inside a <story_context> envelope before the agent runs — so the agent's own preset does NOT need any character / world / persona placeholders. Adding them would only re-inject the same content twice and burn tokens.": "這一欄選的是 Director 模式 Agent（主 Agent 或 sub-agent）用的預設。Director 在 Agent 執行前已經把完整 RP 上下文（角色卡、persona、世界書、聊天記錄）整段塞進 <story_context> 信封裡——所以 Agent 自己這份預設不需要任何角色卡/世界書/persona 占位符，加了只會把同樣的內容重複注入一次，白燒 token。"
+    ,"What this slot SHOULD carry: jailbreak / content-permission instructions that wrap the <story_context> block, plus the chatHistory marker so the envelope lands in the right place. Style / voice / anti-cliché rules normally belong in the agent's system prompt, not here.": "這一欄該裝的是什麼：包在 <story_context> 區塊外面的越獄/內容許可指令，加上 chatHistory 占位符讓信封落到合適的位置。文風/語態/反八股規則正常應該寫在 Agent 的系統提示詞裡，不屬於這裡。"
+    ,"Two ways to get a Director-friendly preset:": "兩種拿到 Director 友善預設的方式："
+    ,"Click \"Import agent-director preset\" below — imports a minimal Luker-bundled preset (marker-free, permission text only) and selects it here. Good as a quick start.": "點下面的「匯入 agent-director 預設」——一鍵匯入 Luker 內建的極簡預設（不含占位符，只保留許可文字），並自動選中。適合快速起步。"
+    ,"Open the Completion Preset Assistant and start a new session in \"Adapt for orchestrator\" mode — it will derive a Director-ready version from your existing RP preset, keeping your jailbreak / style / anti-cliché instructions while stripping format-forcing prompts and duplicate injections. Your original preset stays untouched.": "打開「聊天補全預設助手」，新開一個「編排器適配」模式的會話——它會從你現有的 RP 預設派生一份適配 Director 的版本，保留越獄/文風/反八股指令，同時剝掉強制格式的提示詞和重複注入。原預設保持不動。"
+    ,"Import agent-director preset": "匯入 agent-director 預設"
+    ,"This selector is for the preset a non-Director Agent uses (Single / Spec / Agenda planner / Loop). Unlike Director, these modes do NOT inject the RP context for the agent — so the agent's preset is the only path through which character card, persona, and world info reach the model. Markers (charDescription / personaDescription / worldInfoBefore / worldInfoAfter / chatHistory) must stay enabled, and the RP material should be visibly separated from the runtime task instructions so the agent does not mistake them for narrative continuation.": "這一欄選的是非 Director 模式 Agent（Single / Spec / Agenda planner / Loop）用的預設。和 Director 不同，這些模式不會主動給 Agent 注入 RP 上下文——所以 Agent 這份預設是角色卡、persona、世界書到達模型的唯一通道。占位符（charDescription / personaDescription / worldInfoBefore / worldInfoAfter / chatHistory）必須保持啟用；RP 素材要和執行時下發的任務指令明確隔開，免得 Agent 把它讀成敘事延續。"
+    ,"This is the same shape iteration-AI plugins (CPA iter / Memory Graph / CardApp Studio iter) need, just placed in an Agent slot. The bundled preset offered below is identical in structure to the iter-AI plugin-only preset.": "這和外掛迭代 AI（預設助手迭代、記憶圖、卡片應用工作台迭代等）需要的形態是一樣的，只是裝在 Agent 的槽位裡。下面提供的內建預設結構上和外掛迭代 AI 用的 plugin-only 預設一致。"
+    ,"Two ways to get a non-Director-friendly preset:": "兩種拿到非 Director 友善預設的方式："
+    ,"Click \"Import agent-non-director preset\" below — imports a Luker-bundled preset (markers enabled, story / user-request envelopes wrap the context) and selects it here. Good as a quick start.": "點下面的「匯入 agent-non-director 預設」——一鍵匯入 Luker 內建的預設（占位符啟用，story / user-request 信封把上下文包好），並自動選中。適合快速起步。"
+    ,"Open the Completion Preset Assistant and start a new session in \"Adapt for orchestrator\" mode — it will derive a version from your existing RP preset that preserves your jailbreak / style / anti-cliché instructions while stripping format-forcing prompts. Your original preset stays untouched.": "打開「聊天補全預設助手」，新開一個「編排器適配」模式的會話——它會從你現有的 RP 預設派生一份版本，保留越獄/文風/反八股指令，同時剝掉強制格式的提示詞。原預設保持不動。"
+    ,"Import agent-non-director preset": "匯入 agent-non-director 預設"
+
+    ,"Update skill file": "更新 skill 檔案"
+    ,"Update skill frontmatter": "更新 skill metadata"
+    ,"Create skill": "建立 skill"
+    ,"Rename skill": "重新命名 skill"
+    ,"Move skill scope": "遷移 skill 作用域"
+    ,"Delete skill": "刪除 skill"
+    ,"Name": "名稱"
+    ,"Scope": "作用域"
+    ,"global": "全域"
+    ,"preset:${0}": "預設：${0}"
+    ,"character:${0}": "角色：${0}"
+    ,"(unknown scope)": "（未知作用域）"
+    ,"No content change": "無內容變更"
+    ,"Plus ${0} additional file(s): ${1}": "另含 ${0} 個附加檔案：${1}"
+    ,"Skill \"${0}\" (${1}) will be deleted on Apply. All files removed; this cannot be undone.": "Skill「${0}」（${1}）將在「套用」時刪除：所有檔案一併移除，且無法復原。"
+    ,"Committed ${0} skill edit(s)": "已提交 ${0} 項 skill 修改"
+    ,"Skill commit failed at ${0} (${1}): ${2}": "Skill 提交在 ${0}（${1}）處失敗：${2}"
+    ,"Skill commit halted: ${0} (${1}) failed (${2}). Remaining approved skill edits left in the pending list for retry.": "Skill 提交已中斷：${0}（${1}）失敗（${2}）。剩餘已批准的 skill 修改保留在待辦清單中，可重試。"
+
+    ,"Pending approval": "等待審批"
+    ,"Approve": "批准"
+    ,"Reject": "拒絕"
+    ,"Rollback": "回退"
+    ,"Undo reject": "撤銷拒絕"
+    ,"✓ Applied at ${0}": "✓ 已套用 ${0}"
+    ,"✗ Rejected at ${0}": "✗ 已拒絕 ${0}"
+    ,"↺ Rolled back at ${0}": "↺ 已回退 ${0}"
+    ,"⚠ External change": "⚠ 外部已變更"
+    ,"⚠ Write skipped (resource changed)": "⚠ 寫入未生效（目標已變更）"
+    ,"The resource changed externally since this proposal was captured. Approve to retry against the current state, or reject.": "自提議產生以來，該資源已被外部修改。點擊批准將基於當前狀態重新嘗試；點擊拒絕則放棄。"
+    ,"The AI called this write tool, but the target had been changed in the meantime — the write was NOT applied. The AI has been notified and can decide whether to retry.": "AI 呼叫了這個寫入工具，但目標在期間已被修改——本次寫入未生效。AI 已收到通知，可自行決定是否重試。"
+    ,"Validation errors (${0}):": "驗證錯誤（${0}）："
+    ,"Targets missing (${0}):": "目標不存在（${0}）："
+    ,"Payload rejected (${0}):": "酬載被拒（${0}）："
+    ,"State destroyed (${0}):": "狀態已銷毀（${0}）："
+    ,"Server errors (${0}):": "伺服器錯誤（${0}）："
+    ,"Network errors (${0}):": "網路錯誤（${0}）："
+    ,"Persistence errors (${0}):": "持久化錯誤（${0}）："
+    ,"Other errors (${0}):": "其他錯誤（${0}）："
+    ,"Approve all pending (${0})": "批准全部待審（${0}）"
+    ,"Reject all pending (${0})": "拒絕全部待審（${0}）"
+    ,"Rollback this turn (${0})": "回退本輪（${0}）"
+    ,"Profile change": "檔案變更"
+    ,"Preset change": "預設變更"
+    ,"Schema change": "Schema 變更"
+    ,"Character edits": "角色編輯"
+    ,"Lorebook edits": "世界書編輯"
+    ,"Lorebook write": "世界書寫入"
+    ,"Lorebook ${0}": "世界書 ${0}"
+    ,"Skill change": "Skill 變更"
+    ,"Skill: ${0}": "Skill: ${0}"
+    ,"Clone preset": "複製預設"
+    ,"Will fork \"${0}\" into a new preset named \"${1}\" and switch the open session onto it.": "將以「${0}」為模板新建預設「${1}」，並把目前工作階段切換過去。"
+    ,"Will fork the current preset into a new one and switch the open session onto it.": "將以目前預設為模板新建一個預設，並把目前工作階段切換過去。"
+    ,"⚠ Cannot be auto-rolled back — the cloned preset stays on disk even after this card is undone.": "⚠ 無法自動回退——即使撤銷此條目，已生成的預設也仍會保留在磁碟上。"
+    ,"Storage Backend": "儲存後端"
+    ,"Current Mode:": "目前模式："
+    ,"Read-Only:": "唯讀："
+    ,"Last Migration:": "上次遷移："
+    ,"Switch Backend": "切換後端"
+    ,"Target:": "目標："
+    ,"Filesystem": "檔案系統"
+    ,"SQLite": "SQLite"
+    ,"MySQL": "MySQL"
+    ,"PostgreSQL": "PostgreSQL"
+    ,"MySQL connection": "MySQL 連線"
+    ,"PostgreSQL connection": "PostgreSQL 連線"
+    ,"URL:": "連線字串："
+    ,"Pool size:": "連線池大小："
+    ,"mysql://user:pass@host:3306/luker": "mysql://user:pass@host:3306/luker"
+    ,"postgresql://user:pass@host:5432/luker": "postgresql://user:pass@host:5432/luker"
+    ,"storageBackendDbConfigHint": "若連線字串留空，將直接使用 config.yaml 中已設定的 storage.mysql.url／storage.postgres.url。"
+    ,"storageBackendSharedDbWarning": "MySQL 與 PostgreSQL 後端會在所有使用者間共用單一資料庫綱要（以 handle 欄位區分）。切換到或離開共用後端時，另一個後端的資料會原樣保留在磁碟上但暫時不可見，直到再次切換回去。"
+    ,"Migrate Now": "立即遷移"
+    ,"storageBackendMigrationWarning": "此操作會將所有使用者資料複製到目標後端，並把執行中的伺服器切換過去。備份會永久保存在 <dataRoot>/_storage-migrations/ 目錄下，絕不會自動刪除。"
+    ,"Result": "結果"
+    ,"Loading...": "載入中……"
+    ,"yes": "是"
+    ,"no": "否"
+    ,"(none)": "（無）"
+    ,"Failed to load storage backend status.": "載入儲存後端狀態失敗。"
+    ,"A migration is currently in progress on the server. Please wait.": "伺服器上目前有遷移正在進行，請稍候。"
+    ,"Select a target backend mode.": "請選擇目標後端模式。"
+    ,"Migrate ALL user data to ${targetMode}? A backup will be saved permanently under the data-root _storage-migrations directory. This may take several minutes for large installs and the server will reject writes until it finishes.": "確認將所有使用者資料遷移到 ${targetMode} 嗎？備份會永久保存在資料根目錄下的 _storage-migrations 目錄中。大型部署可能需要數分鐘，遷移期間伺服器會拒絕寫入。"
+    ,"Migration in progress, do not refresh...": "遷移進行中，請勿重新整理……"
+    ,"Migration in progress. This may take several minutes.": "遷移進行中。可能需要數分鐘。"
+    ,"Migration complete.": "遷移完成。"
+    ,"Migration failed for one or more users. Source backend retained.": "一個或多個使用者遷移失敗。來源後端已保留。"
+    ,"Migration failed.": "遷移失敗。"
+    ,"Could not save to config.yaml: ${configPersistError}": "寫入 config.yaml 失敗：${configPersistError}"
+    ,"Duration:": "耗時："
+    ,"Started:": "開始時間："
+    ,"last progress": "最近進度"
+    ,"Progress:": "進度："
+    ,"pending": "等待中"
+    ,"in flight": "進行中"
+    ,"starting": "啟動中"
+    ,"so far:": "目前進度："
+    ,"Prompt post-processing is set to Single user message, which collapses every turn into one message. Prompt caching cannot reuse any prefix across requests in this mode — every request is a cache write with no read. Switch to None or Merge consecutive roles for caching to take effect.": "「提示詞後處理」目前為「單一使用者訊息」，此模式會把所有輪次塞進同一則訊息。在此模式下提示詞快取無法跨請求重用任何前綴，每次請求都只寫不讀。請切換為「無」或「合併連續角色」以使快取生效。"
+    ,"Prompt post-processing is set to Strict or Semi-strict, which folds every system message after the first into a user turn. Prompt caching still works on the first user message's tail, but the dedicated system-prompt cache breakpoint is unavailable. None or Merge consecutive roles gives the best cache coverage.": "「提示詞後處理」目前為「嚴格」或「半嚴格」，此模式會把首則之後的所有系統訊息併入使用者輪次。提示詞快取仍能命中首則使用者訊息的尾部，但無法單獨快取系統提示。改用「無」或「合併連續角色」可獲得最佳快取覆蓋。"
+    ,"sync.category.characters": "角色卡"
+    ,"sync.category.characters.desc": "角色卡 PNG 檔案，每個角色一份獨立檔案。"
+    ,"sync.category.chats": "聊天與群組"
+    ,"sync.category.chats.desc": "單人聊天、群組聊天與群組中繼資料。"
+    ,"sync.category.worlds": "世界書（Lorebook）"
+    ,"sync.category.worlds.desc": "世界書 JSON 檔案。"
+    ,"sync.category.card-apps": "卡片應用"
+    ,"sync.category.card-apps.desc": "每個角色的 CardApp 工作目錄檔案，不含其內部 .git 歷史記錄。"
+    ,"sync.category.skills": "技能（Skills）"
+    ,"sync.category.skills.desc": "已安裝的技能知識包。"
+    ,"sync.category.openai-presets": "OpenAI 預設"
+    ,"sync.category.openai-presets.desc": "對話補全預設檔案，每個預設一份。"
+    ,"sync.category.novelai-presets": "NovelAI 預設"
+    ,"sync.category.novelai-presets.desc": "NovelAI 預設檔案。"
+    ,"sync.category.koboldai-presets": "KoboldAI 預設"
+    ,"sync.category.koboldai-presets.desc": "KoboldAI 預設檔案。"
+    ,"sync.category.textgen-presets": "文本補全預設"
+    ,"sync.category.textgen-presets.desc": "TextGen WebUI 及通用文本補全預設檔案。"
+    ,"sync.category.instruct": "指令範本"
+    ,"sync.category.instruct.desc": "指令格式範本。"
+    ,"sync.category.context": "上下文範本"
+    ,"sync.category.context.desc": "上下文格式化範本。"
+    ,"sync.category.sysprompt": "系統提示詞"
+    ,"sync.category.sysprompt.desc": "系統提示詞範本。"
+    ,"sync.category.reasoning": "推理範本"
+    ,"sync.category.reasoning.desc": "推理格式範本。"
+    ,"sync.category.themes": "主題"
+    ,"sync.category.themes.desc": "介面主題檔案。"
+    ,"sync.category.movingUI": "可移動介面佈局"
+    ,"sync.category.movingUI.desc": "已儲存的可移動面板佈局。"
+    ,"sync.category.quickreplies": "快速回覆"
+    ,"sync.category.quickreplies.desc": "快速回覆集。"
+    ,"sync.category.assets": "素材"
+    ,"sync.category.assets.desc": "素材資料夾（音效、背景音樂等）。"
+    ,"sync.category.backgrounds": "背景"
+    ,"sync.category.backgrounds.desc": "背景圖片檔案。"
+    ,"sync.category.avatars": "使用者設定頭像"
+    ,"sync.category.avatars.desc": "使用者設定頭像圖片檔案。"
+    ,"sync.category.user-files": "使用者上傳檔案"
+    ,"sync.category.user-files.desc": "在聊天或腳本中上傳的檔案。"
+    ,"sync.category.comfy-workflows": "ComfyUI 工作流程"
+    ,"sync.category.comfy-workflows.desc": "已儲存的 ComfyUI 節點工作流程 JSON 檔案，體積通常很小。"
+    ,"sync.category.user-images": "使用者圖片"
+    ,"sync.category.user-images.desc": "透過 user/images 目錄管理的圖片庫。"
+    ,"sync.category.image-metadata": "圖片中繼資料索引"
+    ,"sync.category.image-metadata.desc": "image-metadata.json，需與使用者圖片一起同步。"
+    ,"sync.category.vectors": "向量快取"
+    ,"sync.category.vectors.desc": "向量嵌入快取。兩端共用同一份向量，避免重複消耗 API 配額。"
+    ,"sync.category.stats": "角色統計"
+    ,"sync.category.stats.desc": "stats.json，由聊天記錄派生；衝突時可在本機重新計算。"
+    ,"sync.category.settings": "設定"
+    ,"sync.category.settings.desc": "settings.json，完整的 Luker 設定。"
+    ,"sync.category.secrets": "API 金鑰與憑證"
+    ,"sync.category.secrets.desc": "secrets.json，API 金鑰、權杖與密碼。"
+    ,"sync.category.extensions": "擴充功能"
+    ,"sync.category.extensions.desc": "使用者層級擴充檔案，預設關閉。"
+    ,"sync.warning.settings_single_file_conflict": "單一大檔，衝突時只能按整檔二選一。"
+    ,"sync.warning.secrets_plaintext_transport": "包含 API 金鑰；除非傳輸已加密，否則將以明文方式透過區域網路傳送。"
+    ,"sync.warning.extensions_version_drift": "第三方擴充功能可能存在本機未完成的改動或版本不相容的程式碼。"
+    ,"LAN Sync": "區域網路同步"
+    ,"Open LAN Sync": "開啟區域網路同步"
+    ,"Recommended for two devices in regular use. Repeated, two-way, incremental — only changed data crosses the wire.": "推薦兩台經常使用的裝置使用。重複、雙向、增量——只有變更的資料會透過網路傳輸。"
+    ,"One-shot full-data transfer for moving to a brand-new device. For ongoing two-way sync use LAN Sync above.": "一次性全量資料傳輸，適用於遷移到全新裝置。如需持續雙向同步，請使用上方的區域網路同步。"
+    ,"Sync two Luker devices on the same network. Only changed data crosses the wire; full re-uploads aren't needed.": "同步同一網路下的兩台 Luker 裝置。只有變更的資料會透過網路傳輸，無需重新上傳全量資料。"
+    ,"My devices": "我的裝置"
+    ,"Pair new device": "配對新裝置"
+    ,"Pair with existing device": "與已有裝置配對"
+    ,"Paired devices": "已配對的裝置"
+    ,"No paired devices yet. Use the tabs above to pair this device with another.": "尚未配對任何裝置。請使用上方的標籤頁將此裝置與另一台配對。"
+    ,"Generate a one-time pairing link to share with another device on the same network. The other device pastes the URL into its own Pair with existing device tab.": "產生一次性的配對連結，分享給同一網路下的另一台裝置。另一台裝置將連結貼到其「與已有裝置配對」標籤頁即可。"
+    ,"Label for the OTHER device (shown in your devices list)": "另一台裝置的標籤（顯示在你的裝置清單中）"
+    ,"e.g. Phone, Laptop, Office desktop": "例如：手機、筆電、辦公桌機"
+    ,"Categories to sync:": "要同步的類別："
+    ,"Generate pairing link": "產生配對連結"
+    ,"Share this with the other device": "將此分享給另一台裝置"
+    ,"Copy the link and paste it into the OTHER device's Pair with existing device tab.": "複製此連結，貼到另一台裝置的「與已有裝置配對」標籤頁。"
+    ,"Pairing link": "配對連結"
+    ,"Copy link": "複製連結"
+    ,"Generate another": "重新產生"
+    ,"The other device must enter THIS device's credentials when pairing if you have basic auth enabled. They are sent over LAN only, never stored.": "如果你啟用了基本驗證，另一台裝置在配對時需要輸入此裝置的憑證。憑證僅透過區域網路傳送，不會被儲存。"
+    ,"Paste the pairing link from the other device, or fill in the fields manually.": "貼上另一台裝置的配對連結，或手動填寫各項欄位。"
+    ,"Special characters in your handle are normalized to underscores for pairing. Both devices must use the same handle.": "使用者名稱中的特殊字元在配對時會被正規化為底線。兩台裝置必須使用相同的使用者名稱。"
+    ,"This pairing link is for ${0}, but you're logged in as ${1}. Pair from the matching account, or use the same handle on both devices.": "此配對連結面向 ${0}，但您目前登入為 ${1}。請使用相符的帳戶配對，或在兩台裝置上使用同一使用者名稱。"
+    ,"Paste pairing link here": "在此貼上配對連結"
+    ,"Other device base URL": "另一台裝置的基礎 URL"
+    ,"Peer identifier from the other device": "另一台裝置給出的識別碼"
+    ,"Label for the other device": "另一台裝置的標籤"
+    ,"e.g. Phone": "例如：手機"
+    ,"Peer ID": "對端 ID"
+    ,"If the other device has basic authentication enabled, enter the credentials it expects. Otherwise leave blank.": "如果另一台裝置啟用了基本驗證，請輸入它要求的憑證。否則留空即可。"
+    ,"Basic auth username (optional)": "基本驗證使用者名稱（選填）"
+    ,"Basic auth password (optional)": "基本驗證密碼（選填）"
+    ,"Pair and sync": "配對並同步"
+    ,"Resolve conflicts": "解決衝突"
+    ,"The same file was edited on both devices. Pick which version to keep for each file. There's no line-by-line merge.": "同一檔案在兩台裝置上都被修改了。請為每個檔案選擇要保留的版本，不支援按行合併。"
+    ,"Apply resolutions": "套用解決方案"
+    ,"Type: ${conflict.kind}": "類型：${conflict.kind}"
+    ,"Local: deleted": "本機：已刪除"
+    ,"Local version": "本機版本"
+    ,"Remote: deleted": "遠端：已刪除"
+    ,"Remote version": "遠端版本"
+    ,"Sync now": "立即同步"
+    ,"Undo last sync": "撤銷上次同步"
+    ,"Forget": "忘記"
+    ,"Last sync: ${formatRelativeTime(peer.lastSyncAt)}": "上次同步：${formatRelativeTime(peer.lastSyncAt)}"
+    ,"Never": "從未"
+    ,"just now": "剛剛"
+    ,"${minutes} min ago": "${minutes} 分鐘前"
+    ,"${hours} hr ago": "${hours} 小時前"
+    ,"${days} day(s) ago": "${days} 天前"
+    ,"Syncing with ${payload.label || payload.remotePeerId}…": "正在與 ${payload.label || payload.remotePeerId} 同步……"
+    ,"Syncing with ${peer.label || peerId}…": "正在與 ${peer.label || peerId} 同步……"
+    ,"Synced with ${payload.label || payload.remotePeerId}.": "已與 ${payload.label || payload.remotePeerId} 同步。"
+    ,"Synced with ${peer.label || peerId}.": "已與 ${peer.label || peerId} 同步。"
+    ,"Sync complete.": "同步完成。"
+    ,"Applying resolutions…": "正在套用解決方案……"
+    ,"Authentication to the other device failed. Check your credentials.": "向另一台裝置驗證失敗。請檢查憑證。"
+    ,"Could not reach the other device. Check the base URL and that the device is online.": "無法連線到另一台裝置。請檢查基礎 URL 與裝置是否在線。"
+    ,"Could not reach the other device.": "無法連線到另一台裝置。"
+    ,"Peer state changed during sync. Retrying once…": "同步過程中對端狀態發生變化。即將重試一次……"
+    ,"${body.conflicts.length} file(s) conflict. Pick a version for each below.": "有 ${body.conflicts.length} 個檔案存在衝突。請在下方為每個檔案選擇版本。"
+    ,"Conflict resolution canceled. Re-run sync when you're ready.": "已取消衝突解決。準備好後再重新同步。"
+    ,"This peer was paired in an older version. Click Forget and pair again to record the base URL.": "此對端在舊版本中完成配對。請點擊「忘記」後重新配對以記錄基礎 URL。"
+    ,"Authentication to the other device failed. Forget and re-pair if its credentials changed.": "向另一台裝置驗證失敗。如果其憑證已變更，請忘記並重新配對。"
+    ,"Enter the other device's base URL (e.g. http://192.168.1.42:8000)": "請輸入另一台裝置的基礎 URL（例如 http://192.168.1.42:8000）"
+    ,"Peer's basic auth username (leave blank if disabled)": "對端的基本驗證使用者名稱（未啟用則留空）"
+    ,"Peer's basic auth password": "對端的基本驗證密碼"
+    ,"Continue": "繼續"
+    ,"Cancel": "取消"
+    ,"Undo the last sync with ${peer.label || peerId}? This rewinds THIS device only; the other device is unaffected.": "確定撤銷與 ${peer.label || peerId} 的上次同步嗎？這只會回退本裝置，另一台裝置不受影響。"
+    ,"Undo": "撤銷"
+    ,"Undo complete.": "撤銷完成。"
+    ,"Reverted to the state before the last sync with ${peer.label || peerId}.": "已回退到與 ${peer.label || peerId} 上次同步之前的狀態。"
+    ,"Undo failed": "撤銷失敗"
+    ,"Nothing to undo — no prior sync recorded.": "無可撤銷項——未記錄任何先前同步。"
+    ,"Forget ${peer.label || peerId}? Both the registry entry and the on-disk shadow repo will be deleted. The other device is unaffected.": "確定忘記 ${peer.label || peerId} 嗎？註冊表條目和磁碟上的影子倉庫都將被刪除。另一台裝置不受影響。"
+    ,"Forgotten.": "已忘記。"
+    ,"Forget failed": "忘記失敗"
+    ,"Clear credentials": "清除憑證"
+    ,"Credentials cleared.": "憑證已清除。"
+    ,"Credentials saved for this peer. Use 'Clear credentials' on the peer card to remove them.": "已為此對端儲存憑證。可在對端卡片上點擊「清除憑證」移除。"
+    ,"Failed to clear credentials for ${peer.label || peerId}.": "清除 ${peer.label || peerId} 的憑證失敗。"
+    ,"Failed to generate pairing link": "產生配對連結失敗"
+    ,"Pairing link copied.": "配對連結已複製。"
+    ,"Copy from the field above.": "請從上方欄位中複製。"
+    ,"Enter a label for the other device first.": "請先為另一台裝置輸入標籤。"
+    ,"Select at least one category to sync.": "請至少選擇一個要同步的類別。"
+    ,"Paste the pairing link or fill in the base URL and peer ID.": "請貼上配對連結，或填寫基礎 URL 與對端 ID。"
+    ,"Failed to open LAN Sync": "開啟區域網路同步失敗"
+    ,"LAN Sync is unavailable. The server reported: ${availability.reason || 'unknown reason'}.": "區域網路同步不可用。伺服器回報：${availability.reason || 'unknown reason'}。"
+    ,"Cross-mode restore detected. The backup is from a different storage engine than this server.": "偵測到跨模式還原：備份來自與目前伺服器不同的儲存引擎。"
+    ,"Scratch MySQL connection URL": "暫存 MySQL 連線 URL"
+    ,"Scratch PostgreSQL connection URL": "暫存 PostgreSQL 連線 URL"
+    ,"A temporary handle is created on this DB and removed when the restore completes.": "將在該資料庫中暫時建立一個使用者代號，還原完成後自動移除。"
+    ,"A temporary handle is created on the scratch database and removed when the restore completes.": "將在暫存資料庫中暫時建立一個使用者代號，還原完成後自動移除。"
+    ,"Use Connection": "使用此連線"
+    ,"Cross-Mode Restore": "跨模式還原"
+    ,"Cross-mode restore: converting backup into current storage engine.": "跨模式還原：正在將備份轉換為目前儲存引擎的格式。"
+    ,"Restore cancelled — scratch DB connection not provided.": "已取消還原——未提供暫存資料庫連線。"
+    ,"No connection URL entered; cancel and retry.": "未填寫連線 URL，請取消後再試。"
+    ,"Export warning": "匯出提示"
+    ,"Linked world book \"${0}\" was not found. The card was exported without an embedded world book.": "找不到綁定的世界書「${0}」。匯出的角色卡未攜帶內嵌世界書。"
+    ,"Linked world book \"${0}\" could not be read. The card was exported without an embedded world book.": "無法讀取綁定的世界書「${0}」。匯出的角色卡未攜帶內嵌世界書。"
+    ,"Failed to embed world book \"${0}\". The card was exported without it.": "嵌入世界書「${0}」失敗。匯出的角色卡未攜帶它。"
+    ,"Merge chats": "合併聊天"
+    ,"Target name": "目標名稱"
+    ,"Drag to reorder": "拖動以重排序"
+    ,"+ Add chat": "+ 新增聊天"
+    ,"The new chat contains only messages. Plugin state (memory graph, orchestrator, search-tools, etc.) does not migrate and must be regenerated.": "新聊天只包含訊息本身。外掛狀態（記憶圖譜、編排器、搜尋工具等）不會遷移，需要在新聊天裡重新生成。"
+    ,"Total: ${0} messages": "總計：${0} 則訊息"
+    ,"Merge": "合併"
+    ,"Created ${0}": "已建立 ${0}"
+    ,"Request failed": "請求失敗"
+    ,"Remove": "移除"
+    ,"from": "起始"
+    ,"to": "結束"
+    ,"Use all": "全選"
+    ,"Add chat to merge": "新增聊天到合併列表"
+    ,"No other chats available to add.": "沒有其他可新增的聊天。"
+    ,"Split chat": "拆分聊天"
+    ,"Source": "來源"
+    ,"Source:": "來源："
+    ,"+ Add point": "+ 新增切點"
+    ,"Split": "拆分"
+    ,"msgs ${0}–${1}": "訊息 ${0}–${1}"
+    ,"Created ${0} new chats": "已建立 ${0} 個新聊天"
+    ,"Chat is too short to split.": "聊天太短，無法拆分。"
+    ,"Split Chat": "拆分聊天"
+    ,"Need at least 2 messages to split.": "至少需要 2 條訊息才能拆分。"
+    ,"Start time": "起始時間"
+    ,"End time": "結束時間"
+    ,"Invalid log filter": "無效的日誌篩選"
+    ,"Start time must be earlier than end time.": "起始時間必須早於結束時間。"
+    ,"Card-bound": "本卡內嵌"
+    ,"Storage Inspector": "儲存審查"
+    ,"Inspect your storage usage.": "查看你的儲存使用情況。"
+    ,"Loading…": "載入中……"
+    ,"No data in this category.": "此類別下無資料。"
+    ,"Retry": "重試"
+    ,"Worldbooks": "世界書"
+    ,"Attachments": "附件與工作流"
+    ,"Presets & Settings": "預設與設定"
+    ,"Vector Stores": "向量庫"
+    ,"Storage": "儲存"
+    ,"Chat Images": "聊天圖片"
+    ,"Persona Avatars": "使用者頭像"
+    ,"ComfyUI Workflows": "ComfyUI 工作流"
+    ,"API Presets": "API 預設"
+    ,"UI Elements": "UI 元素"
+    ,"Instruct Templates": "指令範本"
+    ,"Main Settings": "主設定"
+    ,"Chat Metadata": "聊天元資料"
+    ,"Contains API keys · not inspectable": "含 API 金鑰，不可檢視內容"
+    ,"Sprites": "表情圖"
+    ,"Walk exceeded time limit; refresh to retry.": "目錄遍歷逾時，請重新整理重試。"
+    ,"Storage · All Users": "儲存 · 全平台彙總"
+    ,"Storage Management": "儲存管理"
+    ,"View:": "檢視："
+    ,"Search users...": "搜尋使用者……"
+    ,"* All Users *": "* 全平台彙總 *"
+    ,"(admin)": "（管理員）"
+    ,"(disabled)": "（已停用）"
+    ,"Failed to load users.": "載入使用者清單失敗。"
+    ,"Browser Storage": "瀏覽器儲存"
+    ,"Inspect this browser's storage.": "查看目前瀏覽器的儲存使用情況。"
+    ,"localStorage": "localStorage"
+    ,"sessionStorage": "sessionStorage"
+    ,"IndexedDB": "IndexedDB"
+    ,"Cache Storage": "Cache Storage"
+    ,"Browser did not report a quota.": "瀏覽器未上報配額。"
+    ,"Delete %s?": "刪除 %s？"
+    ,"This will permanently remove %s from your browser. This action cannot be undone.": "此操作將從瀏覽器中永久刪除 %s，且無法復原。"
+    ,"Deleted": "已刪除"
+    ,"Failed to delete: %s": "刪除失敗：%s"
+    ,"stores": "儲存"
+    ,"records": "條"
+    ,"requests": "請求"
+    ,"Refusing to save: chat is not fully loaded. Reload the page to prevent data loss.": "拒絕儲存：聊天尚未完全載入。請重新載入頁面以防止資料遺失。"
+    ,"Chat save aborted": "聊天儲存已中止"
+    ,"Cache stable chat history": "快取穩定的聊天歷史"
+    ,"Keep recent turns uncached": "不快取最近幾輪"
+    ,"The current input is also kept uncached. Reuses a fixed history prefix for up to five minutes, then advances it. Changed history or summaries rebuild the prefix. Cache hits and savings depend on the provider.": "目前輸入也不快取。固定重用一段歷史前綴，最多五分鐘後向後推進；歷史或摘要變更時重建前綴。實際命中與節省取決於提供商。"
+    ,"Uncached turns must be a positive integer.": "不快取的輪數必須為正整數。"
+    ,"OpenRouter Gemini history cache toggle state": "OpenRouter Gemini 歷史快取開關狀態"
+    ,"Sets OpenRouter Gemini stable history caching on/off. Gets current value if no argument is provided.": "設定 OpenRouter Gemini 穩定歷史快取的開啟/關閉。如未提供參數，則取得目前值。"
+    ,"Number of recent turns excluded from Gemini history caching": "Gemini 歷史快取不涵蓋的最近回合數"
+    ,"Keeps this many completed turns plus the current input outside the cache. Default: 2.": "將最近這麼多完整回合連同目前輸入留在快取之外。預設：2。"
 }

@@ -7,25 +7,25 @@
 **编排器自带一套能跑的默认 Spec 工作流——你不用先设计什么，启用就能用。** 后面想换玩法、想自己改，各执行模式都有独立编辑器。
 
 ::: info 它什么时候触发？
-编排器在五种生成类型上触发：`normal`（普通生成）、`continue`（继续）、`regenerate`（重新生成）、`swipe`（滑动切换）和 `impersonate`（扮演）。它在世界书解析**之后**、主模型回复**之前**运行。运行轨迹只保存在内存中，切换聊天时会清空。
+编排器在五种生成类型上触发：`normal`（普通生成）、`continue`（继续）、`regenerate`（重新生成）、`swipe`（滑动切换）和 `impersonate`（扮演）。它在世界书解析**之后**、主模型回复**之前**运行。运行面板只保存在内存中，切换聊天时会清空。
 :::
 
 ## 5 分钟跑起来（用默认编排）
 
 不用先选模式、不用先写工作流——默认 Spec 已经能跑。下面这一节带你把它启动起来，看清楚它到底替你干了什么。
 
-### Step 0 — 你需要先有什么
+### Step 0 — 你需要先有什么 {#step-0}
 
 - 你的主对话已经能正常用 Chat Completion API 出回复
 - 当前对话至少有 3 轮以上聊天记录（没有内容，工作流没什么可规划的）
 
-### Step 1 — 启用编排器
+### Step 1 — 启用编排器 {#step-1}
 
 打开顶栏的扩展抽屉，找到 **多智能体编排** 那一节。把 **启用** 开关打开。
 
 ![编排器开关与预设](/images/orchestrator/orch-toggle.png)
 
-### Step 2 — 给各 Agent 选模型
+### Step 2 — 给各 Agent 选模型 {#step-2}
 
 在同一面板里继续往下看，找到 **LLM 节点 API 预设** 和 **AI 生成 API 预设**。这两个字段告诉编排器各 Agent 用哪个 API、哪个 Chat Completion 预设。
 
@@ -33,27 +33,36 @@
 编排器一次跑会调 5–10 次 LLM（每个节点一次）。如果主对话用的是 Claude Opus 这种贵的，这里挑一个便宜模型——Haiku、Gemini Flash 之类——能省 70% 以上成本。如果需要更高质量，可以给不同节点配不同模型（每个节点都能单独覆写 API/预设）。
 :::
 
-### Step 3 — 直接发一条消息
+### Step 3 — 直接发一条消息 {#step-3}
 
 回主对话发条消息——不用动其他设置。主模型回复之前，默认 Spec 工作流会自动在后台跑一遍。第一次跑会比平时慢一点（顺序调 5–10 个 Agent），后续就习惯了。
 
-### Step 4 — 看它替你干了什么
+### Step 4 — 看它替你干了什么 {#step-4}
 
-回复出来后，在编排器面板里点 **查看运行态轨迹**。
+运行一开始，**运行面板**就会从聊天区右侧滑入（窄屏上从底部升起）。它是实时的：每一轮都是一张可折叠的卡片，展开后就能看到模型当时怎么想、调用了哪些工具、工具返回了什么。
 
-![运行态轨迹总览](/images/orchestrator/orch-runtime-trace.png)
+![编排器开始运行时的面板](/_screenshots/run-panel/01-panel-initial.png)
 
-每个节点卡显示它产出了什么。第一阶段的 distiller 把最近聊天提炼成一段紧凑的状态：
+模型流式输出时，面板在原地实时更新——不闪屏、也不会打乱聊天区：
 
-![Distiller 节点详情](/images/orchestrator/orch-runtime-trace-distiller.png)
+![流式过程：思考、文本与工具分节实时填充](/_screenshots/run-panel/02-panel-streaming.png)
 
-**这段文字 *不是* 注入主模型的内容。** 它是给下一阶段当输入用的。真正变成「作业说明」注入主模型的，是**最后一阶段**节点的输出：
+展开任意工具调用，能看到它的入参和返回：
 
-![最后阶段输出](/images/orchestrator/orch-runtime-trace-laststage.png)
+![工具调用展开——参数与结果](/_screenshots/run-panel/03-panel-tool-expanded.png)
 
-最后一阶段的输出——只有最后一阶段——会被打包成一段文字，插到主模型的上下文里。前面所有阶段都是为它做准备。
+窄屏下面板变成底部抽屉，可以上拉展开或下滑关闭：
 
-这就是「AI 想清楚再回复」的物理含义。如果回复不对，你可以打开轨迹看清楚是哪一步出了问题。
+![窄屏下的运行面板（抽屉布局）](/_screenshots/run-panel/05-panel-drawer.png)
+
+面板只活在内存里。切换聊天或刷新页面会清空；聊天记录里只留最终回复，且逐字保留——不会被过程信息撑大。你还能：
+
+- 运行中**停止**
+- **复制**任意分节的原始内容
+- 把整次运行**导出**为 JSON（便于分享或回报问题）
+- 一键**全部收起**所有卡片
+
+这就是「AI 在回复前先思考」的物理含义。如果回复不理想，打开面板就能找到哪一步出了问题。
 
 到这里你已经在用编排器了。下面三件事按需选：
 
@@ -67,17 +76,22 @@
 
 ## 选你的执行模式
 
-| 模式 | 是什么 | 何时用 | 详细文档 |
-|---|---|---|---|
-| **Spec**（默认） | 固定的 Stage → Node DAG | 默认。你要一个可预期的管道 | [Spec 模式](/zh-CN/features/orchestrator/spec) |
-| **单 Agent** | 只有一个节点的 Spec | 便宜快。不需要多 Agent 协作 | [单 Agent 模式](/zh-CN/features/orchestrator/single) |
-| **Agenda** | 一个 Planner Agent 通过工具调用动态调度其他 Agent | 流程要动态决定运行什么，像 Agent loop | [Agenda 模式](/zh-CN/features/orchestrator/agenda) |
-| **Loop** | 单 Agent 在同一会话里循环调工具，自己决定何时 `finalize` | 速度与效果之间想要平衡；探索性研究、动态决策 | [Loop 模式](/zh-CN/features/orchestrator/loop) |
+| 模式 | 是什么 | 何时用 | Skill | 详细文档 |
+|---|---|---|---|---|
+| **Spec**（默认） | 固定的 Stage → Node DAG | 默认。你要一个可预期的管道 | 每节点注入目录；每节点 `skills.visible` 覆写 | [Spec 模式](/zh-CN/features/orchestrator/spec) |
+| **单 Agent** | 只有一个节点的 Spec | 便宜快。不需要多 Agent 协作 | 在那一个节点上注入目录 | [单 Agent 模式](/zh-CN/features/orchestrator/single) |
+| **Agenda** | 一个 Planner Agent 通过工具调用动态调度其他 Agent | 流程要动态决定运行什么，像 Agent loop | Planner + 每个被派遣 worker 上注入目录 | [Agenda 模式](/zh-CN/features/orchestrator/agenda) |
+| **Loop** | 单 Agent 在同一会话里循环调工具，自己决定何时 `finalize` | 速度与效果之间想要平衡；探索性研究、动态决策 | 在 loop agent 上注入目录 | [Loop 模式](/zh-CN/features/orchestrator/loop) |
+| **Director** | 主代理 + 子代理团队直接写正文 | 接管模式，用于高质量长篇 RP；出厂自带预绑定 24 个 Skill | 主代理 + 每次子代理派遣时注入目录 | [Director 模式](/zh-CN/features/orchestrator/director) |
 
 切换模式：扩展抽屉里 **执行模式** 下拉。Spec 与 Agenda 之间可以从编辑器里互转（尽力而为）;Loop 模式结构差异较大，没有这种互转入口。
 
 ::: tip 想定制？优先用 AI 迭代工作台
 切到任何模式后，**[AI 迭代工作台](/zh-CN/features/orchestrator/iteration-studio)** 都是优先选择。Spec / Agenda 给你 diff，Loop 直接 patch profile，流程一致。
+:::
+
+::: info Skill 这一列
+五种模式共用同一套 Skill 策略形状（模式级 `skills.visible` / `skills.deny`、每 agent 可选的 `+` 继承覆写）。完整模型见 [编排器集成](/zh-CN/features/skills/orchestrator-integration)。Director 是唯一一种开箱即用就带预绑定默认 Skill 的模式；其它模式起步是 `visible: ["*"]`（所有已安装 Skill 可见）。
 :::
 
 ## 通用配置
@@ -211,6 +225,8 @@ context.eventSource.on('luker.orchestrator.result', (evt) => {
 - [单 Agent 模式](/zh-CN/features/orchestrator/single) — 退化的 Spec，只跑一个节点
 - [Agenda 模式](/zh-CN/features/orchestrator/agenda) — Planner 动态调度
 - [Loop 模式](/zh-CN/features/orchestrator/loop) — 单 Agent 工具循环
+- [Director 模式](/zh-CN/features/orchestrator/director) — 多 agent 接管；出厂自带 24 个 Skill
+- [Skills 概览](/zh-CN/features/skills/) — 所有模式共用的知识包底层素材
 - [笔记 — 作者侧剧情线索](/zh-CN/features/orchestrator/notes) — agent-as-author 线索追踪器，作用域为当前 chat
 - [Function Call Runtime](/zh-CN/improvements/function-call-runtime) — Agenda / Loop 模式都依赖此框架
 - [角色卡编辑器](/zh-CN/features/card-editor/) — 与迭代工作台共用 diff 引擎

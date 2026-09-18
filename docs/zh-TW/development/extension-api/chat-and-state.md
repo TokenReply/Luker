@@ -18,6 +18,92 @@
 | `context.chat_metadata` | `object` | 當前聊天的中繼資料 |
 | `context.online_status` | `string` | API 連線狀態 |
 
+## 在外掛請求中讀取聊天樓層
+
+自己驅動 LLM 請求的外掛（多智能體編排、記憶圖整理、迭代重建等）需要把聊天歷史變成 prompt 訊息。不要自己遍歷 `context.chat`：
+
+- **深度很容易算錯。** 帶 `minDepth` / `maxDepth` 的正則腳本期望的深度是從可用聊天的末尾起算（跳過系統樓層）。手寫遍歷通常用陣列位置當深度——那是另一個數字。
+- **裸 `.mes` 會漏塗正則。** 主生成管線在文字進入模型前會把每個樓層都過一遍使用者的正則腳本。手寫遍歷餵給 agent 的是原始文字，而主聊天裡看到的是改寫後的文字。
+
+### readPluginFloors
+
+```ts
+context.readPluginFloors(options?: {
+  fromSeq?: number,     // 聊天位置下界（1-based，含）
+  toSeq?: number,       // 聊天位置上界（1-based，含）
+  fromDepth?: number,   // 計算深度的下界（含）
+  toDepth?: number,     // 計算深度的上界（含）
+  roles?: string[],     // 預設 ['user', 'assistant']
+}): FloorRecord[]
+```
+
+把當前聊天讀成可直接進 prompt 的樓層記錄。只遍歷 `context.chat` 一次，每個樓層都帶著真實的「距末尾深度」走一遍外掛正則通道——腳本上的 `maxDepth` 在這裡和主管線裡含義一致。
+
+過濾器決定回傳哪些記錄；回傳的每條記錄始終帶有下面表格裡的全部欄位。預設角色白名單會排除系統樓層，與主管線對它們的處理一致。傳 `roles: ['user', 'assistant', 'system']` 可以把它們加回來——這類記錄的 `depth` 為 `undefined`，因為系統樓層不在深度編號之內。
+
+| 欄位 | 型別 | 說明 |
+|------|------|------|
+| `seq` | `number` | 聊天中的位置（1-based） |
+| `sourceIndex` | `number` | `chat` 中的索引（0-based） |
+| `depth` | `number \| undefined` | 從聊天末尾起算的深度（0-based），系統樓層被跳過；系統樓層的值為 `undefined` |
+| `is_user` | `boolean` | 是否由使用者寫入 |
+| `is_system` | `boolean` | 是否為系統訊息 |
+| `mesRaw` | `string` | 原始 `.mes` 文字，未做任何處理 |
+| `mesCooked` | `string` | 經過外掛正則通道後的文字 |
+
+絕大多數場景應該用 `mesCooked`：注入定位跟隨作者身份（`is_user` → 使用者輸入規則，否則 AI 輸出規則），外掛作用域的正則腳本會在讀取時按該樓層的真實聊天深度套用。
+
+### floorRecordToTaskMessage
+
+```ts
+context.floorRecordToTaskMessage(record: FloorRecord): {
+  role: string,
+  content: string,
+  sourceFloorIndex: number,
+}
+```
+
+把記錄轉換成可傳入 [`generateTask`](/zh-TW/development/extension-api/generation) 的 task message。role 由作者標記推導（先看 `is_user` → `'user'`，再看 `is_system` → `'system'`，否則 `'assistant'`），content 取 `mesCooked`。
+
+```js
+const ctx = Luker.getContext();
+
+const taskMessages = [
+    { role: 'system', content: 'Summarize the conversation so far.' },
+    ...ctx.readPluginFloors({ roles: ['user', 'assistant', 'system'] })
+        .map(ctx.floorRecordToTaskMessage),
+];
+
+const result = await ctx.generateTask({ taskMessages });
+```
+
+### 樓層來源標記
+
+轉換後訊息上的 `sourceFloorIndex` 是一個來源標記：它告訴派發層這段文字已經由 `readPluginFloors` 塗過正則，自己的正則 pass 會跳過這條訊息，避免腳本被套用第二次。
+
+這份契約分三部分：
+
+- 讀 API 給它產出的每條訊息都蓋戳——你永遠不需要自己計算或維護這個欄位
+- 派發層識別標記，原樣放行帶戳訊息，並在任何內容發往網路之前剝掉標記
+- 外掛只負責搬運帶戳的訊息（重排、過濾、嵌進更大的 payload）；標記在常規的物件操作中自然保留
+
+因此無論陣列被派發多少次，每個樓層只會被塗一次正則。
+
+### tool 載荷豁免
+
+派發層的正則 pass 只處理 `role: 'user'` 或 `'assistant'` 且 content 為字串的訊息。工具流量（`tool_result` 等）一律不動。所以嵌進 tool JSON 裡的樓層文字保持 `readPluginFloors` 讀取時塗好的樣子——不會被二次套用，歷史經工具重放時也不會有重複塗抹的風險。
+
+回應方向同樣無需做任何事：子代理輸出經工具信封重新進入 LLM 上下文（例如父 agent 消費子代理的報告）時，核心會在送達前自動完成塗抹。外掛側程式碼永遠不需要自己套正則。
+
+### 哪些正則規則在哪條通道生效
+
+規則的生效範圍在兩條通道之間劃分得很乾淨：
+
+- `promptOnly` 規則絕不會出現在外掛請求中——它們只在主生成管線內生效
+- `pluginOnly` 規則**只**出現在外掛請求中——主管線看不到它們
+
+兩個標記都沒勾的規則對哪條通道都不生效——它改寫的是儲存的聊天歷史本身，在訊息編輯或儲存時套用。
+
 ## 訊息 API
 
 Luker 提供了統一的高層訊息操作 API。每個操作都是完整的一條龍流程：記憶體更新 + DOM 渲染 + 事件觸發 + 持久化。
@@ -124,6 +210,14 @@ getMessageCount(): number
 
 回傳當前聊天的訊息總數。
 
+### sendTextareaMessage
+
+```ts
+sendTextareaMessage(): Promise<void>
+```
+
+像「使用者在訊息文字框裡打了字然後按了傳送」一樣，程式化觸發使用者側傳送管道。會傳送文字框裡現有內容（先 `$('#send_textarea').val(...)` 餵入），然後跑標準生成流程。傳送完成時解析。
+
 ---
 
 ::: warning 已棄用的底層 API
@@ -157,10 +251,13 @@ saveChatMetadata(withMetadata?: object): Promise<boolean>
 getChatState(
   namespace: string,
   options?: { target?: ChatTarget }
-): Promise<any | null>
+): Promise<
+  | { ok: true, state: object | null }
+  | { ok: false, state: null, reason: string, hint: string }
+>
 ```
 
-讀取指定命名空間的聊天狀態。回傳 `null` 表示該命名空間無資料。
+讀取指定命名空間的聊天狀態。成功時回傳 `{ok: true, state}`，其中 `state` 是儲存的值，命名空間無資料時為 `null`。失敗時回傳 `{ok: false, state: null, reason, hint}` —— 見下方[錯誤原因](#錯誤原因)。
 
 - `namespace`：外掛的唯一識別碼，建議使用外掛名
 - `target`：可選，指定目標聊天（用於跨聊天讀取，如分支場景）
@@ -171,10 +268,13 @@ getChatState(
 getChatStateBatch(
   namespaces: string[],
   options?: { target?: ChatTarget }
-): Promise<Record<string, any>>
+): Promise<
+  | { ok: true, results: Map<string, { ok: true, state: object | null }> }
+  | { ok: false, results: Map<string, never>, reason: string, hint: string }
+>
 ```
 
-批次讀取多個命名空間的聊天狀態。回傳一個以命名空間為鍵的物件。
+批次讀取多個命名空間的聊天狀態。成功時回傳 `{ok: true, results}`，其中 `results` 是以命名空間為鍵的 `Map`，每筆條目本身是 `{ok: true, state}`，缺失的命名空間對應 `{ok: true, state: null}`。失敗（無作用聊天、傳輸錯誤、HTTP 錯誤）時回傳 `{ok: false, results: <空 Map>, reason, hint}`。
 
 ### updateChatState
 
@@ -183,10 +283,13 @@ updateChatState(
   namespace: string,
   updater: (current: any) => any,
   options?: { target?: ChatTarget }
-): Promise<{ ok: boolean }>
+): Promise<
+  | { ok: true, state: object | null, updated: boolean }
+  | { ok: false, reason: string, hint: string }
+>
 ```
 
-**推薦的讀-改-寫方式。** `updater` 函數接收當前狀態，回傳新狀態。系統會自動處理並行衝突。
+**推薦的讀-改-寫方式。** `updater` 函數接收當前狀態，回傳新狀態。系統會自動處理並行衝突（預設對 `CONFLICT` 重試一次）。成功時回傳 `{ok: true, state, updated}`，當 reducer 回傳 `null`/`undefined` 或未產生 diff 時 `updated` 為 `false`。失敗時回傳 `{ok: false, reason, hint}` —— 見下方[錯誤原因](#錯誤原因)。該函式永不拋出；reducer 內部拋出的例外會被捕獲並以 `reason: 'VALIDATION_ARGS'` 形式回報。
 
 ```js
 await context.updateChatState('my-plugin', (current = {}) => ({
@@ -202,18 +305,59 @@ await context.updateChatState('my-plugin', (current = {}) => ({
 deleteChatState(
   namespace: string,
   options?: { target?: ChatTarget }
-): Promise<{ ok: boolean }>
+): Promise<{ ok: true } | { ok: false, reason: string, hint: string }>
 ```
 
-刪除指定命名空間的聊天狀態。
+刪除指定命名空間的聊天狀態。成功時回傳 `{ok: true}`；失敗時回傳 `{ok: false, reason, hint}` —— 見下方[錯誤原因](#錯誤原因)。
 
 ### 最佳實踐
 
 - 使用 `updateChatState()` 進行讀-改-寫，而非手動鏈式呼叫 `getChatState()` + `patchChatState()`
 - 保持 payload 為可 JSON 序列化的純物件
-- 處理 `ok: false` 回傳值，保持外掛 UI 的彈性
+- 處理 `ok: false` 回傳值，保持外掛 UI 的彈性 —— 依 `reason` 分支處理，不要翻譯 `hint`（見[錯誤原因](#錯誤原因)）
 - 對於大型外掛資料，優先使用聊天狀態而非 `chat_metadata`
 - 若狀態需要隨 swipe、刪訊息、切換聊天自動跟進，請使用 [樓層狀態](#樓層狀態)，而不是在 `updateChatState` 之上自己寫對帳邏輯
+
+### 錯誤原因
+
+每次寫入失敗都會回傳 `{ok: false, reason, hint}`。`reason` 欄位是以下九個值之一：
+
+| Reason | 觸發時機 | 建議處理 |
+|---|---|---|
+| `VALIDATION_ARGS` | 參數錯誤（命名空間為空、updater 非函式、reducer 拋錯） | 修正呼叫端 —— 這是程式碼 bug |
+| `VALIDATION_TARGET` | 無作用聊天 | 靜默跳過寫入，等使用者打開聊天後再試 |
+| `VALIDATION_COMMIT` | 僅樓層狀態：override 違反單調性、提交結構非法、floor 越界 | 呼叫端的 `floor` 參數有誤，重新計算後再發 |
+| `INSTANCE_DESTROYED` | 樓層狀態實例已被銷毀 | 重新載入聊天或重建實例 |
+| `CONFLICT` | 重試後仍是 HTTP 409 | 重新讀取當前狀態後再試 |
+| `HTTP_ERROR` | 其他非 2xx 回應 | 檢查 `hint` 中的狀態碼，可向使用者彈 toast |
+| `TRANSPORT_ERROR` | fetch 拋錯（網路、CORS、abort） | 重試或向使用者顯示網路錯誤 |
+| `REPLAY_BROKEN` | 僅樓層狀態：日誌重放失敗且復原也失敗 | 資料無法復原，建議使用者重置後重建 |
+| `LOG_WRITE_FAILED` | 僅樓層狀態：私有日誌寫入被拒 | 與 `hint` 中嵌入的底層聊天狀態失敗原因相同 |
+
+`hint` 欄位是英文、不超過 120 字元的可操作診斷資訊。它不會被在地化 —— 面向使用者的在地化文案請依 `reason` 切換，而不是翻譯 `hint`。
+
+範例：
+
+```js
+const result = await context.updateChatState('my-ext', (cur) => ({ ...cur, x: 1 }));
+if (!result.ok) {
+    switch (result.reason) {
+        case 'CONFLICT':
+            toastr.warning(t('儲存時與其他寫入衝突，請重試。'));
+            break;
+        case 'HTTP_ERROR':
+        case 'TRANSPORT_ERROR':
+            toastr.error(t('無法連線伺服器，變更未儲存。'));
+            break;
+        case 'VALIDATION_TARGET':
+            // 無作用聊天；靜默跳過。
+            break;
+        default:
+            console.warn('[my-ext] 儲存失敗：', result.reason, result.hint);
+    }
+    return;
+}
+```
 
 ## 樓層狀態
 
@@ -238,31 +382,67 @@ createFloorState(options: { namespace: string }): Promise<FloorStateInstance>
 
 在外掛或 CardApp 裡使用 `getContext().createFloorState({ namespace })`。每個實例綁定一個命名空間；若業務狀態分多塊，請建立多個實例。
 
+所有執行寫入的實例方法（`update`、`patch`、`reset`、`destroy({ purge: true })`）與讀取方法（`get`）皆回傳一個 envelope —— 它們永不拋出。檢查 `result.ok` 並依 `result.reason` 切換處理失敗模式，見[錯誤原因](#錯誤原因-1)。
+
 ```js
 const ctx = SillyTavern.getContext();
 const fs = await ctx.createFloorState({ namespace: 'my-plugin' });
 
 // 推薦：reducer 風格寫入。reducer 收到目前狀態、回傳下一份狀態，差異自動算完並提交。
-await fs.update((current) => ({ ...current, score: 10 }));
+// 成功時回傳 {ok: true, updated}，失敗時回傳 {ok: false, reason, hint}。
+const writeResult = await fs.update((current) => ({ ...current, score: 10 }));
+if (!writeResult.ok) {
+    console.warn('[my-plugin] 樓層寫入失敗：', writeResult.reason, writeResult.hint);
+}
 await fs.update((current) => ({ ...current, level: (current?.level ?? 0) + 1 }));
 await fs.update((current) => {
     const { temp, ...rest } = current ?? {};
     return rest;
 });
 
-// 讀取目前狀態：
-const state = await fs.get();
+// 讀取目前狀態。成功時回傳 {ok: true, state}，失敗時回傳 {ok: false, state: null, reason, hint}。
+const readResult = await fs.get();
+const state = readResult.ok ? readResult.state : null;
 
 // 在讀取前等待重建或寫入完成：
 await fs.ready();
 
 // 從註冊表移除（極少需要，實例通常與頁面同壽）：
 fs.destroy();
+
+// 抹除該命名空間的狀態並從註冊表移除。回傳 {ok, reason?, hint?}。
+await fs.destroy({ purge: true });
 ```
 
 ::: warning
-reducer 必須回傳普通物件。回傳陣列、基本型別、`null`、`undefined` 一律視作「無變化」，呼叫直接成功回傳但不寫入。
+reducer 必須回傳普通物件。回傳陣列、基本型別、`null`、`undefined` 一律視作「無變化」，呼叫直接回傳 `{ok: true, updated: false}`（不寫入）。
 :::
+
+::: warning 行為變更（2026-06-28）
+`fs.update` reducer 內部拋出的例外現在會被捕獲並以 `{ok: false, reason: 'VALIDATION_ARGS', hint: 'reducer threw: ...'}` 形式回傳，而不再向上冒泡。原本依賴例外拋出的外掛程式碼需要改為檢查 `result.ok` 與 `result.hint`。
+:::
+
+### 整盤替換日誌（匯入 / 重建）
+
+`update` 與 `patch` 都是 append-only——每次呼叫都在現有歷史末尾追加一筆提交。當你需要整盤替換歷史（匯入備份、從聊天重建、重置到已知基線）時，請用 `reset(commits)`：
+
+```js
+// 用這組提交原子性替換整段日誌。
+const result = await fs.reset([
+    { floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/intro', value: '...' }] },
+    { floor: 3, swipeId: 0, patches: [{ op: 'add', path: '/scene', value: '...' }] },
+]);
+if (!result.ok) {
+    // result.reason 是 VALIDATION_ARGS / VALIDATION_COMMIT / LOG_WRITE_FAILED / ... 之一
+    // 校驗失敗（提交結構非法、floor 越出目前聊天範圍）或底層寫被拒，日誌保持原狀。
+    console.warn('[my-plugin] reset 被拒絕：', result.reason, result.hint);
+}
+
+// 傳空陣列等於清空日誌。
+await fs.reset([]);
+```
+
+每筆提交都依 `patch` 同樣的結構校驗（`floor` 與 `swipeId` 是非負整數、`patches` 是非空陣列），外加 `floor < chat.length` 的範圍檢查。任一筆不合規即整批拒絕——日誌絕不會落到「半合規」狀態。沒有獨立的 data 命名空間要同步：下一次 `get()` 會按新日誌重新重放，行程內 cache 自動失效。
 
 ### 把狀態掛到非尾端的樓層
 
@@ -279,7 +459,7 @@ await fs.update(
 await fs.update((current) => nextState, { floor: targetFloor, swipeId: 0 });
 ```
 
-不傳 `options` 時依聊天尾端推斷。`floor` 必須是目前 `chat` 的有效索引（`0 <= floor < chat.length`），越界、負數、非整數、負 `swipeId` 都會被拒絕並回傳 `false`，避免悄無聲息地把狀態錯掛到不存在的樓層。
+不傳 `options` 時依聊天尾端推斷。`floor` 必須是目前 `chat` 的有效索引（`0 <= floor < chat.length`），越界、負數、非整數、負 `swipeId` 都會被拒絕並回傳 `{ok: false, reason: 'VALIDATION_COMMIT', hint}`，避免悄無聲息地把狀態錯掛到不存在的樓層。
 
 ::: tip
 覆寫只影響這條提交在日誌中的標籤——`MESSAGE_DELETED` 仍依 floor 截斷，`MESSAGE_SWIPE_DELETED` 仍依 （floor， swipeId） 重新編號。重建順序由日誌的寫入順序決定，不會因為你指定了較小的 `floor` 就被「插隊」到前面執行。
@@ -290,6 +470,18 @@ await fs.update((current) => nextState, { floor: targetFloor, swipeId: 0 });
 如果你已經手上有一份針對目前 materialized 狀態的增量 RFC 6902 diff——例如基於效能考量自己算了 diff、或者在跑一次性遷移——可以呼叫 `instance.patch(operations, options?)` 直接追加。operations 必須是 `buildObjectPatchOperationsAsync(prev, next)` 形式的增量 diff，prev 取自 `await fs.get()`；不能傳「整盤覆寫」式的 snapshot patch，因為重建假設每筆提交的 patch 與前面倖存提交的 patch 依序組合。
 
 其他場景一律走 `update`——它會幫你算好 diff。
+
+### buildObjectPatchOperationsAsync
+
+```ts
+context.buildObjectPatchOperationsAsync(
+    previousState: object,
+    nextState: object,
+    options?: object,
+): Promise<RFC6902Operation[]>
+```
+
+驅動 Luker patch-first 持久化的 diff 引擎。回傳把 `previousState` 變成 `nextState` 的最小 RFC 6902 操作。需要給 `instance.patch()` 餵一份預先算好的 diff 時用。同一個引擎內部驅動聊天持久化、聊天狀態、樓層狀態、預設狀態——直接呼叫它能讓外掛程式加入同一份增量儲存管道。
 
 ### 何時需要 `await ready()`
 
@@ -306,36 +498,122 @@ await fs.update((current) => nextState, { floor: targetFloor, swipeId: 0 });
 ### 參考
 
 - `createFloorState({ namespace })`——非同步工廠，回傳凍結的實例。
-- `instance.update(reducer, options?)`——讀—改—寫；reducer 收到目前狀態、回傳下一份狀態，差異自動算完並提交。可選的 `options = { floor, swipeId? }` 把提交掛到指定樓層而非聊天尾端。**這是建議的寫入 API。**
-- `instance.patch(operations, options?)`——進階：追加一筆「自己已經算好 patch」的提交。operations 必須是相對 `await instance.get()` 的增量 RFC 6902 diff（`buildObjectPatchOperationsAsync(prev, next)`），不能是整盤覆寫式 snapshot。`options` 與 `update` 相同。
-- `instance.get()`——讀取業務命名空間。
-- `instance.ready()`——重建結束時解析。
-- `instance.destroy()`——從註冊表移除實例並凍結它。
+- `instance.update(reducer, options?): Promise<{ok: true, updated: boolean} | {ok: false, reason, hint}>`——讀—改—寫；reducer 收到目前狀態、回傳下一份狀態，差異自動算完並提交。可選的 `options = { floor, swipeId? }` 把提交掛到指定樓層而非聊天尾端。**這是建議的寫入 API。**
+- `instance.patch(operations, options?): Promise<{ok: true, updated: boolean} | {ok: false, reason, hint}>`——進階：追加一筆「自己已經算好 patch」的提交。operations 必須是相對 `await instance.get()` 的增量 RFC 6902 diff（`buildObjectPatchOperationsAsync(prev, next)`），不能是整盤覆寫式 snapshot。`options` 與 `update` 相同。
+- `instance.reset(commits): Promise<{ok: true} | {ok: false, reason, hint}>`——原子性整盤替換日誌為給定提交清單。用於匯入 / 重建 / 重置類工作流。每筆提交都會被校驗，任意一筆結構非法或 `floor` 越界，整批拒絕。
+- `instance.get(): Promise<{ok: true, state} | {ok: false, state: null, reason, hint}>`——讀取目前 materialized 狀態。按需對日誌做重放（以目前 swipe map 為準），不讀獨立的 data 命名空間。
+- `instance.ready(): Promise<void>`——所有飛行中寫入完成時解析。
+- `instance.destroy(options?): Promise<{ok: true} | {ok: false, reason, hint}>`——從註冊表移除實例。傳 `{ purge: true }` 時同時把該命名空間的狀態從磁碟抹除（用於永久重置 / 抹除場景）。不帶 `purge` 呼叫時，同步的註銷路徑也回傳 envelope 以保持一致。
+
+### 錯誤原因
+
+每次寫入失敗都會回傳 `{ok: false, reason, hint}`。`reason` 欄位是以下九個值之一：
+
+| Reason | 觸發時機 | 建議處理 |
+|---|---|---|
+| `VALIDATION_ARGS` | 參數錯誤（命名空間為空、updater 非函式、reducer 拋錯） | 修正呼叫端 —— 這是程式碼 bug |
+| `VALIDATION_TARGET` | 無作用聊天 | 靜默跳過寫入，等使用者打開聊天後再試 |
+| `VALIDATION_COMMIT` | 僅樓層狀態：override 違反單調性、提交結構非法、floor 越界 | 呼叫端的 `floor` 參數有誤，重新計算後再發 |
+| `INSTANCE_DESTROYED` | 樓層狀態實例已被銷毀 | 重新載入聊天或重建實例 |
+| `CONFLICT` | 重試後仍是 HTTP 409 | 重新讀取當前狀態後再試 |
+| `HTTP_ERROR` | 其他非 2xx 回應 | 檢查 `hint` 中的狀態碼，可向使用者彈 toast |
+| `TRANSPORT_ERROR` | fetch 拋錯（網路、CORS、abort） | 重試或向使用者顯示網路錯誤 |
+| `REPLAY_BROKEN` | 僅樓層狀態：日誌重放失敗且復原也失敗 | 資料無法復原，建議使用者重置後重建 |
+| `LOG_WRITE_FAILED` | 僅樓層狀態：私有日誌寫入被拒 | 與 `hint` 中嵌入的底層聊天狀態失敗原因相同 |
+
+`hint` 欄位是英文、不超過 120 字元的可操作診斷資訊。它不會被在地化 —— 面向使用者的在地化文案請依 `reason` 切換，而不是翻譯 `hint`。
+
+範例：
+
+```js
+const result = await fs.update((cur) => ({ ...cur, score: (cur?.score ?? 0) + 1 }));
+if (!result.ok) {
+    switch (result.reason) {
+        case 'CONFLICT':
+            toastr.warning(t('儲存時與其他寫入衝突，請重試。'));
+            break;
+        case 'HTTP_ERROR':
+        case 'TRANSPORT_ERROR':
+            toastr.error(t('無法連線伺服器，變更未儲存。'));
+            break;
+        case 'REPLAY_BROKEN':
+            toastr.error(t('樓層狀態日誌無法復原，請重置後重建。'));
+            break;
+        case 'INSTANCE_DESTROYED':
+            // 實例已被銷毀，如仍需使用請用 createFloorState() 重建。
+            break;
+        default:
+            console.warn('[my-ext] 樓層寫入失敗：', result.reason, result.hint);
+    }
+    return;
+}
+```
+
+### resolveChatStateTarget
+
+```ts
+context.resolveChatStateTarget(target?: { chatId?: string, characterId?: number | string } | null): { chatId: string, characterId: number | string } | null
+```
+
+把 chat-state target 描述符按當前活躍聊天做歸一化。傳 `null`（或省略）拿到目前聊天的 `{ chatId, characterId }`；傳部分物件則用提供的欄位覆寫，另一欄位從活躍狀態填補。沒有活躍聊天且 `target` 缺 `chatId` 時回傳 `null`。
+
+實作「預設跟隨活躍聊天但允許程式化指定目標」的儲存層時使用（例如 floor-state、chat-state API）。
 
 ## 角色狀態
 
 角色狀態是綁定到角色卡本身的持久化儲存，在該角色的所有聊天之間共享。與聊天狀態（僅在單個聊天內有效）不同，角色狀態適合儲存跨聊天的角色級別設定。
 
+::: warning 行為變更（2026-06-28）
+角色狀態 API 在 HTTP 失敗時不再拋出例外，改為回傳 `{ok, state, reason, hint}` envelope（與聊天狀態一致）。如果你的外掛原本寫了 `try { await ctx.getCharacterState(...) } catch (e) { ... }`，請改用 `if (!result.ok) { ... }`。
+:::
+
 ### getCharacterState
 
 ```ts
-getCharacterState(avatar: string, namespace: string): Promise<any | null>
+getCharacterState(
+  avatar: string,
+  namespace: string,
+): Promise<
+  | { ok: true, state: any }
+  | { ok: false, state: null, reason: string, hint: string }
+>
 ```
 
-讀取指定 avatar 與 namespace 下的角色 sidecar 狀態。如果該 namespace 沒有儲存過資料，回傳 `null`。
+讀取指定 avatar 與命名空間下的角色狀態。成功時回傳 `{ok: true, state}`，其中 `state` 是儲存的值，命名空間無資料時為 `null`。失敗時回傳 `{ok: false, state: null, reason, hint}` —— 見下方[錯誤原因](#錯誤原因-2)。
 
 | 參數 | 說明 |
 |------|------|
 | `avatar` | 角色頭像檔案名（例如 `'tavernkeeper.png'`） |
 | `namespace` | 儲存命名空間，通常使用外掛名稱（例如 `'my-extension'`） |
 
+### getCharacterStateBatch
+
+```ts
+getCharacterStateBatch(
+  avatar: string,
+  namespaces: string[],
+): Promise<
+  | { ok: true, results: Map<string, { ok: true, state: any }> }
+  | { ok: false, results: Map<string, never>, reason: string, hint: string }
+>
+```
+
+單次請求批次讀取多個角色狀態命名空間。成功時回傳 `{ok: true, results}`，其中 `results` 是以命名空間為鍵的 `Map`，每筆條目本身是 `{ok: true, state}`，缺失的命名空間對應 `{ok: true, state: null}`。失敗時回傳 `{ok: false, results: <空 Map>, reason, hint}`。
+
 ### setCharacterState
 
 ```ts
-setCharacterState(avatar: string, namespace: string, data: any): Promise<void>
+setCharacterState(
+  avatar: string,
+  namespace: string,
+  data: any,
+): Promise<
+  | { ok: true, state: any }
+  | { ok: false, reason: string, hint: string }
+>
 ```
 
-在指定 namespace 下寫入角色 sidecar 狀態。傳 `null` 作為 `data` 可以刪除該 namespace 的狀態。
+以整份覆寫的方式在指定命名空間下寫入角色狀態。傳 `null` 作為 `data` 可以刪除該命名空間的狀態。非平凡負載請優先用 `updateCharacterState` —— `setCharacterState` 每次都會把整份文件上網。成功時回傳 `{ok: true, state}` 回顯儲存的值；失敗時回傳 `{ok: false, reason, hint}`。
 
 | 參數 | 說明 |
 |------|------|
@@ -343,24 +621,89 @@ setCharacterState(avatar: string, namespace: string, data: any): Promise<void>
 | `namespace` | 儲存命名空間 |
 | `data` | 要儲存的資料（任意可序列化物件），傳 `null` 刪除 |
 
-### 使用範例
+### updateCharacterState
+
+```ts
+updateCharacterState(
+  avatar: string,
+  namespace: string,
+  updater: (currentState: object, meta: { attempt: number, avatar: string, namespace: string })
+    => object | null | undefined | Promise<object | null | undefined>,
+  options?: { maxOperations?: number, maxRetries?: number, asyncDiff?: boolean },
+): Promise<
+  | { ok: true, state: object | null, updated: boolean, created?: boolean }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+**推薦的讀—改—寫介面。** `updater` 取得目前狀態（不存在時為 `{}`），回傳下一份狀態。系統底層自動計算最小增量 patch，只有變化的那部分上網。回傳 `null` / `undefined` 視為「無變更」。409 衝突（並行改動）會自動重試；重試預算由 `options.maxRetries` 控制（預設 1）。該函式永不拋出；reducer 內部拋出的例外會被捕獲並以 `reason: 'VALIDATION_ARGS'` 形式回報。
 
 ```js
-const context = Luker.getContext();
-const character = context.characters[context.characterId];
-
-// 讀取角色狀態
-const state = await context.getCharacterState(character.avatar, 'my-extension');
-console.log(state); // { someConfig: true } 或 null
-
-// 寫入角色狀態
-await context.setCharacterState(character.avatar, 'my-extension', {
-  someConfig: true,
+await context.updateCharacterState(character.avatar, 'my-plugin', (current = {}) => ({
+  ...current,
+  counter: (current.counter || 0) + 1,
   lastUpdated: Date.now(),
-});
+}));
+```
 
-// 刪除角色狀態
-await context.setCharacterState(character.avatar, 'my-extension', null);
+### deleteCharacterState
+
+```ts
+deleteCharacterState(
+  avatar: string,
+  namespace: string,
+): Promise<{ ok: true } | { ok: false, reason: string, hint: string }>
+```
+
+刪除指定命名空間的角色狀態 sidecar。冪等 —— sidecar 不存在時也會成功回傳。語意等價於 `setCharacterState(avatar, namespace, null)`，提供給希望使用顯式刪除動詞的呼叫端。成功時回傳 `{ok: true}`，失敗時回傳 `{ok: false, reason, hint}`。
+
+### 最佳實踐
+
+- 優先用 `updateCharacterState()`，不要手動串 `getCharacterState()` + `setCharacterState()` —— helper 只發 diff，並替你處理 409 重試。
+- `setCharacterState()` 只用於首次初始化或確實想整份替換 sidecar 的場景。
+- 負載保持為可 JSON 序列化的普通物件；頂層陣列或基本型別不支援。
+- 檢查 `result.ok` 並依 `result.reason` 切換處理 —— 這些 API 不再在 HTTP 失敗時拋出例外（見上方行為變更與[錯誤原因](#錯誤原因-2)）。
+
+### 錯誤原因
+
+每次寫入失敗都會回傳 `{ok: false, reason, hint}`。`reason` 欄位是以下九個值之一：
+
+| Reason | 觸發時機 | 建議處理 |
+|---|---|---|
+| `VALIDATION_ARGS` | 參數錯誤（avatar / 命名空間為空、updater 非函式、reducer 拋錯） | 修正呼叫端 —— 這是程式碼 bug |
+| `VALIDATION_TARGET` | 無作用聊天（僅聊天狀態；角色狀態寫入不需要作用聊天） | 靜默跳過寫入，等使用者打開聊天後再試 |
+| `VALIDATION_COMMIT` | 僅樓層狀態：override 違反單調性、提交結構非法、floor 越界 | 呼叫端的 `floor` 參數有誤，重新計算後再發 |
+| `INSTANCE_DESTROYED` | 樓層狀態實例已被銷毀 | 重新載入聊天或重建實例 |
+| `CONFLICT` | 重試後仍是 HTTP 409 | 重新讀取當前狀態後再試 |
+| `HTTP_ERROR` | 其他非 2xx 回應 | 檢查 `hint` 中的狀態碼，可向使用者彈 toast |
+| `TRANSPORT_ERROR` | fetch 拋錯（網路、CORS、abort） | 重試或向使用者顯示網路錯誤 |
+| `REPLAY_BROKEN` | 僅樓層狀態：日誌重放失敗且復原也失敗 | 資料無法復原，建議使用者重置後重建 |
+| `LOG_WRITE_FAILED` | 僅樓層狀態：私有日誌寫入被拒 | 與 `hint` 中嵌入的底層聊天狀態失敗原因相同 |
+
+`hint` 欄位是英文、不超過 120 字元的可操作診斷資訊。它不會被在地化 —— 面向使用者的在地化文案請依 `reason` 切換，而不是翻譯 `hint`。
+
+範例：
+
+```js
+const result = await context.updateCharacterState(character.avatar, 'my-ext', (cur) => ({ ...cur, x: 1 }));
+if (!result.ok) {
+    switch (result.reason) {
+        case 'CONFLICT':
+            toastr.warning(t('儲存時與其他寫入衝突，請重試。'));
+            break;
+        case 'HTTP_ERROR':
+        case 'TRANSPORT_ERROR':
+            toastr.error(t('無法連線伺服器，變更未儲存。'));
+            break;
+        case 'VALIDATION_ARGS':
+            // 程式碼 bug —— avatar/命名空間為空或 reducer 拋錯。
+            console.error('[my-ext] 參數錯誤：', result.hint);
+            break;
+        default:
+            console.warn('[my-ext] 儲存失敗：', result.reason, result.hint);
+    }
+    return;
+}
 ```
 
 ### 角色狀態 vs 聊天狀態
@@ -369,7 +712,7 @@ await context.setCharacterState(character.avatar, 'my-extension', null);
 |------|------|------|
 | 作用範圍 | 綁定到角色卡，所有聊天共享 | 綁定到單個聊天 |
 | 典型用途 | 角色級別的外掛設定、CardApp 應用狀態 | 聊天內的臨時資料、對話上下文 |
-| API | `getCharacterState` / `setCharacterState` | `getChatState` / `getChatStateBatch` / `updateChatState` / `deleteChatState` |
+| API | `getCharacterState` / `getCharacterStateBatch` / `setCharacterState` / `updateCharacterState` / `deleteCharacterState` | `getChatState` / `getChatStateBatch` / `updateChatState` / `deleteChatState` |
 | 儲存位置 | 角色卡 JSON 檔案 | 聊天中繼資料 |
 
 ## 聊天生命週期
@@ -459,6 +802,14 @@ saveChat(): Promise<void>
 ```
 
 如果當前還沒在儲存，把當前聊天寫到硬碟。會等一個短時間視窗讓進行中的儲存完成，再觸發自己的儲存。多數外掛不需要呼叫這個——[訊息 API](#訊息-api) 會自動持久化。
+
+### saveChatDebounced
+
+```ts
+saveChatDebounced(): void
+```
+
+安排一次聊天儲存，觸發後等 1 秒空檔才真正落盤；視窗內重複呼叫會合併成一次儲存。適合連續編輯的場景批次持久化，例如一條訊息陸續插入多張生成圖片時，每張圖都呼叫一次也只會落盤一次。同步回傳，實際儲存在背景經由 [`saveChat`](#savechat) 執行。
 
 ### printMessages
 

@@ -15,13 +15,14 @@ import { SlashCommandScope } from '../../slash-commands/SlashCommandScope.js';
 import { collapseSpaces, getUniqueName, isFalseBoolean, isTrueBoolean, uuidv4, waitUntilCondition } from '../../utils.js';
 import { t } from '../../i18n.js';
 import { getSecretLabelById, SECRET_KEYS, writeSecret } from '../../secrets.js';
-import { applyProxyProfileEntry, chat_completion_sources, getCurrentProxyProfileEntry, oai_settings } from '../../openai.js';
+import { applyProxyProfileEntry, chat_completion_sources, getCurrentProxyProfileEntry, oai_settings, whenChatCompletionModelListReady } from '../../openai.js';
 import { initActionableSingleSelect } from '../../select2-actionable-single.js';
 import { performFuzzySearch } from '/scripts/power-user.js';
 import { StreamingDisplay } from '/scripts/streaming-display.js';
 import { ConnectionManagerRequestService } from '../shared.js';
 import { formatReasoning } from '/scripts/reasoning.js';
-import { clampMaxRetries } from './max-retries.js';
+import { clampMaxRetries, formatRetryStatusWhitelist, parseRetryStatusWhitelist } from './max-retries.js';
+import { clampAutoContinueMaxAttempts } from './auto-continue-truncated.js';
 import {
     createEmbeddingProfileStub,
     deleteEmbeddingProfile,
@@ -53,6 +54,7 @@ const CC_COMMANDS = [
     // Keep duplicated API application for legacy command sequencing consistency.
     'api',
     'api-url',
+    'custom-models',
     'model',
     'proxy',
     'base-url',
@@ -63,11 +65,17 @@ const CC_COMMANDS = [
     'function-calling-plain-text',
     'function-calling-plain-text-error-retry',
     'function-calling-plain-text-error-retry-max-attempts',
-    'max-request-retries',
     'claude-enable-system-prompt-cache',
     'claude-extended-ttl',
     'claude-caching-at-depth',
     'gemini-enable-system-prompt-cache',
+    'gemini-enable-history-cache',
+    'gemini-cache-keep-recent-turns',
+    'openrouter-providers',
+    'openrouter-quantizations',
+    'openrouter-allow-fallbacks',
+    'openrouter-use-fallback',
+    'openrouter-middleout',
     'custom-include-body',
     'custom-exclude-body',
     'custom-include-headers',
@@ -122,6 +130,8 @@ const RERANK_COMMANDS = [
 ];
 
 const FANCY_NAMES = {
+    'gemini-enable-history-cache': 'Cache stable Gemini history',
+    'gemini-cache-keep-recent-turns': 'Uncached recent Gemini turns',
     'api': 'API',
     'api-url': 'Server URL',
     'preset': 'Settings Preset',
@@ -139,12 +149,18 @@ const FANCY_NAMES = {
     'start-reply-with': 'Start Reply With',
     'reasoning-template': 'Reasoning Template',
     'prompt-post-processing': 'Prompt Post-Processing',
+    'custom-models': 'Custom Models',
     'function-calling-plain-text': 'Plain-text Function Calling',
     'function-calling-plain-text-error-retry': 'Retry malformed plain-text tool calls',
     'function-calling-plain-text-error-retry-max-attempts': 'Plain-text retry attempts',
     'custom-include-body': 'Include Body Parameters',
     'custom-exclude-body': 'Exclude Body Parameters',
     'custom-include-headers': 'Include Request Headers',
+    'openrouter-providers': 'OpenRouter Providers',
+    'openrouter-quantizations': 'OpenRouter Quantizations',
+    'openrouter-allow-fallbacks': 'OpenRouter Allow Fallback Providers',
+    'openrouter-use-fallback': 'OpenRouter Allow Fallback Models',
+    'openrouter-middleout': 'OpenRouter Middle-out Transform',
     'secret-id': 'Secret',
     'source': 'Source',
     'jina-late-chunking': 'Jina Late Chunking',
@@ -158,6 +174,9 @@ const FANCY_NAMES = {
     'vertexai-express-project-id': 'Vertex AI Express Project',
     'rpm-limit': 'Requests per minute',
     'max-request-retries': 'Max request retries',
+    'retry-status-whitelist': 'Retry status whitelist',
+    'auto-continue-on-truncated': 'Auto-continue on truncated',
+    'auto-continue-on-truncated-max-attempts': 'Max auto-continue attempts',
 };
 
 /**
@@ -251,6 +270,7 @@ const profilesProvider = () => [
  * @property {string} [start-reply-with] Start Reply With
  * @property {string} [reasoning-template] Reasoning Template
  * @property {string} [prompt-post-processing] Prompt Post-Processing
+ * @property {string} [custom-models] Custom model IDs list (JSON-encoded array)
  * @property {string} [function-calling-plain-text] Plain-text Function Calling
  * @property {string} [function-calling-plain-text-error-retry] Retry malformed plain-text tool calls
  * @property {string} [function-calling-plain-text-error-retry-max-attempts] Plain-text retry attempts
@@ -263,6 +283,9 @@ const profilesProvider = () => [
  * @property {string} [secret-id] Secret ID
  * @property {number} [rpm-limit] Requests-per-minute limit. 0/missing = no limit.
  * @property {number} [max-request-retries] Network-layer retry count (0-5). 0/missing = disabled.
+ * @property {string} [retry-status-whitelist] Comma-separated HTTP status codes / ranges to retry (e.g. "429, 500-599"). Empty/missing = use built-in default set (429 + 5xx).
+ * @property {boolean|string} [auto-continue-on-truncated] Auto-continue main chat when finish_reason=length. Missing/false = disabled.
+ * @property {number} [auto-continue-on-truncated-max-attempts] Max successive auto-continue attempts (1-10). 0/missing = disabled.
  * @property {string[]} [exclude] Commands to exclude
  */
 
@@ -321,7 +344,10 @@ function parseProfileBoolean(value) {
 }
 
 /**
- * Parses a profile integer value.
+ * Parses a profile integer value used for retry-attempts style knobs.
+ * Returns null when input is non-numeric so callers can fall back to a
+ * default. Floors to >=1 (0 disables the feature via a separate flag);
+ * no upper bound (see `clampMaxRetries` for rationale).
  * @param {unknown} value
  * @returns {number|null}
  */
@@ -330,7 +356,7 @@ function parseProfileInteger(value) {
     if (!Number.isFinite(numeric)) {
         return null;
     }
-    return Math.min(Math.max(Math.round(numeric), 1), 10);
+    return Math.max(1, Math.round(numeric));
 }
 
 /**
@@ -388,6 +414,19 @@ function normalizeConnectionProfile(profile) {
     const nextMode = resolveProfileMode(profile);
     if (profile.mode !== nextMode) {
         profile.mode = nextMode;
+        mutated = true;
+    }
+
+    // Legacy cc profiles built before the per-profile custom-models rewire
+    // have no 'custom-models' field. Without it, applyConnectionProfile's
+    // "!argument → continue" gate would skip the field entirely, leaving
+    // the buffer from a previous profile intact — which contradicts every
+    // other profile field (base-url / openrouter-providers / …) that
+    // always overrides on apply. Backfill to '[]' so legacy profiles read
+    // as "this profile declares no custom models" and clear the buffer on
+    // apply. Users rebuild inside each profile.
+    if (nextMode === 'cc' && !Object.hasOwn(profile, 'custom-models')) {
+        profile['custom-models'] = '[]';
         mutated = true;
     }
 
@@ -729,6 +768,24 @@ async function applyConnectionProfile(profile) {
             continue;
         }
         try {
+            // The /api command upstream of us triggers #chat_completion_source.change,
+            // which fires an async /status fetch (populates the model dropdown) that
+            // completes independently of this loop's await chain. If we let /model
+            // run before that fetch settles, modelCallback sees a stale (or
+            // datalist-only) option list and — even without Fuse fuzzy fallback —
+            // has to append the model as a custom entry when it's actually a
+            // real, remote model id. Waiting here lets exact-match win and keeps
+            // custom-entry semantics reserved for genuinely unknown ids.
+            if (command === 'model' && mode === 'cc') {
+                try {
+                    await whenChatCompletionModelListReady();
+                } catch (waitError) {
+                    console.warn('Model list readiness wait failed; proceeding with /model', waitError);
+                }
+                if (spinner.isAborted()) {
+                    throw new Error('Profile application aborted');
+                }
+            }
             const args = getNamedArguments(allowEmpty ? { force: 'true' } : {});
             await SlashCommandParser.commands[command].callback(args, argument);
         } catch (error) {
@@ -1171,10 +1228,17 @@ export async function init() {
     const plainTextFunctionCallingRetryAttemptsInput = document.getElementById('connection_profile_function_calling_plain_text_error_retry_max_attempts');
     const rpmLimitInput = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_rpm_limit'));
     const maxRequestRetriesInput = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_max_request_retries'));
+    const retryStatusWhitelistInput = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_retry_status_whitelist'));
+    const autoContinueOnTruncatedToggle = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_auto_continue_on_truncated'));
+    const autoContinueOnTruncatedMaxAttemptsInput = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_auto_continue_on_truncated_max_attempts'));
     const claudeEnableSystemPromptCacheToggle = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_claude_enable_system_prompt_cache'));
     const claudeExtendedTtlToggle = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_claude_extended_ttl'));
     const claudeCachingAtDepthInput = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_claude_caching_at_depth'));
+    const claudeCacheWarningSingle = document.getElementById('connection_profile_claude_cache_warning_single');
+    const claudeCacheWarningStrict = document.getElementById('connection_profile_claude_cache_warning_strict');
     const geminiEnableSystemPromptCacheToggle = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_gemini_enable_system_prompt_cache'));
+    const geminiEnableHistoryCacheToggle = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_gemini_enable_history_cache'));
+    const geminiCacheKeepRecentTurnsInput = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_gemini_cache_keep_recent_turns'));
     renderConnectionProfiles(profiles);
     initActionableSingleSelect(profiles, {
         searchInputPlaceholder: t`Search...`,
@@ -1252,6 +1316,32 @@ export async function init() {
             }
         }
 
+        if (retryStatusWhitelistInput) {
+            const supportedForWhitelist = !!profile && (profileMode === 'cc' || profileMode === 'tc');
+            const whitelistValue = profile ? parseRetryStatusWhitelist(profile['retry-status-whitelist']) : [];
+            retryStatusWhitelistInput.disabled = !supportedForWhitelist;
+            if (document.activeElement !== retryStatusWhitelistInput) {
+                retryStatusWhitelistInput.value = formatRetryStatusWhitelist(whitelistValue);
+            }
+        }
+
+        if (autoContinueOnTruncatedToggle) {
+            const supportedForAC = !!profile && (profileMode === 'cc' || profileMode === 'tc');
+            const rawFlag = profile ? profile['auto-continue-on-truncated'] : null;
+            const enabled = rawFlag === true || rawFlag === 'true';
+            autoContinueOnTruncatedToggle.disabled = !supportedForAC;
+            autoContinueOnTruncatedToggle.checked = enabled;
+            if (autoContinueOnTruncatedMaxAttemptsInput) {
+                const rawAttempts = profile ? profile['auto-continue-on-truncated-max-attempts'] : null;
+                const attempts = clampAutoContinueMaxAttempts(rawAttempts) || 3;
+                autoContinueOnTruncatedMaxAttemptsInput.removeAttribute('max');
+                autoContinueOnTruncatedMaxAttemptsInput.disabled = !supportedForAC || !enabled;
+                if (document.activeElement !== autoContinueOnTruncatedMaxAttemptsInput) {
+                    autoContinueOnTruncatedMaxAttemptsInput.value = String(attempts);
+                }
+            }
+        }
+
         const ccGate = !profile || profileMode === 'cc';
         if (claudeEnableSystemPromptCacheToggle) {
             const fromProfile = profile && profileMode === 'cc'
@@ -1283,6 +1373,31 @@ export async function init() {
                 : null;
             geminiEnableSystemPromptCacheToggle.disabled = !ccGate;
             geminiEnableSystemPromptCacheToggle.checked = fromProfile ?? Boolean(oai_settings.gemini_enable_system_prompt_cache);
+        }
+        if (geminiEnableHistoryCacheToggle && geminiCacheKeepRecentTurnsInput) {
+            const fromProfile = profile && profileMode === 'cc'
+                ? parseProfileBoolean(profile['gemini-enable-history-cache']) : null;
+            const enabled = fromProfile ?? Boolean(oai_settings.gemini_enable_history_cache);
+            geminiEnableHistoryCacheToggle.disabled = !ccGate;
+            geminiEnableHistoryCacheToggle.checked = enabled;
+            geminiCacheKeepRecentTurnsInput.disabled = !ccGate || !enabled;
+            if (document.activeElement !== geminiCacheKeepRecentTurnsInput) {
+                geminiCacheKeepRecentTurnsInput.value = String(profile?.['gemini-cache-keep-recent-turns']
+                    ?? oai_settings.gemini_cache_keep_recent_turns ?? 2);
+            }
+        }
+        if (claudeCacheWarningSingle && claudeCacheWarningStrict) {
+            const isClaudeSource = oai_settings.chat_completion_source === chat_completion_sources.CLAUDE;
+            const depthValue = parseCachingAtDepth(oai_settings.claude_caching_at_depth) ?? -1;
+            const cacheActive = isClaudeSource && (
+                Boolean(oai_settings.claude_enable_system_prompt_cache)
+                || depthValue >= 0
+            );
+            const effectivePost = String(oai_settings.custom_prompt_post_processing || '');
+            const showSingle = cacheActive && effectivePost === 'single';
+            const showStrict = cacheActive && (effectivePost === 'strict' || effectivePost === 'semi');
+            claudeCacheWarningSingle.classList.toggle('displayNone', !showSingle);
+            claudeCacheWarningStrict.classList.toggle('displayNone', !showStrict);
         }
     }
 
@@ -1400,6 +1515,23 @@ export async function init() {
     wireProfileBoundCheckbox(claudeEnableSystemPromptCacheToggle, 'claude_enable_system_prompt_cache', 'claude-enable-system-prompt-cache');
     wireProfileBoundCheckbox(claudeExtendedTtlToggle, 'claude_extended_ttl', 'claude-extended-ttl');
     wireProfileBoundCheckbox(geminiEnableSystemPromptCacheToggle, 'gemini_enable_system_prompt_cache', 'gemini-enable-system-prompt-cache');
+    wireProfileBoundCheckbox(geminiEnableHistoryCacheToggle, 'gemini_enable_history_cache', 'gemini-enable-history-cache');
+
+    geminiCacheKeepRecentTurnsInput?.addEventListener('change', async () => {
+        if (!geminiCacheKeepRecentTurnsInput.reportValidity()) return;
+        const turns = geminiCacheKeepRecentTurnsInput.valueAsNumber;
+        if (!Number.isInteger(turns) || turns < 1) return;
+        const profile = getSelectedProfile();
+        if (!profile) {
+            oai_settings.gemini_cache_keep_recent_turns = turns;
+            saveSettingsDebounced();
+            syncProfileEditorControls();
+        } else if (resolveProfileMode(profile) === 'cc') {
+            await applySelectedProfileMutation(selectedProfile => {
+                setProfileCommandValue(selectedProfile, 'gemini-cache-keep-recent-turns', String(turns));
+            });
+        }
+    });
 
     if (claudeCachingAtDepthInput) {
         claudeCachingAtDepthInput.addEventListener('change', async () => {
@@ -1482,6 +1614,98 @@ export async function init() {
         });
     }
 
+    if (retryStatusWhitelistInput) {
+        retryStatusWhitelistInput.addEventListener('change', async () => {
+            const entries = parseRetryStatusWhitelist(retryStatusWhitelistInput.value);
+            const normalized = formatRetryStatusWhitelist(entries);
+            retryStatusWhitelistInput.value = normalized;
+
+            const profile = getSelectedProfile();
+            if (!profile) {
+                syncProfileEditorControls();
+                return;
+            }
+            const mode = resolveProfileMode(profile);
+            if (mode !== 'cc' && mode !== 'tc') {
+                syncProfileEditorControls();
+                return;
+            }
+
+            const oldProfile = structuredClone(profile);
+            if (!normalized) {
+                delete profile['retry-status-whitelist'];
+            } else {
+                profile['retry-status-whitelist'] = normalized;
+            }
+            // Any legacy blacklist field on this profile is now dead weight —
+            // drop it so future reads don't emit the deprecation warning and
+            // the persisted profile matches the new schema.
+            if ('retry-status-blacklist' in profile) {
+                delete profile['retry-status-blacklist'];
+            }
+            saveSettingsDebounced();
+            await renderDetailsContent(detailsContent);
+            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
+            syncProfileEditorControls();
+        });
+    }
+
+    if (autoContinueOnTruncatedToggle) {
+        autoContinueOnTruncatedToggle.addEventListener('change', async () => {
+            const profile = getSelectedProfile();
+            if (!profile) {
+                syncProfileEditorControls();
+                return;
+            }
+            const mode = resolveProfileMode(profile);
+            if (mode !== 'cc' && mode !== 'tc') {
+                syncProfileEditorControls();
+                return;
+            }
+
+            const oldProfile = structuredClone(profile);
+            const enabled = !!autoContinueOnTruncatedToggle.checked;
+            if (enabled) {
+                profile['auto-continue-on-truncated'] = true;
+                // Ensure a sane default attempts value on first enable.
+                if (!clampAutoContinueMaxAttempts(profile['auto-continue-on-truncated-max-attempts'])) {
+                    profile['auto-continue-on-truncated-max-attempts'] = 3;
+                }
+            } else {
+                delete profile['auto-continue-on-truncated'];
+            }
+            saveSettingsDebounced();
+            await renderDetailsContent(detailsContent);
+            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
+            syncProfileEditorControls();
+        });
+    }
+
+    if (autoContinueOnTruncatedMaxAttemptsInput) {
+        autoContinueOnTruncatedMaxAttemptsInput.addEventListener('change', async () => {
+            const value = clampAutoContinueMaxAttempts(autoContinueOnTruncatedMaxAttemptsInput.value) || 1;
+            autoContinueOnTruncatedMaxAttemptsInput.value = String(value);
+
+            const profile = getSelectedProfile();
+            if (!profile) {
+                syncProfileEditorControls();
+                return;
+            }
+            const mode = resolveProfileMode(profile);
+            if (mode !== 'cc' && mode !== 'tc') {
+                syncProfileEditorControls();
+                return;
+            }
+
+            const oldProfile = structuredClone(profile);
+            profile['auto-continue-on-truncated-max-attempts'] = value;
+            saveSettingsDebounced();
+            await renderDetailsContent(detailsContent);
+            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
+            syncProfileEditorControls();
+        });
+    }
+
     // Refresh function calling controls when main API changes (cc <-> tc)
     eventSource.on(event_types.MAIN_API_CHANGED, () => {
         syncProfileEditorControls();
@@ -1505,6 +1729,8 @@ export async function init() {
     };
     applyCacheBlockVisibility();
     $('#chat_completion_source').on('change', applyCacheBlockVisibility);
+    $('#chat_completion_source').on('change', syncProfileEditorControls);
+    $('#custom_prompt_post_processing').on('change', syncProfileEditorControls);
 
     $(profiles).on('change', async function () {
         const profileId = String(profiles.value || '');
@@ -1643,16 +1869,25 @@ export async function init() {
         }).get();
 
         const oldProfile = structuredClone(profile);
-        if (newExcludeList.length !== profile.exclude.length || !newExcludeList.every(e => profile.exclude.includes(e))) {
+        const excludeListChanged = newExcludeList.length !== profile.exclude.length || !newExcludeList.every(e => profile.exclude.includes(e));
+        if (excludeListChanged) {
             profile.exclude = newExcludeList;
             for (const command of newExcludeList) {
                 delete profile[command];
             }
-            if (saveChanges) {
-                await updateConnectionProfile(profile);
-            } else {
+            if (!saveChanges) {
                 toastr.info('Press "Update" to record them into the profile.', 'Included settings list updated');
             }
+        }
+        // "Save and Update" must always re-snapshot from live oai_settings,
+        // even when the exclude list is unchanged. Otherwise fields that
+        // are only mutable through side dialogs (Additional Parameters,
+        // proxy, etc.) get silently dropped: the user edits them, hits
+        // "Save and Update" expecting a snapshot, but nothing is written
+        // to the profile — and the next profile switch clobbers the live
+        // value from oai_settings.
+        if (saveChanges) {
+            await updateConnectionProfile(profile);
         }
 
         if (profile.name !== newName) {

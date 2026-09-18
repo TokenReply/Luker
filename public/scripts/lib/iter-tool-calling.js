@@ -5,8 +5,7 @@
  * window, retry-on-empty-tool-call, and abort propagation.
  *
  * Originally lived in extensions/orchestrator/ as the orchestrator's
- * one-call-per-node driver; hoisted to lib/ in SP-5
- * (docs/superpowers/specs/2026-05-22-iter-shell-contract-surgery.md) so
+ * one-call-per-node driver; later hoisted to lib/ so
  * the iteration-studio shell no longer imports from a plugin.
  *
  * Two related concerns live here:
@@ -127,9 +126,7 @@ export async function requestToolCallWithRetry(context, settings, {
                 },
                 abortSignal: attemptSignal,
             };
-            const result = settings?.useStreamingTransport
-                ? await context.generateTaskStream(generateTaskOpts).result
-                : await context.generateTask(generateTaskOpts);
+            const result = await context.generateTask(generateTaskOpts);
             throwIfAborted(abortSignal, 'Orchestration aborted.');
             const calls = Array.isArray(result?.toolCalls) ? result.toolCalls : [];
             const validationError = validateParsedToolCalls(calls, tools);
@@ -184,7 +181,17 @@ export async function requestToolCallsWithRetry(context, settings, {
     onAssistantText = null,
     onToolCall = null,
     onControlCall = null,
+    onUsage = null,
     isControlCall = null,
+    // Fires once per attempt on the FIRST upstream stream chunk (text or
+    // reasoning). Streaming path only — a non-streaming preset never
+    // produces incremental chunks so the callback stays silent. Barrier
+    // consumers (spec parallel, agenda round) wire this to their
+    // cache-warmup slot's signalFirstChunk so followers can proceed the
+    // moment the lead's upstream request commits — see
+    // extensions/orchestrator/dispatch-barrier.js. Callback errors are
+    // swallowed with a console.warn, matching the other observer hooks.
+    onFirstChunk = null,
 } = {}) {
     if (!Array.isArray(tools) || tools.length === 0) {
         throw new Error('Tools are required.');
@@ -232,25 +239,79 @@ export async function requestToolCallsWithRetry(context, settings, {
                 substituteMacros: false,
                 abortSignal: attemptSignal,
             };
-            const result = settings?.useStreamingTransport
-                ? await context.generateTaskStream(generateTaskOpts).result
-                : await context.generateTask(generateTaskOpts);
+            // Streaming path (when the caller's preset has stream_openai
+            // enabled AND the context exposes generateTaskStream): drain
+            // chunks so we can fire onFirstChunk on the first upstream
+            // delta. iter-studio popups don't actually consume the chunks
+            // for rendering — they only need the terminal result — but
+            // the barrier consumers (spec/agenda) DO need first-chunk
+            // timing, and taking the stream path uniformly for both
+            // keeps the wire behavior consistent (see director-tools.js
+            // runOneRound for the same pattern on the main-agent path).
+            const streamEnabled = typeof context.isStreamingPresetEnabled === 'function'
+                && typeof context.generateTaskStream === 'function'
+                && context.isStreamingPresetEnabled(generateTaskOpts.llmPresetName || '');
+            let result;
+            if (streamEnabled) {
+                const { stream, result: resultPromise } = context.generateTaskStream(generateTaskOpts);
+                let firstChunkFired = false;
+                for await (const chunk of stream) {
+                    // Any chunk (text or reasoning) means upstream has
+                    // committed to processing — fire the barrier signal
+                    // exactly once per attempt. The check-and-set is
+                    // safe under JS's single-threaded consumer because
+                    // for-await serializes chunk delivery.
+                    if (!firstChunkFired && chunk && typeof chunk === 'object' && typeof chunk.delta === 'string') {
+                        firstChunkFired = true;
+                        if (typeof onFirstChunk === 'function') {
+                            try {
+                                onFirstChunk();
+                            } catch (cbErr) {
+                                console.warn('[iter-tool-calling] onFirstChunk threw', cbErr);
+                            }
+                        }
+                    }
+                    // We intentionally do NOT forward chunks anywhere —
+                    // iter-studio consumers work off the terminal result,
+                    // and the stream is just a plumbing detail for the
+                    // first-chunk signal. Draining prevents back-pressure.
+                }
+                result = await resultPromise;
+            } else {
+                result = await context.generateTask(generateTaskOpts);
+            }
             throwIfAborted(abortSignal, 'Orchestration aborted.');
             const rawCalls = Array.isArray(result?.toolCalls) ? result.toolCalls : [];
             const normalizedCalls = rawCalls.map(call => ({
                 name: String(call?.name || ''),
                 args: call?.args && typeof call.args === 'object' ? call.args : {},
+                // generate-task surfaces the provider-issued id on `call.raw.id`
+                // (Anthropic tool_use.id / OpenAI tool_calls[].id / Gemini
+                // synthesized). Propagate it so iter-studio popups round-trip
+                // the same id across rounds — without this they fall back to
+                // a locally-generated `edit_<idx>_<ts>` which collides when
+                // two tool calls in one turn share the round-local index AND
+                // millisecond, surfacing as Anthropic "tool_use ids must be
+                // unique" 400 on the next round's replay.
+                id: String(call?.id || call?.raw?.id || '').trim(),
                 raw: call?.raw || null,
             }));
             const filteredCalls = allowedSet && allowedSet.size > 0
                 ? normalizedCalls.filter(call => allowedSet.has(call.name))
                 : normalizedCalls;
             const assistantText = String(result?.assistantText || '');
+            const reasoning = String(result?.reasoning || '');
+            const reasoningBlocks = Array.isArray(result?.reasoningBlocks) && result.reasoningBlocks.length > 0
+                ? result.reasoningBlocks
+                : null;
+            const reasoningDetails = Array.isArray(result?.reasoningDetails) && result.reasoningDetails.length > 0
+                ? result.reasoningDetails
+                : null;
             let returnValue;
             if (filteredCalls.length === 0) {
                 if (allowNoToolCalls && assistantText) {
                     returnValue = includeAssistantText
-                        ? { toolCalls: [], assistantText, rawAssistantText: assistantText }
+                        ? { toolCalls: [], assistantText, rawAssistantText: assistantText, reasoning, reasoningBlocks, reasoningDetails }
                         : [];
                 } else {
                     throw new Error('Model response did not contain any matching tool calls.');
@@ -261,7 +322,7 @@ export async function requestToolCallsWithRetry(context, settings, {
                     throw new Error(validationError);
                 }
                 returnValue = includeAssistantText
-                    ? { toolCalls: filteredCalls, assistantText, rawAssistantText: assistantText }
+                    ? { toolCalls: filteredCalls, assistantText, rawAssistantText: assistantText, reasoning, reasoningBlocks, reasoningDetails }
                     : filteredCalls;
             }
 
@@ -275,6 +336,13 @@ export async function requestToolCallsWithRetry(context, settings, {
                     onAssistantText(assistantText);
                 } catch (cbErr) {
                     console.warn('[iter-tool-calling] onAssistantText threw', cbErr);
+                }
+            }
+            if (typeof onUsage === 'function' && result?.usage) {
+                try {
+                    onUsage(result.usage);
+                } catch (cbErr) {
+                    console.warn('[iter-tool-calling] onUsage threw', cbErr);
                 }
             }
             if (filteredCalls.length > 0 && (typeof onToolCall === 'function' || typeof onControlCall === 'function')) {
@@ -518,7 +586,7 @@ export function buildRejectedToolResults(toolCalls = [], summaryText = '') {
     })).filter(item => item.tool_call_id);
 }
 
-export function appendStandardToolRoundMessages(targetMessages, executedCalls, assistantText = '') {
+export function appendStandardToolRoundMessages(targetMessages, executedCalls, assistantText = '', { reasoning = '', reasoningBlocks = null, reasoningDetails = null } = {}) {
     if (!Array.isArray(targetMessages) || !Array.isArray(executedCalls) || executedCalls.length === 0) {
         return;
     }
@@ -542,9 +610,16 @@ export function appendStandardToolRoundMessages(targetMessages, executedCalls, a
         return;
     }
 
+    const trimmedReasoning = typeof reasoning === 'string' ? reasoning : '';
+    const trimmedBlocks = Array.isArray(reasoningBlocks) && reasoningBlocks.length > 0 ? reasoningBlocks : null;
+    const trimmedDetails = Array.isArray(reasoningDetails) && reasoningDetails.length > 0 ? reasoningDetails : null;
+
     targetMessages.push({
         role: 'assistant',
         content: String(assistantText || ''),
+        ...(trimmedReasoning ? { reasoning: trimmedReasoning } : {}),
+        ...(trimmedBlocks ? { reasoning_blocks: trimmedBlocks } : {}),
+        ...(trimmedDetails ? { reasoning_details: trimmedDetails } : {}),
         tool_calls: toolCalls.map(({ _result, ...toolCall }) => toolCall),
     });
 

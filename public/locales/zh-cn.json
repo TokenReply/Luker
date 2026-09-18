@@ -1,5 +1,4 @@
 {
-    "Use streaming transport (avoid timeout on slow APIs)": "使用流式传输（避免慢速 API 超时）",
     "Favorite": "星标",
     "Tag": "标签",
     "Duplicate": "复制",
@@ -307,8 +306,24 @@
     "Expand the editor": "展开编辑器",
     "Start Claude's answer with...": "以如下内容开始Claude的回答...",
     "Assistant Impersonation Prefill": "AI帮答预填",
+    "Kimi Partial Mode": "Kimi 部分预填充模式",
+    "Kimi Partial Content": "部分预填充内容",
+    "Start Kimi's answer with...": "以如下内容开始Kimi的回答...",
+    "Name from Character Card": "使用角色卡名称",
+    "Manually Enter Name": "手动输入名称",
+    "Do Not Set a Name": "不设置名称",
+    "Kimi Partial Name Source": "预填充名称来源",
+    "Kimi Partial Name": "预填充名称",
+    "Prefill name that anchors the reply voice": "锚定回复口吻的预填充名称",
+    "Partial prefill is ignored when function calling registers tools or structured output is enabled.": "注册工具或启用结构化输出时，部分预填充将被忽略。",
     "Confirm token parsing with": "确认使用以下工具进行词符解析",
     "Tokenizer": "分词器",
+    "Counting Tokenizer": "计数分词器",
+    "Encoding Tokenizer": "编码分词器",
+    "tokenizer setting to update": "要更新的分词器设置",
+    "Selects the counting and/or encoding tokenizer by name. Gets the current counting tokenizer if no name is provided.": "按名称选择计数和／或编码分词器。如未提供名称，则返回当前计数分词器。",
+    "Use <code>target=counting</code>, <code>target=encoding</code>, or <code>target=both</code> to choose which setting to update.": "使用 <code>target=counting</code>、<code>target=encoding</code> 或 <code>target=both</code> 选择要更新的设置。",
+    "When setting <code>target=both</code>, provide one tokenizer name to apply to both settings.": "设置 <code>target=both</code> 时，请提供一个分词器名称以同时应用到两项设置。",
     "New preset": "新预设",
     "Delete preset": "删除预设",
     "View / Edit bias preset": "查看/编辑偏置预设",
@@ -525,6 +540,10 @@
     "Custom Endpoint (Base URL)": "自定义端点（基础 URL）",
     "Example: http://localhost:1234/v1": "例如：http://localhost:1234/v1",
     "Custom API Key": "自定义 API 密钥",
+    "OpenAI Responses": "OpenAI Responses",
+    "Responses Endpoint (Base URL)": "Responses 端点（Base URL）",
+    "Leave empty for the official endpoint.": "留空使用官方端点。",
+    "Responses API Key": "Responses API 密钥",
     "(Optional)": "（可选）",
     "Enter a Model ID": "输入模型名",
     "Example: gpt-4o": "例如：gpt-4o",
@@ -708,7 +727,7 @@
     "Scan Depth": "扫描深度",
     "Context %": "上下文百分比",
     "Budget Cap": "Token预算上限",
-    "(0 = disabled)": "(“0”为禁用)",
+    "(0 = disabled)": "（“0”为禁用）",
     "Scan chronologically until reached min entries or token budget.": "按时间顺序扫描直到达到最少条目或词符预算。",
     "Min Activations": "最小激活数",
     "(disabled when max recursion steps are used)": "（当使用最大递归步数时禁用）",
@@ -1011,7 +1030,7 @@
     "stscript_parser_flag_replace_getvar_label": "防止 {{getvar::}} {{getglobalvar::}} 宏具有自动评估的文字宏类值。\n例如，“{{newline}}”保留为文字字符串“{{newline}}”\n\n（这是通过在内部用范围变量替换 {{getvar::}} {{getglobalvar::}} 宏来实现的。）",
     "REPLACE_GETVAR": "替换GETVAR",
     "Change Background Image": "更改背景图片",
-    "Backgrounds": "背景",
+    "Backgrounds": "背景图",
     "Background Fitting": "背景图片尺寸",
     "Classic": "经典",
     "Cover": "填充",
@@ -1310,6 +1329,11 @@
     "Use Probability": "使用概率",
     "Add Memo": "添加备忘录",
     "Additional Matching Sources": "额外匹配来源",
+    "Advanced Settings": "高级设置",
+    "Basic Matching": "基础匹配",
+    "Advanced Strategy": "高级策略",
+    "Grouping and Timing": "分组与时机",
+    "Scope Filters": "限定范围",
     "Character Personality": "角色性格",
     "Toggle entry's active state.": "切换条目激活状态。",
     "Entry Title/Memo": "条目标题/备忘录",
@@ -1349,7 +1373,16 @@
     "prompt_manager_position": "位置",
     "prompt_manager_relative": "相对",
     "prompt_manager_in_chat": "聊天中",
-    "Relative (to other prompts in prompt manager) or In-chat @ Depth.": "相对（相对于提示管理器中的其他提示）或在聊天中@深度。",
+    "Relative (to other prompts in prompt manager), In-chat @ Depth, or attached to an existing message.": "相对（相对于提示管理器中的其他提示）、在聊天中 @ 深度，或者附着到已有的聊天消息上。",
+    "Attach to existing message": "附着到已有消息",
+    "Attach to Role": "附着目标角色",
+    "Select the role of the message you want to target.": "选择你想要附着的目标消息角色。",
+    "Message Index": "消息顺序编号",
+    "Positive: count from start (1 = first). Negative: count from end (-1 = last). 0 defaults to 1. Only counts messages of selected role.": "正数从前往后数（1 = 第一条），负数从后往前数（-1 = 最后一条）。0 会按 1 处理。只计算符合所选角色的消息。",
+    "Attach Side": "附着拼接位置",
+    "Prepend to the start or append to the end of the message content.": "拼接到消息内容的开头或结尾。",
+    "Append": "后置",
+    "Prepend": "前置",
     "prompt_manager_depth": "深度",
     "0 = after the last message, 1 = before the last message, etc.": "“0”为在最后一条消息之后，“1”为在最后一条消息之前，等等。",
     "prompt_manager_order": "排序",
@@ -1512,6 +1545,21 @@
     "Confirm the edit to start a generation.": "请先确认编辑，再开始生成。",
     "You cannot send a message during a swipe-edit.": "在 swipe 编辑期间不能发送消息。",
     "Copied!": "已复制！",
+    "Swipe Selection": "Swipe 选择",
+    "Swipe ID": "Swipe ID",
+    "Jump to Swipe": "跳转到 Swipe",
+    "Jump to swipe history": "跳转到 Swipe 历史",
+    "This message has no alternate swipes yet.": "此消息还没有其他 Swipe。",
+    "Expand/Collapse": "展开/折叠",
+    "[Current]": "[当前]",
+    "(empty swipe)": "（空 Swipe）",
+    "No swipes available.": "没有可用的 Swipe。",
+    "Go": "跳转",
+    "Enter a swipe ID between 1 and ${0}.": "请输入 1 到 ${0} 之间的 Swipe ID。",
+    "Already showing swipe #${0}.": "已经在显示 Swipe #${0}。",
+    "Are you sure you want to delete swipe #${0}?": "确定要删除 Swipe #${0} 吗？",
+    "Click to jump to a swipe": "点击跳转到指定 Swipe",
+    "Click to view swipe history": "点击查看 Swipe 历史",
     "Streaming is enabled, but the version of Kobold used does not support token streaming.": "已启用流式输出，但当前使用的 Kobold 版本不支持词符流式传输。",
     "Verify that the server is running and accessible.": "请确认服务器正在运行且可访问。",
     "ST Server cannot be reached": "无法连接 ST 服务器",
@@ -1539,8 +1587,8 @@
     "Chat sync: integrity drift detected, auto-recovering.": "聊天同步：检测到完整性漂移，正在自动恢复。",
     "Chat sync: snapshot conflict detected, auto-recovering.": "聊天同步：检测到快照冲突，正在自动恢复。",
     "Chat write conflict": "聊天写入冲突",
-    "server: ${0}": "服务端:${0}",
-    "diverge: ${0}": "差异:${0}",
+    "server: ${0}": "服务端：${0}",
+    "diverge: ${0}": "差异：${0}",
     "Your messages will now be sent as ${0}": "你的消息现在将以 ${0} 发送",
     "Persona Changed": "用户设定已更改",
     "Settings could not be loaded after multiple attempts. Please try again later.": "多次尝试后仍无法加载设置。请稍后再试。",
@@ -1682,11 +1730,11 @@
     "Failed to import chat": "导入聊天失败",
     "Files": "文件",
     "Files that are not associated with chat messages or Data Bank. WILL DELETE MANUAL UPLOADS!": "未与聊天消息或数据银行关联的文件。会删除手动上传的文件！",
-    "Images": "图片",
+    "Images": "图片资源",
     "Images that are not associated with chat messages. WILL DELETE MANUAL UPLOADS!": "未与聊天消息关联的图片。会删除手动上传的文件！",
     "Chats": "聊天",
     "Chat files associated with deleted characters.": "与已删除角色相关联的聊天文件。",
-    "Group Chats": "群聊",
+    "Group Chats": "群组聊天",
     "Chat files associated with deleted groups.": "与已删除群组相关联的聊天文件。",
     "Avatar Thumbnails": "头像缩略图",
     "Thumbnails for avatars of missing or deleted characters.": "缺失或已删除角色头像的缩略图。",
@@ -1762,7 +1810,7 @@
     "Install": "安装",
     "Install for all users": "为所有用户安装",
     "Branch or tag name (optional)": "分支或标签名称（可选）",
-    "Characters": "人物",
+    "Characters": "角色卡",
     "Ambient sounds": "环境音效",
     "Background music": "背景音乐",
     "Blip sounds": "提示音",
@@ -2122,10 +2170,10 @@
     "Substitute (raw)": "替换（原始）",
     "Substitute (escaped)": "替换（转义）",
     "Ephemerality": "短暂",
-    "ext_regex_other_options_desc": "默认情况下，正则脚本将直接地、不可逆转地修改聊天文件。\r启用下方任意一或多项可以避免对聊天文件的修改，但仍然修改特定项目。",
-    "ext_regex_only_format_visual_desc": "正则仅在聊天页面生效，聊天文件内的内容不会被改变。",
+    "ext_regex_other_options_desc": "默认情况下，正则脚本将直接地、不可逆转地修改聊天文件。\r启用下方任意一或多项可以避免对聊天文件的修改，但仍然修改特定项目。三个勾选都不勾选时，规则会改写聊天记录本身。",
+    "ext_regex_only_format_visual_desc": "正则仅在聊天页面生效，聊天文件内的内容不会被改变。不会影响发送给 LLM 的内容。",
     "Only Format Display": "仅格式显示",
-    "ext_regex_only_format_prompt_desc": "聊天记录不会改变，只有在请求发送时（生成时）才会出现提示词。",
+    "ext_regex_only_format_prompt_desc": "仅作用于主聊天的出站提示词。不会应用于插件请求（子代理、记忆提取等）——那些由「仅对插件消息生效」控制。",
     "Only Format Prompt (?)": "仅格式提示词",
     "This character has embedded regex script(s).": "此角色含有内置正则脚本。",
     "Would you like to allow using them?": "你想要启用它们吗？",
@@ -2202,7 +2250,7 @@
     "Only Format Prompt": "仅格式提示词",
     "Only Format Plugin": "仅格式插件",
     "Run on Edit": "在编辑时运行",
-    "Unlimited": "无限",
+    "Unlimited": "无限制",
     "Unknown preset": "未知预设",
     "Unnamed regex script": "未命名正则脚本",
     "Already exists": "已存在",
@@ -2240,16 +2288,16 @@
     "Enter style name:": "输入样式名称：",
     "Enter new style name:": "输入新样式名称：",
     "A style with that name already exists": "同名样式已存在",
-    "sd_res_512x512": "512x512 (1:1，图标，个人信息图像)",
-    "sd_res_600x600": "600x600 (1:1，图标，个人信息图像)",
-    "sd_res_512x768": "512x768 (2:3，纵向角色卡)",
-    "sd_res_768x512": "768x512 (3:2，横向 35-mm 电影胶片)",
-    "sd_res_960x540": "960x540 (16:9，横向壁纸)",
-    "sd_res_540x960": "540x960 (9:16，纵向壁纸)",
-    "sd_res_1920x1088": "1920x1088 (16:9，1080p，横向壁纸)",
-    "sd_res_1088x1920": "1088x1920 (9:16，1080p，纵向壁纸)",
-    "sd_res_1280x720": "1280x720 (16:9，720p，横向壁纸)",
-    "sd_res_720x1280": "720x1280 (9:16，720p，纵向壁纸)",
+    "sd_res_512x512": "512x512 （1:1，图标，个人信息图像）",
+    "sd_res_600x600": "600x600 （1:1，图标，个人信息图像）",
+    "sd_res_512x768": "512x768 （2:3，纵向角色卡）",
+    "sd_res_768x512": "768x512 （3:2，横向 35-mm 电影胶片）",
+    "sd_res_960x540": "960x540 （16:9，横向壁纸）",
+    "sd_res_540x960": "540x960 （9:16，纵向壁纸）",
+    "sd_res_1920x1088": "1920x1088 （16:9，1080p，横向壁纸）",
+    "sd_res_1088x1920": "1088x1920 （9:16，1080p，纵向壁纸）",
+    "sd_res_1280x720": "1280x720 （16:9，720p，横向壁纸）",
+    "sd_res_720x1280": "720x1280 （9:16，720p，纵向壁纸）",
     "<Enter Model ID above>": "<请在上方输入模型 ID>",
     "Generating an image": "正在生成图像",
     "Delete the workflow? This action is irreversible.": "删除该工作流？此操作不可撤销。",
@@ -2278,7 +2326,7 @@
     "sd_minimal_prompt_processing_txt": "最小化响应提示词处理",
     "sd_auto_url": "例如：{{auto_url}}",
     "Authentication (optional)": "身份验证（可选）",
-    "Example: username:password": "例：用户名:密码",
+    "Example: username:password": "例：用户名：密码",
     "Important:": "重要：",
     "sd_auto_auth_warning_1": "使用",
     "sd_auto_auth_warning_2": "注意！服务器必须可从 Luker 主机访问。",
@@ -3399,6 +3447,14 @@
     "Enter the Git URL of the extension to install": "输入扩展程序的 Git URL 以安装",
     "Disclaimer:": "免责声明：",
     "Please be aware that using external extensions can have unintended side effects and may pose security risks. Always make sure you trust the source before importing an extension. We are not responsible for any damage caused by third-party extensions.": "使用外部的扩展程序可能存在意料外的副作用和安全隐患。在导入扩展程序前，请一定确认其来源可信。我们不为第三方扩展程序造成的任何损失负责。",
+    "Install a third-party extension?": "安装第三方扩展程序？",
+    "Don't show this warning again": "不再显示此警告",
+    "Yes, install it": "是，安装",
+    "No, cancel": "否，取消",
+    "The URL you provided does not seem to be an official SillyTavern extension repository.": "您提供的 URL 似乎不是官方 SillyTavern 扩展程序仓库。",
+    "Using third-party extensions can have unintended side effects and may pose security risks.": "使用第三方扩展程序可能存在意料外的副作用和安全隐患。",
+    "Always make sure you trust the source before importing an extension. We are not responsible for any damage caused by third-party extensions.": "在导入扩展程序前，请一定确认其来源可信。我们不为第三方扩展程序造成的任何损失负责。",
+    "Are you sure you want to proceed?": "您确定要继续吗？",
     "Prompt Itemization": "提示词拆分",
     "Show Raw Prompt": "显示原始提示词",
     "Copy Prompt": "复制提示词",
@@ -3597,7 +3653,7 @@
     "World Info file has no entries": "世界书文件没有任何条目",
     "Open a chat to get a name of the chat-bound lorebook": "打开一个聊天以获取绑定到该聊天的知识书名称",
     "Apply your current sorting to the \"Order\" field. The Order values will go down from the chosen number.": "将当前排序应用到“Order”字段。Order 值将从所选数字开始递减。",
-    "More than 100 entries in this world. If you don't choose a number higher than that, the lower entries will default to 0.<br />(Usual default: 100)<br />Minimum: ${0}": "此世界书有超过 100 个条目。如果不选择比它更高的数字，更靠后的条目将默认变为 0。<br />(通常默认值：100)<br />最小值：${0}",
+    "More than 100 entries in this world. If you don't choose a number higher than that, the lower entries will default to 0.<br />(Usual default: 100)<br />Minimum: ${0}": "此世界书有超过 100 个条目。如果不选择比它更高的数字，更靠后的条目将默认变为 0。<br />（通常默认值：100）<br />最小值：${0}",
     "Apply Current Sorting": "应用当前排序",
     "Apply": "应用",
     "Invalid number: ${0}": "无效数字：${0}",
@@ -3699,6 +3755,18 @@
     "Set a group chat scenario": "设置群聊背景",
     "Enter immersive mode": "进入沉浸模式",
     "Exit immersive mode": "退出沉浸模式",
+    "Keep top bar in immersive mode": "沉浸模式下保留顶部栏",
+    "When immersive mode is on, keep the top bar visible instead of hiding it": "沉浸模式开启时，顶部栏仍然可见而不会被隐藏。",
+    "Background keep-alive on mobile": "移动端后台保活",
+    "Keep AI requests running when the app or browser is in the background on mobile devices.": "当应用或浏览器在移动设备后台时，保持 AI 请求继续运行。",
+    "Background keep-alive could not be primed. Try unchecking and re-checking the option.": "后台保活预热失败，请取消勾选后重新勾选。",
+    "Background keep-alive": "后台保活",
+    "The current WebView won't be inspected until you fully restart the app. Turning it on now only covers renderers created after this point.": "当前 WebView 在你完全重启 app 之前不会被观察到。现在打开只对之后创建的渲染进程生效。",
+    "Debug recording enabled": "调试录制已开启",
+    "Picture-in-Picture: a small floating window stays on screen. Does not interrupt music.": "画中画：屏幕上多一个悬浮小窗，不会打断正在播放的音乐。",
+    "Audio: automatically keeps AI requests alive only while a message is generating. A media card appears on the lock screen during that time, and other music or video apps will be paused.": "音频：仅在消息生成期间自动保活，期间锁屏会出现一张媒体卡片，其他正在播放的音乐和视频会被暂停。",
+    "Picture-in-Picture": "画中画",
+    "Audio": "音频",
     "Current chat tools": "当前聊天工具",
     "Search current chat": "搜索当前聊天",
     "Enter keyword to search messages in this chat.": "输入关键词以搜索当前聊天消息。",
@@ -3729,7 +3797,7 @@
     "Plugin Scripts": "插件正则脚本",
     "Read-only regex rules registered by plugins/scripts at runtime.": "由插件/脚本在运行时注册的只读正则规则。",
     "No plugin scripts found": "没有找到插件脚本",
-    "ext_regex_only_format_plugin_desc": "不会修改聊天记录文件，但正则会作用于由插件请求构建器（例如 buildPresetAwarePromptMessages()）组装出来的消息。可以和其他短暂作用域同时勾选。",
+    "ext_regex_only_format_plugin_desc": "作用于插件通道：插件请求中的楼层文本、插件拼写的消息、子代理输出回流。depth 过滤按楼层在聊天中的真实位置计算。",
     "Alter Plugin Messages": "仅对插件消息生效",
     "Plugin": "插件",
     "Plugin Rules": "插件规则",
@@ -3833,7 +3901,8 @@
     "Checkpoints inherit the scenario override from their parent, and can be changed individually after that.": "Checkpoints inherit the scenario override from their parent, and can be changed individually after that.",
     "Settings": "设置",
     "Backup and Restore": "备份与恢复",
-    "Pick the data categories you want. The same selection is used for both download and restore.": "选择要包含的数据类别。下载和恢复将使用同一组选择。",
+    "Data Categories": "数据类别",
+    "This selection applies to every action below: ZIP download, ZIP restore, and LAN migration link.": "下方所有操作都会使用这组选择：下载 ZIP、从 ZIP 恢复、生成局域网迁移链接。",
     "Use Defaults": "使用默认选择",
     "Use recommended defaults": "使用推荐默认值",
     "Clear": "清空",
@@ -3937,6 +4006,7 @@
     "Scope": "范围",
     "Entry": "条目",
     "Bind Current Chat Completion Preset": "绑定当前对话补全预设",
+    "Manage Bound Chat Completion Presets": "管理已绑定的对话补全预设",
     "Clear Bound Chat Completion Preset": "清除已绑定的对话补全预设",
     "Bind Character Preset": "绑定角色预设",
     "Clear Character Preset": "清除角色预设",
@@ -3946,12 +4016,65 @@
     "No chat completion preset selected.": "未选择对话补全预设。",
     "Failed to bind character preset.": "绑定角色预设失败。",
     "This character has no bound chat completion preset.": "该角色当前没有绑定对话补全预设。",
+    "This preset is already bound to the current character card.": "该预设已经绑定到当前角色卡。",
     "Failed to clear character preset.": "清除角色预设失败。",
     "Bound chat completion preset '${0}' was not found.": "未找到已绑定的对话补全预设“${0}”。",
     "Bind current chat completion preset '${0}' to character '${1}'?": "将当前对话补全预设“${0}”绑定到角色“${1}”吗？",
+    "Preset '${0}' is already bound to '${1}'. Overwrite the card copy?": "预设“${0}”已绑定到“${1}”。是否覆盖卡上的副本？",
     "Bound preset '${0}' to '${1}'.": "已将预设“${0}”绑定到“${1}”。",
     "Clear bound chat completion preset '${0}' from '${1}'?": "要从“${1}”清除已绑定预设“${0}”吗？",
+    "Clear ALL bound chat completion presets from '${0}'?": "清除“${0}”上所有已绑定的对话补全预设？",
     "Cleared bound preset from '${0}'.": "已清除“${0}”的绑定预设。",
+    "Cleared all bound presets from '${0}'.": "已清除“${0}”的所有绑定预设。",
+    "Card-bound presets for '${0}'": "“${0}”的角色卡绑定预设",
+    "Set as default": "设为默认",
+    "Overwrite from current": "覆盖为当前",
+    "Overwrite this card slot with the currently-selected preset's body.": "用当前选中的预设内容覆盖该角色卡预设槽。",
+    "Update from local": "从本地更新",
+    "No local preset with the same name.": "本地没有同名的预设。",
+    "No card-bound presets yet.": "尚未绑定任何角色卡预设。",
+    "Add from local preset:": "从本地预设添加：",
+    "— select —": "— 请选择 —",
+    "Delete Bound Preset": "删除绑定预设",
+    "Delete card-bound preset '${0}'. What should happen to its current contents?": "删除角色卡绑定预设“${0}”。要如何处理它当前的内容？",
+    "Save to global preset": "保存到全局预设",
+    "Discard": "丢弃",
+    "Save to Global Preset": "保存到全局预设",
+    "Enter a name for the global preset. The card-bound slot will be removed after saving.": "为全局预设输入名称。保存后角色卡绑定槽位将被移除。",
+    "Preset name already exists": "预设名称已存在",
+    "A global preset named '${0}' already exists.": "已存在名为“${0}”的全局预设。",
+    "Overwrite": "覆盖",
+    "Cannot read snapshot for '${0}'.": "无法读取“${0}”的快照。",
+    "Preset manager unavailable.": "预设管理器不可用。",
+    "Saved '${0}' to global preset '${1}' and unbound from character.": "已将“${0}”保存为全局预设“${1}”并从角色卡解绑。",
+    "Save to global preset cancelled.": "已取消保存到全局预设。",
+    "Clear card-bound presets for '${0}'": "清理“${0}”的角色卡绑定预设",
+    "Choose what to do with each slot. Saved slots become global presets you can reuse on any character. Discarded slots are permanently deleted.": "为每一个槽位选择处理方式。选择「保存」的槽位将变成任意角色都能复用的全局预设，选择「丢弃」的槽位则会被永久删除。",
+    "Save all to global": "全部保存为全局",
+    "Discard all": "全部丢弃",
+    "Global preset name": "全局预设名称",
+    "This slot is the auto-apply default on character load.": "载入角色时会自动应用该槽位。",
+    "Overwrite existing global presets?": "覆盖已存在的全局预设？",
+    "The following global presets already exist and will be overwritten if you continue.\n\n${0}": "以下全局预设已经存在，继续操作会将其覆盖。\n\n${0}",
+    "Overwrite all": "全部覆盖",
+    "Empty global preset name for slot '${0}'.": "槽位“${0}”的全局预设名称为空。",
+    "Cannot read snapshot for slot '${0}'.": "无法读取槽位“${0}”的快照。",
+    "Failed to save slot '${0}' to global preset '${1}': ${2}": "将槽位“${0}”保存为全局预设“${1}”失败：${2}",
+    "Failed to clear card-bound presets: ${0}": "清理角色卡绑定预设失败：${0}",
+    "Cleared ${0} card-bound preset(s) from '${1}'. ${2} saved to global preset library.": "已清理“${1}”上的 ${0} 个角色卡绑定预设，其中 ${2} 个已保存到全局预设库。",
+    "Cleared ${0} card-bound preset(s) from '${1}'.": "已清理“${1}”上的 ${0} 个角色卡绑定预设。",
+    "Cannot delete card-bound preset from this button. Use the \"Manage Bound Chat Completion Presets\" dialog instead.": "无法通过此按钮删除角色卡绑定预设。请改用“管理已绑定的对话补全预设”对话框。",
+    "Overwrite Bound Preset": "覆盖已绑定预设",
+    "Overwrite the card copy of '${0}' with current settings?": "用当前设置覆盖角色卡上的“${0}”？",
+    "Select a local preset to add.": "请选择一个要添加的本地预设。",
+    "Added '${0}' to card-bound presets.": "已将“${0}”添加到角色卡绑定预设。",
+    "Card-bound preset '${0}' overwritten with current settings.": "已用当前设置覆盖角色卡绑定预设“${0}”。",
+    "Card-bound preset '${0}' synced from local.": "已从本地同步角色卡绑定预设“${0}”。",
+    "Rename card-bound preset": "重命名角色卡绑定预设",
+    "Card-bound preset renamed": "角色卡绑定预设已重命名",
+    "Character card not found": "未找到角色卡",
+    "Local preset '${0}' not found.": "未找到本地预设“${0}”。",
+    "Failed to read current preset body.": "无法读取当前预设内容。",
     "Character Card Bound": "角色卡绑定",
     "Preset from current character card": "当前预设来自角色卡内嵌绑定",
     "Import Data ZIP": "导入 Data ZIP",
@@ -3967,6 +4090,12 @@
     "This viewer shows frontend console logs captured in this app session.": "该查看器显示在本次应用会话中捕获的前端控制台日志。",
     "Verbose frontend debug logs are off. Only frontend errors are captured until you enable them in User Settings.": "前端详细调试日志当前已关闭。启用用户设置中的该开关前，只会捕获前端错误。",
     "Frontend debug logs": "前端调试日志",
+    "Android debug recording": "Android 调试记录",
+    "Record additional Android-side diagnostics for crash reports. Off by default. Turn on and reproduce to get more details.": "为崩溃报告记录额外的 Android 端诊断信息。默认关闭。打开后复现问题以获得更详细的信息。",
+    "Takes effect after the next app restart. Also enables in-app WebView CDP diagnostics collection while on.": "开关切换后需重启应用才会生效。开启期间同时启用应用内 WebView CDP 诊断采集。",
+    "Debug logs export started.": "调试日志导出已开始。",
+    "Export started": "导出已开始",
+    "Failed to export debug logs.": "导出调试日志失败。",
     "Export Debug Logs": "导出调试日志",
     "Export a bundled debug report for troubleshooting.": "导出用于故障排查的调试日志打包文件。",
     "Debug logs have been exported.": "调试日志已导出。",
@@ -4026,6 +4155,15 @@
     "Importing ${0}...": "正在导入 ${0}…",
     "Uploading ${0}: ${1}% (${2} / ${3})": "正在上传 ${0}：${1}%（${2} / ${3}）",
     "Processing ${0}...": "正在处理 ${0}…",
+    "Downloading ${0}...": "正在下载 ${0}…",
+    "Analyzing ${0}: ${1} / ${2} entries (${3}%)": "正在分析 ${0}：${1} / ${2} 项（${3}%）",
+    "Analyzing ${0}...": "正在分析 ${0}…",
+    "Snapshotting existing data: ${0} / ${1} (${2}%)": "正在快照现有数据：${0} / ${1}（${2}%）",
+    "Snapshotting existing data...": "正在快照现有数据…",
+    "Restoring files: ${0} / ${1} (${2}%)": "正在恢复文件：${0} / ${1}（${2}%）",
+    "Restoring files...": "正在恢复文件…",
+    "Finalizing restore...": "正在收尾恢复…",
+    "migration archive": "迁移归档",
     "Network error during upload": "上传出现网络错误",
     "Upload aborted": "上传已中止",
     "Import completed": "导入完成",
@@ -4061,8 +4199,8 @@
     "Message generation is in progress...": "回复生成进行中...",
     "Message generation failed.": "回复生成失败。",
     "Server cannot be reached.": "无法连接服务器。",
-    "Custom Models (Current Source)": "自定义模型（当前来源）",
-    "One model ID per line. Applies to the currently selected API source.": "每行一个模型 ID。仅应用到当前选中的 API 来源。",
+    "Custom Models": "自定义模型",
+    "One model ID per line. Saved with the current connection profile.": "每行一个模型 ID。随当前 API 连接配置一起保存。",
     "Apply Custom Models": "应用自定义模型",
     "Custom models updated.": "自定义模型已更新。",
     "Link current World Info to preset": "将当前世界书绑定到预设",
@@ -4101,7 +4239,6 @@
     "Create a one-time migration link on the source instance.": "在源实例上创建一次性迁移链接。",
     "Paste a one-time migration link from another Luker instance.": "粘贴来自另一台 Luker 实例的一次性迁移链接。",
     "Migrate from Link": "从链接迁移",
-    "The current category selection is embedded into newly created migration links.": "当前选择的数据分类会被写入新创建的迁移链接。",
     "The selected restore mode still applies when importing from a migration link.": "从迁移链接导入时，当前选择的恢复模式仍然生效。",
     "Migration link copied to clipboard.": "迁移链接已复制到剪贴板。",
     "Migration link created. Copy it from the field below.": "迁移链接已创建，请从下方输入框复制。",
@@ -4161,7 +4298,7 @@
     "Failed to restore World/Lorebook.": "恢复世界书失败。",
     "File is not valid: ${file.name}": "文件无效：${file.name}",
     "Invalid number: ${result}": "无效数字：${result}",
-    "More than 100 entries in this world. If you don't choose a number higher than that, the lower entries will default to 0.<br />(Usual default: 100)<br />Minimum: ${entryCount}": "此世界书有超过 100 个条目。如果不选择比它更高的数字，更靠后的条目将默认变为 0。<br />(通常默认值：100)<br />最小值：${entryCount}",
+    "More than 100 entries in this world. If you don't choose a number higher than that, the lower entries will default to 0.<br />(Usual default: 100)<br />Minimum: ${entryCount}": "此世界书有超过 100 个条目。如果不选择比它更高的数字，更靠后的条目将默认变为 0。<br />（通常默认值：100）<br />最小值：${entryCount}",
     "Move/Copy '${sourceName}' to:": "将 '${sourceName}' 移动/复制到：",
     "No world found named: ${worldName}": "未找到名为 ${worldName} 的世界书",
     "Source lorebook '${sourceName}' not found.": "未找到源世界书 '${sourceName}'。",
@@ -4390,7 +4527,7 @@
     "Aborting populateSideBar due to process id mismatch": "由于 populateSideBar ID 不匹配，中止填充侧边栏",
     "Add character names to completion objects.": "将角色名称添加到补全对象中。",
     "Adds a shadow to the character sprite.": "为角色立绘添加阴影。",
-    "Advanced": "高端",
+    "Advanced": "高级",
     "Alignment for rank nodes.": "对排名节点的对齐方式。",
     "Allocates a portion of the response length for thinking (low: 10%, medium: 25%, high: 50%). Other options are model-dependent.": "分配部分回应长度用于推理功能（低：10%、中：25%、高：50%）。其他选项依模型而异。",
     "Allow Jailbreak": "允许越狱",
@@ -4945,6 +5082,8 @@
     "Prompt Tokens": "提示词令牌",
     "Completion Tokens": "补全令牌",
     "Total Tokens": "总令牌数",
+    "Finish Reason": "结束原因",
+    "Provider Reason": "原始结束原因",
     "Cache Read": "缓存读取",
     "Cache Write": "缓存写入",
     "chars": "字符",
@@ -4956,11 +5095,22 @@
     "No wire messages.": "无出站消息。",
     "Other Params": "其他参数",
     "Response Body": "响应正文",
-    "(empty)": "(空)",
+    "(empty)": "（空）",
     "Search source / model / messages / response...": "搜索 来源 / 模型 / 消息 / 响应…",
     "Search in this request...": "在此请求内搜索…",
     "Function Call": "函数调用",
     "function calls": "次函数调用",
+    "reasoning parts": "段思考",
+    "Reasoning": "思考",
+    "Thinking": "思考块",
+    "Redacted Thinking": "隐去的思考",
+    "Reasoning Details": "思考详情",
+    "Signature": "签名",
+    "Data": "数据",
+    "reasoning": "思考",
+    "This message carries reasoning artifacts": "此消息附带思考数据",
+    "(empty thinking body)": "（思考正文为空）",
+    "(no entries)": "（无条目）",
     "Failed to load request details.": "加载请求详情失败。",
     "Type": "类型",
     "Image": "图像",
@@ -4971,6 +5121,24 @@
     "Output Format": "输出格式",
     "Output Size": "输出大小",
     "Dimensions": "尺寸",
+    "Embedding": "嵌入",
+    "Rerank": "重排序",
+    "Rerank Query": "重排查询",
+    "Documents": "文档",
+    "Search Text": "搜索文本",
+    "Input Items": "输入项",
+    "(no input captured)": "（未记录输入）",
+    "Reranked Results": "重排结果",
+    "Top Hits": "命中结果",
+    "idx": "索引",
+    "Collection": "集合",
+    "Collections": "集合列表",
+    "Operation": "操作",
+    "Route": "路径",
+    "Input Count": "输入数量",
+    "Input Chars": "输入字符数",
+    "Result Count": "结果数量",
+    "Vector Dim": "向量维度",
     "Rerank settings": "重排序设置",
     "Enable Rerank": "启用重排序",
     "Rerank Source": "重排序来源",
@@ -5065,7 +5233,7 @@
     ,"On": "开"
     ,"currently On": "当前：开"
     ,"currently Off": "当前：关"
-    ,"New value:": "新值:"
+    ,"New value:": "新值："
     ,"Mixed values across selected entries": "各条目当前值不一致"
     ,"For each option: choose Keep / On / Off": "每行可选：保持不变 / 开 / 关"
     ,"Select…": "选择…"
@@ -5073,7 +5241,7 @@
     ,"Please choose a value": "请选择一个值"
     ,"Invalid value": "输入无效"
     ,"Set ${0}": "设置 ${0}"
-    ,"Updated ${0} entries: ${1}": "已更新 ${0} 个条目: ${1}"
+    ,"Updated ${0} entries: ${1}": "已更新 ${0} 个条目： ${1}"
     ,"Reverted ${0} entries": "已撤销 ${0} 个条目"
     ,"No changes — all selected entries already had this value": "无变化 — 所有选中条目都已是该值"
     ,"No changes — all options are set to Keep": "无变化 — 所有选项都是保持不变"
@@ -5091,7 +5259,7 @@
     ,"var_ops_panel.placeholder.path": "路径（可选，如 alice.hp）"
     ,"var_ops_panel.placeholder.value": "值"
     ,"Fast token preview": "快速 token 预览"
-    ,"fast_token_preview_tooltip": "用前端字节估算替代分词器接口调用。更快但精度降低。logprobs 和 /tokens 斜杠命令的精度会下降。"
+    ,"fast_token_preview_tooltip": "使用快速的字节估算代替计数分词器。速度更快但精度较低，不影响编码分词器。"
     ,"Embedding": "嵌入"
     ,"Rerank": "重排序"
     ,"Embedding Profile": "嵌入配置"
@@ -5140,8 +5308,10 @@
     ,"A profile with this name already exists.": "已存在同名配置。"
     ,"Default tools for all agents": "全 agent 默认工具"
     ,"Default tools for all nodes": "全节点默认工具"
-    ,"Each agent can override these defaults below. Leave empty to keep tools off for all agents.": "下方每个 agent 可以单独覆盖这里的默认值。留空 = 所有 agent 都不启用工具。"
-    ,"Each node can override these defaults below. Leave empty to keep tools off for all nodes.": "下方每个节点可以单独覆盖这里的默认值。留空 = 所有节点都不启用工具。"
+    ,"Every agent can call these tools across multiple rounds by default. Override per agent on the Agents tab.": "所有 agent 默认可跨多轮调用这些工具。各 agent 可在 Agents 标签页单独覆盖。"
+    ,"No default tools set — every agent runs without tools. Enable defaults here to let agents call tools across multiple rounds; each agent can still override on the Agents tab.": "未设置默认工具——所有 agent 均不启用工具。在此启用默认后 agent 可以跨多轮调用工具；各 agent 仍可在 Agents 标签页单独覆盖。"
+    ,"Every node can call these tools across multiple rounds by default. Override per node on the Agents tab.": "所有节点默认可跨多轮调用这些工具。各节点可在 Agents 标签页单独覆盖。"
+    ,"No default tools set — every node runs without tools. Enable defaults here to let nodes call tools across multiple rounds; each node can still override on the Agents tab.": "未设置默认工具——所有节点均不启用工具。在此启用默认后节点可以跨多轮调用工具；各节点仍可在 Agents 标签页单独覆盖。"
     ,"Enable all": "全部启用"
     ,"Clear": "清空"
     ,"Enable defaults": "启用默认"
@@ -5153,13 +5323,18 @@
     ,"Loop Orchestration": "循环编排"
     ,"Loop Agent": "循环 Agent"
     ,"Loop tools": "循环工具"
-    ,"note (persistent notes)": "note(持久化笔记)"
-    ,"chat (in-chat history)": "chat(聊天历史)"
-    ,"lorebook (world info)": "lorebook(世界书)"
-    ,"memory (memory-graph)": "memory(记忆图)"
-    ,"search (web search)": "search(联网搜索)"
+    ,"World book filter (applies to all agents in this preset)": "世界书过滤（该预设下所有 agent 生效）"
+    ,"Book name regex (multiline, any line matches → whole book filtered)": "书名正则（多行，任一命中即拦整本书）"
+    ,"Entry name regex (multiline, matched against entry comment)": "条目名正则（多行，匹配 entry comment）"
+    ,"Empty field = no filtering on that dimension; invalid regex lines are skipped with a console warning.": "留空 = 该维度不过滤；非法正则行会跳过并在控制台打 warn。"
+    ,"note (persistent notes)": "note（持久化笔记）"
+    ,"chat (in-chat history)": "chat（聊天历史）"
+    ,"lorebook (world info)": "lorebook（世界书）"
+    ,"custom (extension + profile tools)": "custom（扩展与 profile 工具）"
+    ,"memory (memory-graph)": "memory（记忆图）"
+    ,"search (web search)": "search（联网搜索）"
     ,"terminator": "终止器"
-    ,"(forced on)": "(强制开启)"
+    ,"(forced on)": "（强制开启）"
     ,"Loop API preset (Connection profile, empty = global orchestration API preset)": "循环 API 预设（Connection profile，留空 = 全局编排 API 预设）"
     ,"Loop preset (params + prompt, empty = global orchestration preset)": "循环预设（参数 + prompt，留空 = 全局编排预设）"
     ,"Loop system prompt": "循环 system prompt"
@@ -5167,6 +5342,9 @@
     ,"Loop wall-clock budget (seconds)": "循环 wall-clock 预算（秒）"
     ,"Workflow": "工作流"
     ,"Agent Presets": "Agent 预设"
+    ,"Identity templates — tools attach to nodes, not to presets.": "身份模板——工具挂在节点上，不挂在预设上。"
+    ,"Used by nodes:": "被节点引用："
+    ,"Not referenced by any node.": "未被任何节点引用。"
     ,"Add Stage": "加 Stage"
     ,"Add Node": "加节点"
     ,"Stage ID": "Stage ID"
@@ -5219,7 +5397,7 @@
     ,"User": "用户"
     ,"Assistant": "助手"
     ,"round ${0}": "第 ${0} 轮"
-    ,"(empty)": "(空)"
+    ,"(empty)": "（空）"
     ,"Todo Board": "任务看板"
     ,"Todo board is empty.": "任务看板为空。"
     ,"Planner Rounds": "Planner 轮次"
@@ -5235,13 +5413,13 @@
     ,"done": "完成"
     ,"blocked": "阻塞"
     ,"dropped": "已丢弃"
-    ,"(none)": "(无)"
+    ,"(none)": "（无）"
     ,"Director (multi-agent)": "导演模式（多 agent）"
     ,"Main agent": "主代理"
     ,"Main agent tools": "主代理工具"
     ,"Default tools": "默认工具"
     ,"Inherit": "继承"
-    ,"Each agent can override these defaults below. The main agent inherits unless it has its own override.": "下方每个 agent 可以单独覆盖这里的默认值。主代理也继承默认值，除非它自己设置了覆盖。"
+    ,"Every agent can call these tools by default. Override per agent on the Agents tab; the main agent inherits unless it has its own override.": "所有 agent 默认可调用这些工具。各 agent 可在 Agents 标签页单独覆盖；主 agent 若无自身覆盖则继承此默认。"
     ,"Sub-agents": "子代理"
     ,"Add sub-agent": "添加子代理"
     ,"Sub-agent ID": "子代理 ID"
@@ -5258,7 +5436,10 @@
     ,"Reset main-agent system prompt to default? This overwrites the current text.": "重置主代理系统提示词为默认值？这会覆盖当前文本。"
     ,"Reset main-agent system prompt to default": "已重置主代理系统提示词为默认值"
     ,"Limits": "上限"
-    ,"Reset Global": "重置全局配置"
+    ,"Save To Global": "保存到全局"
+    ,"Save To Character Override": "保存到角色卡覆写"
+    ,"Clear presets from this card": "清除角色卡上的预设"
+    ,"Manage skills...": "管理技能..."
     ,"Notes": "笔记"
     ,"Open notes": "未结清"
     ,"Closed notes": "已关闭"
@@ -5385,6 +5566,13 @@
     ,"Working...": "处理中…"
     ,"No saved sessions": "没有已保存的会话"
     ,"New session": "新建会话"
+    ,"Import chat": "导入对话"
+    ,"Import selected": "导入选中"
+    ,"No chat is currently open": "当前没有打开的聊天"
+    ,"The current chat has no importable messages": "当前聊天没有可导入的消息"
+    ,"No messages selected": "没有选中任何消息"
+    ,"(${0} messages)": "（共 ${0} 条消息）"
+    ,"Imported ${0} message(s)": "已导入 ${0} 条消息"
     ,"(None)": "（无）"
     ,"Pending changes": "待应用的修改"
     ,"Reject": "拒绝"
@@ -5434,6 +5622,12 @@
     ,"Max request retries (0 = disabled)": "请求重试次数上限（0 表示关闭）"
     ,"Applies to both text and image generation. Retries on network errors and rate-limit / server errors. Streaming responses are not retried after the stream begins.": "对文本生成和图像生成请求都生效。遇到网络错误、上游限流或服务器错误时会自动重试。流式响应开始后断开不会重试。"
     ,"Max request retries": "请求重试次数上限"
+    ,"Retry status whitelist": "重试状态码白名单"
+    ,"Whitelist accepts comma-separated HTTP status codes and ranges (100–599). Examples: 429, 500-599, or 429, 500-504. Leave empty to retry the default set (429 and any 5xx). When non-empty, only listed codes are retried.": "白名单接受用逗号分隔的 HTTP 状态码或范围（100–599）。例如：429、500-599、429, 500-504。留空则重试默认集合（429 与所有 5xx）；非空则只重试列出的状态码。"
+    ,"Auto-continue when the response is truncated": "回复被截断时自动继续"
+    ,"Max auto-continue attempts": "最大自动继续次数"
+    ,"Main-chat only. Fires on output cap or safety cutoff. Stops if the last round produced no new content. Counter resets on user input, chat switch, or a normal-finish reply.": "仅作用于主聊天。在触及输出上限或被安全策略截断时触发。若上一轮未产出任何新内容则停止。计数在用户发送新消息、切换聊天或收到正常结束的回复时重置。"
+    ,"Auto-continue on truncated": "截断时自动继续"
     ,"Request failed": "请求失败"
     ,"Image generation failed": "图像生成失败"
     ,"Retrying request… (${0}/${1})": "正在重试请求……（第 ${0}/${1} 次）"
@@ -5444,6 +5638,13 @@
     ,"(untitled)": "（未命名）"
     ,"Delete this session": "删除该会话"
     ,"Reference preset:": "参考预设："
+    ,"What is a reference preset?": "什么是参考预设？"
+    ,"A reference preset is a separate preset you pick as a comparison baseline. The AI can:": "参考预设是你额外选定的一份预设，用来作为对照基准。AI 可以："
+    ,"Read its fields (prompts, sampler settings, etc.) as context.": "读取它的字段（提示词、采样参数等）作为参考。"
+    ,"Diff your target preset against it to spot differences.": "把目标预设与它进行差异对比，找出不同之处。"
+    ,"Copy specific fields from it into your target preset.": "把它的特定字段复制到目标预设中。"
+    ,"You can merge the strengths of different presets, carrying one preset's ideas and content into another.": "可将不同预设的优点融合起来，将一个预设的思想、内容迁移到另一个预设。"
+    ,"Pick \"(none)\" to skip — the AI will edit your target preset alone.": "选「（无）」即跳过对比，AI 只在目标预设上修改。"
     ,"Editing mode:": "编辑模式："
     ,"Completion Preset Assistant — AI iteration": "聊天补全预设助手 — AI 迭代"
     ,"Describe what to change in the preset...": "描述要修改的预设内容..."
@@ -5467,10 +5668,10 @@
     ,"Preview unavailable": "预览不可用"
     ,"Max context unlocked": "解锁最大上下文"
     ,"No data": "暂无数据"
-    ,"(was ${0} → now ${1})": "(待修改:${0} → ${1})"
+    ,"(was ${0} → now ${1})": "（待修改：${0} → ${1}）"
     ,"No preset loaded.": "未加载预设。"
     ,"Live target preview": "实时目标预览"
-    ,"Pending applied (preview):": "应用后(预览):"
+    ,"Pending applied (preview):": "应用后（预览）:"
     ,"Resize columns": "拖动调整宽度"
     ,"New messages while you were on Preview": "在预览页面时收到的新消息"
     ,"Schema": "Schema"
@@ -5482,6 +5683,7 @@
     ,"Loop agent": "循环代理"
     ,"Prompt preset": "提示词预设"
     ,"API preset": "API 预设"
+    ,"API preset (Connection profile)": "API 预设（Connection profile）"
     ,"Max rounds": "最大轮次"
     ,"Wall-clock budget (s)": "时长预算（秒）"
     ,"System prompt": "系统提示词"
@@ -5500,7 +5702,7 @@
     ,"Character fields": "角色字段"
     ,"Bound lorebook": "绑定世界书"
     ,"No character loaded.": "未加载角色。"
-    ,"(click to expand)": "(点击展开)"
+    ,"(click to expand)": "（点击展开）"
     ,"World book: ${0}": "世界书：${0}"
     ,"Auto-apply AI proposed changes": "自动应用 AI 提议的变更"
     ,"Draft (not applied)": "草稿（未应用）"
@@ -5529,21 +5731,19 @@
     ,"Apply failed: ${0}": "应用失败：${0}"
     ,"Applied ${0} edit(s) to ${1}": "已应用 ${0} 条编辑到 ${1}"
     ,"Applied ${0} of ${1} edit(s) to ${2}; ${3} skipped": "已应用 ${0}/${1} 条编辑到 ${2};${3} 条跳过"
-    ,"Applied ${0} of ${1} change(s); ${2} skipped": "已应用 ${0}/${1} 项变更;${2} 项跳过"
+    ,"Applied ${0} of ${1} change(s); ${2} skipped": "已应用 ${0}/${1} 项变更；${2} 项跳过"
     ,"No edits applied to ${0}: all ${1} were skipped (conflicts or already in desired state)": "未应用任何编辑到 ${0}：全部 ${1} 条都被跳过（冲突或已是期望状态）"
     ,"No edits applied: all ${0} were skipped (conflicts or already in desired state)": "未应用任何编辑：全部 ${0} 条都被跳过（冲突或已是期望状态）"
     ,"Edit error: ${0}": "编辑错误：${0}"
-    ,"Suggested actions: ${0}": "建议操作：${0}"
-    ,"Continuing...": "继续中……"
     ,"Failed to save preset: ${0}": "保存预设失败：${0}"
     ,"Failed to save schema: ${0}": "保存结构失败：${0}"
     ,"Failed to save profile: ${0}": "保存配置失败：${0}"
     ,"Failed to save character: ${0}": "保存角色失败：${0}"
     ,"Session finalized": "会话已完成"
     ,"No presets": "暂无预设"
-    ,"Field updated: ${0}": "字段已更新:${0}"
+    ,"Field updated: ${0}": "字段已更新：${0}"
     ,"Show ${0} more entries": "展开剩余 ${0} 条"
-    ,"Working profile reset to a blank shell — building this card's orchestration from scratch.": "工作中的配置已重置为空白模板,将从零开始为这张角色卡编写编排。"
+    ,"Working profile reset to a blank shell — building this card's orchestration from scratch.": "工作中的配置已重置为空白模板，将从零开始为这张角色卡编写编排。"
     ,"Working profile reset to match the current global profile — adjust from there.": "工作中的配置已重置为当前全局配置——请在此基础上调整。"
     ,"Schema reset to a blank shell — building from scratch.": "结构已重置为空白模板——从零开始搭建。"
     ,"Schema reset to match the current global schema — adjust from there.": "结构已重置为当前全局结构——请在此基础上调整。"
@@ -5554,16 +5754,16 @@
     ,"✓ Applied at ${0}": "✓ 已应用于 ${0}"
     ,"Apply ${0}": "应用 ${0}"
     ,"Rollback this round": "回退本轮"
-    ,"Roll back ${0} change(s) from this round?": "确认回退本轮的 ${0} 项变更?"
+    ,"Roll back ${0} change(s) from this round?": "确认回退本轮的 ${0} 项变更？"
     ,"Rolled back ${0} change(s).": "已回退 ${0} 项变更。"
-    ,"Batch rollback finished with ${0} failure(s).": "批量回退完成,${0} 项失败。"
-    ,"(untitled entry)": "(无标题条目)"
+    ,"Batch rollback finished with ${0} failure(s).": "批量回退完成，${0} 项失败。"
+    ,"(untitled entry)": "（无标题条目）"
     ,"${0} entries": "${0} 条"
     ,"${0} pending": "${0} 项待批准"
     ,"${0} draft": "${0} 项草稿"
     ,"Error: ${0}": "错误：${0}"
     ,"Auto-continue": "自动续轮"
-    ,"AI read the indicated data and is waiting to act on the result next round.": "AI 读取了相关数据,等待下一轮根据结果调整。"
+    ,"AI read the indicated data and is waiting to act on the result next round.": "AI 读取了相关数据，等待下一轮根据结果调整。"
     ,"Just imported this card — review the baseline and suggest tweaks.": "刚导入这张卡——回顾基础设定并提出调整建议。"
 
     ,"Continue iteration": "继续迭代"
@@ -5622,6 +5822,10 @@
     ,"Upsert preset": "设置预设"
     ,"Remove preset": "移除预设"
     ,"Simulate orchestration": "模拟编排"
+    ,"Set lorebook book filter": "设置世界书书名过滤"
+    ,"Set lorebook entry filter": "设置世界书条目过滤"
+    ,"Clear lorebook book filter": "清除世界书书名过滤"
+    ,"Clear lorebook entry filter": "清除世界书条目过滤"
 
     ,"List world books": "列出世界书"
     ,"List lorebook entries": "列出世界书条目"
@@ -5663,6 +5867,7 @@
 
     ,"(no effective change)": "（无实际变更）"
     ,"Clear all session history?": "清空所有会话历史？"
+    ,"Save failed — close anyway and lose this turn?": "保存失败——仍要关闭并丢弃本轮内容吗？"
 
     ,"Apply ${0} to \"${1}\"": "将 ${0} 应用到「${1}」"
     ,"Apply ${0} changes (${1})": "应用 ${0} 项变更（${1}）"
@@ -5702,4 +5907,386 @@
     ,"(unnamed character)": "（未命名角色）"
     ,"All card fields empty.": "角色卡所有字段均为空。"
     ,"Alternate greetings": "备用问候语"
+    ,"What preset should I use for the Agent?": "Agent 这里该挂什么样的提示词预设？"
+    ,"What preset should I use here?": "这里该挂什么样的提示词预设？"
+    ,"This selector is for the preset the plugin uses to do its own work — editing configs, editing schemas, extracting facts, building recall queries, etc. It is NOT for drafting RP content.": "这一栏选的是插件自己干活时用的预设——改配置、改 Schema、抽事实、构造召回查询等等，不是用来产出 RP 正文的。"
+    ,"A clean preset works best here: one that contains only jailbreak / general unblock prompts, with no RP style instructions, character voice, or narrative format requirements.": "这里最适合挂一份干净预设：只保留越狱/通用破限提示词，不含 RP 文风指令、角色语态、叙事格式要求。"
+    ,"Why? RP presets often force an output format (mandatory schema blocks, forced thinking chains) that conflicts with the structured tool calls these plugins use. Style instructions can also leak into config edits and produce odd results.": "原因：日常 RP 预设常常会强制输出格式（强制 schema 块、强制思维链），与这些插件用的结构化 tool call 互相打架；文风指令也容易渗进配置改写里，结果稀奇古怪。"
+    ,"Two ways to get a clean preset:": "两种拿到干净预设的方式："
+    ,"Click \"Import plugin-only preset\" below — imports a pre-built clean preset bundled with Luker, then selects it here.": "点下面的「导入 plugin-only 预设」——一键导入 Luker 内置的现成干净预设，并自动选中。"
+    ,"Open the Completion Preset Assistant and start a new session in \"Jailbreak-only\" mode — it will derive a clean version from your existing RP preset. Your original preset stays untouched.": "打开「聊天补全预设助手」，新开一个「仅保留破限」模式的会话——它会从你现有的 RP 预设派生一份干净版本，原预设保持不动。"
+    ,"This selector is for the preset an Agent uses to draft content. Unlike iteration-AI presets, the Agent SHOULD use your RP-style instructions — jailbreak, NSFW guidance, style/voice rules, anti-cliché instructions, etc.": "这一栏选的是 Agent 起草正文时用的预设。和插件迭代 AI 不一样，Agent 这里需要你的 RP 类指令——越狱、NSFW 指导、文风/语态规则、反八股指令等等。"
+    ,"But a raw daily RP preset is also not the right fit: instructions that force an output schema or a fixed thinking-chain format will block the agent's tool calls, and character/world-info that the agent framework already injects will get duplicated.": "但是直接挂日常 RP 预设也不合适：强制输出 schema、固定思维链格式之类的指令会顶坏 Agent 的 tool call；角色卡描述、世界书等占位符在 Agent 框架里已经会被注入一次，原样保留会被重复注入。"
+    ,"Recommended: derive an Agent-friendly preset from your RP preset. Open the Completion Preset Assistant, start a new session in \"Adapt for orchestrator\" mode, and ask it to convert. It will keep your style / jailbreak / anti-cliché instructions while disabling format-forcing prompts and duplicate injections. The original preset stays untouched.": "建议：从你的 RP 预设派生一份 Agent 友好版本。打开「聊天补全预设助手」，新开一个「编排器适配」模式的会话，让它帮你改造——它会保留文风 / 越狱 / 反八股指令，同时禁用会强制格式的提示词和重复注入。原预设保持不动。"
+    ,"For the full multi-Agent setup walkthrough, see the multi-Agent onboarding recipe in the documentation.": "完整的多 Agent 配置流程请见文档中的「多 Agent 上手指南」。"
+    ,"Preset manager unavailable.": "预设管理器不可用。"
+    ,"Failed to save the \"{name}\" preset.": "保存「{name}」预设失败。"
+    ,"A preset named \"{name}\" already exists. Overwrite it with the bundled version, or keep your existing copy and just select it?": "已存在名为「{name}」的预设。要用 Luker 内置版本覆盖，还是保留你现有的版本并直接选中？"
+    ,"Overwrite with bundled version": "用内置版本覆盖"
+    ,"Keep existing": "保留现有"
+    ,"Overwrote preset: {name}": "已覆盖预设：{name}"
+    ,"Selecting your existing \"{name}\" preset.": "已为你选中现有的「{name}」预设。"
+    ,"Import plugin-only preset": "导入 plugin-only 预设"
+    ,"Failed to download the \"{name}\" preset.": "下载「{name}」预设失败。"
+    ,"Imported preset: {name}": "已导入预设：{name}"
+    ,"This selector is for the preset a Director-mode Agent uses (main agent or a sub-agent). Director already injects the full RP context (character card, persona, world info, chat history) inside a <story_context> envelope before the agent runs — so the agent's own preset does NOT need any character / world / persona placeholders. Adding them would only re-inject the same content twice and burn tokens.": "这一栏选的是 Director 模式 Agent（主 Agent 或 sub-agent）用的预设。Director 在 Agent 运行前已经把完整 RP 上下文（角色卡、persona、世界书、聊天记录）整段塞进 <story_context> 信封里——所以 Agent 自己这份预设不需要任何角色卡/世界书/persona 占位符，加了只会把同样的内容重复注入一次，白烧 token。"
+    ,"What this slot SHOULD carry: jailbreak / content-permission instructions that wrap the <story_context> block, plus the chatHistory marker so the envelope lands in the right place. Style / voice / anti-cliché rules normally belong in the agent's system prompt, not here.": "这一栏该装的是什么：包在 <story_context> 块外面的越狱/内容许可指令，加上 chatHistory 占位符让信封落到合适的位置。文风/语态/反八股规则正常应该写在 Agent 的系统提示词里，不属于这里。"
+    ,"Two ways to get a Director-friendly preset:": "两种拿到 Director 友好预设的方式："
+    ,"Click \"Import agent-director preset\" below — imports a minimal Luker-bundled preset (marker-free, permission text only) and selects it here. Good as a quick start.": "点下面的「导入 agent-director 预设」——一键导入 Luker 内置的极简预设（不含占位符，只保留许可文本），并自动选中。适合快速起步。"
+    ,"Open the Completion Preset Assistant and start a new session in \"Adapt for orchestrator\" mode — it will derive a Director-ready version from your existing RP preset, keeping your jailbreak / style / anti-cliché instructions while stripping format-forcing prompts and duplicate injections. Your original preset stays untouched.": "打开「聊天补全预设助手」，新开一个「编排器适配」模式的会话——它会从你现有的 RP 预设派生一份适配 Director 的版本，保留越狱/文风/反八股指令，同时剥掉强制格式的提示词和重复注入。原预设保持不动。"
+    ,"Import agent-director preset": "导入 agent-director 预设"
+    ,"This selector is for the preset a non-Director Agent uses (Single / Spec / Agenda planner / Loop). Unlike Director, these modes do NOT inject the RP context for the agent — so the agent's preset is the only path through which character card, persona, and world info reach the model. Markers (charDescription / personaDescription / worldInfoBefore / worldInfoAfter / chatHistory) must stay enabled, and the RP material should be visibly separated from the runtime task instructions so the agent does not mistake them for narrative continuation.": "这一栏选的是非 Director 模式 Agent（Single / Spec / Agenda planner / Loop）用的预设。和 Director 不同，这些模式不会主动给 Agent 注入 RP 上下文——所以 Agent 这份预设是角色卡、persona、世界书到达模型的唯一通道。占位符（charDescription / personaDescription / worldInfoBefore / worldInfoAfter / chatHistory）必须保持启用；RP 素材要和运行时下发的任务指令明确隔开，免得 Agent 把它读成叙事延续。"
+    ,"This is the same shape iteration-AI plugins (CPA iter / Memory Graph / CardApp Studio iter) need, just placed in an Agent slot. The bundled preset offered below is identical in structure to the iter-AI plugin-only preset.": "这和插件迭代 AI（预设助手迭代、记忆图、卡片应用工作台迭代等）需要的形态是一样的，只是装在 Agent 的槽位里。下面提供的内置预设结构上和插件迭代 AI 用的 plugin-only 预设一致。"
+    ,"Two ways to get a non-Director-friendly preset:": "两种拿到非 Director 友好预设的方式："
+    ,"Click \"Import agent-non-director preset\" below — imports a Luker-bundled preset (markers enabled, story / user-request envelopes wrap the context) and selects it here. Good as a quick start.": "点下面的「导入 agent-non-director 预设」——一键导入 Luker 内置的预设（占位符启用，story / user-request 信封把上下文包好），并自动选中。适合快速起步。"
+    ,"Open the Completion Preset Assistant and start a new session in \"Adapt for orchestrator\" mode — it will derive a version from your existing RP preset that preserves your jailbreak / style / anti-cliché instructions while stripping format-forcing prompts. Your original preset stays untouched.": "打开「聊天补全预设助手」，新开一个「编排器适配」模式的会话——它会从你现有的 RP 预设派生一份版本，保留越狱/文风/反八股指令，同时剥掉强制格式的提示词。原预设保持不动。"
+    ,"Import agent-non-director preset": "导入 agent-non-director 预设"
+
+    ,"Update skill file": "更新 skill 文件"
+    ,"Update skill frontmatter": "更新 skill 元数据"
+    ,"Create skill": "创建 skill"
+    ,"Rename skill": "重命名 skill"
+    ,"Move skill scope": "迁移 skill 作用域"
+    ,"Delete skill": "删除 skill"
+    ,"Name": "名称"
+    ,"Scope": "作用域"
+    ,"global": "全局"
+    ,"preset:${0}": "预设：${0}"
+    ,"character:${0}": "角色：${0}"
+    ,"(unknown scope)": "（未知作用域）"
+    ,"No content change": "无内容变更"
+    ,"Plus ${0} additional file(s): ${1}": "另含 ${0} 个附加文件：${1}"
+    ,"Skill \"${0}\" (${1}) will be deleted on Apply. All files removed; this cannot be undone.": "Skill「${0}」（${1}）将在「应用」时删除：所有文件一并移除，且无法撤销。"
+    ,"Committed ${0} skill edit(s)": "已提交 ${0} 项 skill 修改"
+    ,"Skill commit failed at ${0} (${1}): ${2}": "Skill 提交在 ${0}（${1}）处失败：${2}"
+    ,"Skill commit halted: ${0} (${1}) failed (${2}). Remaining approved skill edits left in the pending list for retry.": "Skill 提交已中断：${0}（${1}）失败（${2}）。剩余已批准的 skill 修改保留在待办列表中，可重试。"
+
+    ,"Pending approval": "等待审批"
+    ,"Approve": "批准"
+    ,"Reject": "拒绝"
+    ,"Rollback": "回退"
+    ,"Undo reject": "撤销拒绝"
+    ,"✓ Applied at ${0}": "✓ 已应用 ${0}"
+    ,"✗ Rejected at ${0}": "✗ 已拒绝 ${0}"
+    ,"↺ Rolled back at ${0}": "↺ 已回退 ${0}"
+    ,"⚠ External change": "⚠ 外部已变更"
+    ,"⚠ Write skipped (resource changed)": "⚠ 写入未生效（目标已变更）"
+    ,"The resource changed externally since this proposal was captured. Approve to retry against the current state, or reject.": "自提议生成以来，该资源已被外部修改。点击批准将基于当前状态重新尝试；点击拒绝则放弃。"
+    ,"The AI called this write tool, but the target had been changed in the meantime — the write was NOT applied. The AI has been notified and can decide whether to retry.": "AI 调用了这个写入工具，但目标在期间已被修改——本次写入未生效。AI 已收到通知，可自行决定是否重试。"
+    ,"Validation errors (${0}):": "校验错误（${0}）："
+    ,"Targets missing (${0}):": "目标不存在（${0}）："
+    ,"Payload rejected (${0}):": "载荷被拒（${0}）："
+    ,"State destroyed (${0}):": "状态已销毁（${0}）："
+    ,"Server errors (${0}):": "服务器错误（${0}）："
+    ,"Network errors (${0}):": "网络错误（${0}）："
+    ,"Persistence errors (${0}):": "持久化错误（${0}）："
+    ,"Other errors (${0}):": "其他错误（${0}）："
+    ,"Approve all pending (${0})": "批准全部待审（${0}）"
+    ,"Reject all pending (${0})": "拒绝全部待审（${0}）"
+    ,"Rollback this turn (${0})": "回退本轮（${0}）"
+    ,"Profile change": "档案变更"
+    ,"Preset change": "预设变更"
+    ,"Schema change": "Schema 变更"
+    ,"Character edits": "角色编辑"
+    ,"Lorebook edits": "世界书编辑"
+    ,"Lorebook write": "世界书写入"
+    ,"Lorebook ${0}": "世界书 ${0}"
+    ,"Skill change": "Skill 变更"
+    ,"Skill: ${0}": "Skill: ${0}"
+    ,"Clone preset": "克隆预设"
+    ,"Will fork \"${0}\" into a new preset named \"${1}\" and switch the open session onto it.": "将以「${0}」为模板新建预设「${1}」，并把当前会话切换过去。"
+    ,"Will fork the current preset into a new one and switch the open session onto it.": "将以当前预设为模板新建一个预设，并把当前会话切换过去。"
+    ,"⚠ Cannot be auto-rolled back — the cloned preset stays on disk even after this card is undone.": "⚠ 无法自动回退——即使撤销此条目，已生成的预设也仍会保留在磁盘上。"
+    ,"Storage Backend": "存储后端"
+    ,"Current Mode:": "当前模式："
+    ,"Read-Only:": "只读："
+    ,"Last Migration:": "上次迁移："
+    ,"Switch Backend": "切换后端"
+    ,"Target:": "目标："
+    ,"Filesystem": "文件系统"
+    ,"SQLite": "SQLite"
+    ,"MySQL": "MySQL"
+    ,"PostgreSQL": "PostgreSQL"
+    ,"MySQL connection": "MySQL 连接"
+    ,"PostgreSQL connection": "PostgreSQL 连接"
+    ,"URL:": "连接字符串："
+    ,"Pool size:": "连接池大小："
+    ,"mysql://user:pass@host:3306/luker": "mysql://user:pass@host:3306/luker"
+    ,"postgresql://user:pass@host:5432/luker": "postgresql://user:pass@host:5432/luker"
+    ,"storageBackendDbConfigHint": "若连接字符串留空，将直接使用 config.yaml 中已设置的 storage.mysql.url／storage.postgres.url。"
+    ,"storageBackendSharedDbWarning": "MySQL 与 PostgreSQL 后端会在所有用户间共享同一份数据库 schema（以 handle 字段区分）。切换到或离开共享后端时，另一个后端的数据会原样保留在磁盘上但暂时不可见，直到再次切换回去。"
+    ,"Migrate Now": "立即迁移"
+    ,"storageBackendMigrationWarning": "此操作会将所有用户数据复制到目标后端并将运行中的服务器切换过去。备份会永久保存在 <dataRoot>/_storage-migrations/ 目录下，绝不会自动删除。"
+    ,"Result": "结果"
+    ,"Loading...": "加载中……"
+    ,"yes": "是"
+    ,"no": "否"
+    ,"(none)": "（无）"
+    ,"Failed to load storage backend status.": "加载存储后端状态失败。"
+    ,"A migration is currently in progress on the server. Please wait.": "服务器上当前有迁移正在进行，请稍候。"
+    ,"Select a target backend mode.": "请选择目标后端模式。"
+    ,"Migrate ALL user data to ${targetMode}? A backup will be saved permanently under the data-root _storage-migrations directory. This may take several minutes for large installs and the server will reject writes until it finishes.": "确认将所有用户数据迁移到 ${targetMode} 吗？备份会永久保存在数据根目录下的 _storage-migrations 目录中。大型部署可能需要数分钟，迁移期间服务器会拒绝写入。"
+    ,"Migration in progress, do not refresh...": "迁移进行中，请勿刷新……"
+    ,"Migration in progress. This may take several minutes.": "迁移进行中。可能需要数分钟。"
+    ,"Migration complete.": "迁移完成。"
+    ,"Migration failed for one or more users. Source backend retained.": "一个或多个用户迁移失败。源后端已保留。"
+    ,"Migration failed.": "迁移失败。"
+    ,"Could not save to config.yaml: ${configPersistError}": "写入 config.yaml 失败：${configPersistError}"
+    ,"Duration:": "耗时："
+    ,"Started:": "开始时间："
+    ,"last progress": "最近进度"
+    ,"Progress:": "进度："
+    ,"pending": "等待中"
+    ,"in flight": "进行中"
+    ,"starting": "启动中"
+    ,"so far:": "目前进度："
+    ,"Prompt post-processing is set to Single user message, which collapses every turn into one message. Prompt caching cannot reuse any prefix across requests in this mode — every request is a cache write with no read. Switch to None or Merge consecutive roles for caching to take effect.": "「提示词后处理」当前为「单一用户消息」，该模式会把所有轮次塞进同一条消息。在此模式下提示词缓存无法跨请求复用任何前缀，每次请求都只写不读。请切换到「未选择」或「合并相同角色连续的发言」以使缓存生效。"
+    ,"Prompt post-processing is set to Strict or Semi-strict, which folds every system message after the first into a user turn. Prompt caching still works on the first user message's tail, but the dedicated system-prompt cache breakpoint is unavailable. None or Merge consecutive roles gives the best cache coverage.": "「提示词后处理」当前为「严格」或「半严格」，该模式会把首条之后的所有系统消息并入用户轮次。提示词缓存仍能命中首条用户消息的尾部，但无法单独缓存系统提示。改用「未选择」或「合并相同角色连续的发言」可获得最佳缓存覆盖。"
+    ,"sync.category.characters": "角色卡"
+    ,"sync.category.characters.desc": "角色卡 PNG 文件，每个角色一份独立文件。"
+    ,"sync.category.chats": "聊天与群组"
+    ,"sync.category.chats.desc": "单人聊天、群组聊天与群组元数据。"
+    ,"sync.category.worlds": "世界书（Lorebook）"
+    ,"sync.category.worlds.desc": "世界书 JSON 文件。"
+    ,"sync.category.card-apps": "卡片应用"
+    ,"sync.category.card-apps.desc": "每个角色的 CardApp 工作目录文件，不含其内部 .git 历史记录。"
+    ,"sync.category.skills": "技能（Skills）"
+    ,"sync.category.skills.desc": "已安装的技能知识包。"
+    ,"sync.category.openai-presets": "OpenAI 预设"
+    ,"sync.category.openai-presets.desc": "对话补全预设文件，每个预设一份。"
+    ,"sync.category.novelai-presets": "NovelAI 预设"
+    ,"sync.category.novelai-presets.desc": "NovelAI 预设文件。"
+    ,"sync.category.koboldai-presets": "KoboldAI 预设"
+    ,"sync.category.koboldai-presets.desc": "KoboldAI 预设文件。"
+    ,"sync.category.textgen-presets": "文本补全预设"
+    ,"sync.category.textgen-presets.desc": "TextGen WebUI 及通用文本补全预设文件。"
+    ,"sync.category.instruct": "指令模板"
+    ,"sync.category.instruct.desc": "指令格式模板。"
+    ,"sync.category.context": "上下文模板"
+    ,"sync.category.context.desc": "上下文格式化模板。"
+    ,"sync.category.sysprompt": "系统提示词"
+    ,"sync.category.sysprompt.desc": "系统提示词模板。"
+    ,"sync.category.reasoning": "推理模板"
+    ,"sync.category.reasoning.desc": "推理格式模板。"
+    ,"sync.category.themes": "主题"
+    ,"sync.category.themes.desc": "界面主题文件。"
+    ,"sync.category.movingUI": "可移动界面布局"
+    ,"sync.category.movingUI.desc": "保存的可移动面板布局。"
+    ,"sync.category.quickreplies": "快速回复"
+    ,"sync.category.quickreplies.desc": "快速回复集。"
+    ,"sync.category.assets": "素材"
+    ,"sync.category.assets.desc": "素材文件夹（音效、背景音乐等）。"
+    ,"sync.category.backgrounds": "背景"
+    ,"sync.category.backgrounds.desc": "背景图片文件。"
+    ,"sync.category.avatars": "用户设定头像"
+    ,"sync.category.avatars.desc": "用户设定头像图片文件。"
+    ,"sync.category.user-files": "用户上传文件"
+    ,"sync.category.user-files.desc": "在聊天或脚本中上传的文件。"
+    ,"sync.category.comfy-workflows": "ComfyUI 工作流"
+    ,"sync.category.comfy-workflows.desc": "保存的 ComfyUI 节点工作流 JSON 文件，体积通常很小。"
+    ,"sync.category.user-images": "用户图片"
+    ,"sync.category.user-images.desc": "通过 user/images 目录管理的图片库。"
+    ,"sync.category.image-metadata": "图片元数据索引"
+    ,"sync.category.image-metadata.desc": "image-metadata.json，需与用户图片一起同步。"
+    ,"sync.category.vectors": "向量缓存"
+    ,"sync.category.vectors.desc": "向量嵌入缓存。两端复用同一份向量，避免重复消耗 API 配额。"
+    ,"sync.category.stats": "角色统计"
+    ,"sync.category.stats.desc": "stats.json，由聊天记录派生；冲突时可在本地重新计算。"
+    ,"sync.category.settings": "设置"
+    ,"sync.category.settings.desc": "settings.json，完整的 Luker 配置。"
+    ,"sync.category.secrets": "API 密钥与凭据"
+    ,"sync.category.secrets.desc": "secrets.json，API 密钥、令牌与密码。"
+    ,"sync.category.extensions": "扩展插件"
+    ,"sync.category.extensions.desc": "用户级扩展文件，默认关闭。"
+    ,"sync.warning.settings_single_file_conflict": "单一大文件，冲突时只能按整文件二选一。"
+    ,"sync.warning.secrets_plaintext_transport": "包含 API 密钥；除非传输已加密，否则将以明文方式通过局域网传送。"
+    ,"sync.warning.extensions_version_drift": "第三方插件可能存在本地未完成的改动或版本不兼容的代码。"
+    ,"LAN Sync": "局域网同步"
+    ,"Open LAN Sync": "打开局域网同步"
+    ,"Recommended for two devices in regular use. Repeated, two-way, incremental — only changed data crosses the wire.": "推荐两台经常使用的设备使用。重复、双向、增量——只有变更的数据会通过网络传输。"
+    ,"One-shot full-data transfer for moving to a brand-new device. For ongoing two-way sync use LAN Sync above.": "一次性全量数据传输，适用于迁移到全新设备。如需持续双向同步，请使用上方的局域网同步。"
+    ,"Sync two Luker devices on the same network. Only changed data crosses the wire; full re-uploads aren't needed.": "同步同一网络下的两台 Luker 设备。只有变更的数据会通过网络传输，无需重新上传全量数据。"
+    ,"My devices": "我的设备"
+    ,"Pair new device": "配对新设备"
+    ,"Pair with existing device": "与已有设备配对"
+    ,"Paired devices": "已配对的设备"
+    ,"No paired devices yet. Use the tabs above to pair this device with another.": "尚未配对任何设备。请使用上方的标签页将此设备与另一台配对。"
+    ,"Generate a one-time pairing link to share with another device on the same network. The other device pastes the URL into its own Pair with existing device tab.": "生成一次性的配对链接，分享给同一网络下的另一台设备。另一台设备将链接粘贴到其「与已有设备配对」标签页即可。"
+    ,"Label for the OTHER device (shown in your devices list)": "另一台设备的标签（显示在你的设备列表中）"
+    ,"e.g. Phone, Laptop, Office desktop": "例如：手机、笔记本、办公台式机"
+    ,"Categories to sync:": "要同步的类别："
+    ,"Generate pairing link": "生成配对链接"
+    ,"Share this with the other device": "将此分享给另一台设备"
+    ,"Copy the link and paste it into the OTHER device's Pair with existing device tab.": "复制此链接，粘贴到另一台设备的「与已有设备配对」标签页。"
+    ,"Pairing link": "配对链接"
+    ,"Copy link": "复制链接"
+    ,"Generate another": "重新生成"
+    ,"The other device must enter THIS device's credentials when pairing if you have basic auth enabled. They are sent over LAN only, never stored.": "如果你启用了基本认证，另一台设备在配对时需要输入此设备的凭据。凭据仅通过局域网发送，不会被存储。"
+    ,"Paste the pairing link from the other device, or fill in the fields manually.": "粘贴另一台设备的配对链接，或手动填写各项字段。"
+    ,"Special characters in your handle are normalized to underscores for pairing. Both devices must use the same handle.": "用户名中的特殊字符在配对时会被规范化为下划线。两台设备必须使用相同的用户名。"
+    ,"This pairing link is for ${0}, but you're logged in as ${1}. Pair from the matching account, or use the same handle on both devices.": "此配对链接面向 ${0}，但您当前登录为 ${1}。请用匹配的账户配对，或在两台设备上使用同一用户名。"
+    ,"Paste pairing link here": "在此粘贴配对链接"
+    ,"Other device base URL": "另一台设备的基础 URL"
+    ,"Peer identifier from the other device": "另一台设备给出的标识符"
+    ,"Label for the other device": "另一台设备的标签"
+    ,"e.g. Phone": "例如：手机"
+    ,"Peer ID": "对端 ID"
+    ,"If the other device has basic authentication enabled, enter the credentials it expects. Otherwise leave blank.": "如果另一台设备启用了基本认证，请输入它要求的凭据。否则留空即可。"
+    ,"Basic auth username (optional)": "基本认证用户名（可选）"
+    ,"Basic auth password (optional)": "基本认证密码（可选）"
+    ,"Pair and sync": "配对并同步"
+    ,"Resolve conflicts": "解决冲突"
+    ,"The same file was edited on both devices. Pick which version to keep for each file. There's no line-by-line merge.": "同一文件在两台设备上都被修改了。请为每个文件选择要保留的版本，不支持按行合并。"
+    ,"Apply resolutions": "应用解决方案"
+    ,"Type: ${conflict.kind}": "类型：${conflict.kind}"
+    ,"Local: deleted": "本地：已删除"
+    ,"Local version": "本地版本"
+    ,"Remote: deleted": "远端：已删除"
+    ,"Remote version": "远端版本"
+    ,"Sync now": "立即同步"
+    ,"Undo last sync": "撤销上次同步"
+    ,"Forget": "忘记"
+    ,"Last sync: ${formatRelativeTime(peer.lastSyncAt)}": "上次同步：${formatRelativeTime(peer.lastSyncAt)}"
+    ,"Never": "从未"
+    ,"just now": "刚刚"
+    ,"${minutes} min ago": "${minutes} 分钟前"
+    ,"${hours} hr ago": "${hours} 小时前"
+    ,"${days} day(s) ago": "${days} 天前"
+    ,"Syncing with ${payload.label || payload.remotePeerId}…": "正在与 ${payload.label || payload.remotePeerId} 同步……"
+    ,"Syncing with ${peer.label || peerId}…": "正在与 ${peer.label || peerId} 同步……"
+    ,"Synced with ${payload.label || payload.remotePeerId}.": "已与 ${payload.label || payload.remotePeerId} 同步。"
+    ,"Synced with ${peer.label || peerId}.": "已与 ${peer.label || peerId} 同步。"
+    ,"Sync complete.": "同步完成。"
+    ,"Applying resolutions…": "正在应用解决方案……"
+    ,"Authentication to the other device failed. Check your credentials.": "向另一台设备认证失败。请检查凭据。"
+    ,"Could not reach the other device. Check the base URL and that the device is online.": "无法连接到另一台设备。请检查基础 URL 和设备是否在线。"
+    ,"Could not reach the other device.": "无法连接到另一台设备。"
+    ,"Peer state changed during sync. Retrying once…": "同步过程中对端状态发生变化。即将重试一次……"
+    ,"${body.conflicts.length} file(s) conflict. Pick a version for each below.": "有 ${body.conflicts.length} 个文件存在冲突。请在下方为每个文件选择版本。"
+    ,"Conflict resolution canceled. Re-run sync when you're ready.": "已取消冲突解决。准备好后再重新同步。"
+    ,"This peer was paired in an older version. Click Forget and pair again to record the base URL.": "此对端在旧版本中完成配对。请点击「忘记」后重新配对以记录基础 URL。"
+    ,"Authentication to the other device failed. Forget and re-pair if its credentials changed.": "向另一台设备认证失败。如果其凭据已变更，请忘记并重新配对。"
+    ,"Enter the other device's base URL (e.g. http://192.168.1.42:8000)": "请输入另一台设备的基础 URL（例如 http://192.168.1.42:8000）"
+    ,"Peer's basic auth username (leave blank if disabled)": "对端的基本认证用户名（未启用则留空）"
+    ,"Peer's basic auth password": "对端的基本认证密码"
+    ,"Continue": "继续"
+    ,"Cancel": "取消"
+    ,"Undo the last sync with ${peer.label || peerId}? This rewinds THIS device only; the other device is unaffected.": "确定撤销与 ${peer.label || peerId} 的上次同步吗？这只会回退本设备，另一台设备不受影响。"
+    ,"Undo": "撤销"
+    ,"Undo complete.": "撤销完成。"
+    ,"Reverted to the state before the last sync with ${peer.label || peerId}.": "已回退到与 ${peer.label || peerId} 上次同步之前的状态。"
+    ,"Undo failed": "撤销失败"
+    ,"Nothing to undo — no prior sync recorded.": "无可撤销项——未记录任何先前同步。"
+    ,"Forget ${peer.label || peerId}? Both the registry entry and the on-disk shadow repo will be deleted. The other device is unaffected.": "确定忘记 ${peer.label || peerId} 吗？注册表条目和磁盘上的影子仓库都将被删除。另一台设备不受影响。"
+    ,"Forgotten.": "已忘记。"
+    ,"Forget failed": "忘记失败"
+    ,"Clear credentials": "清除凭据"
+    ,"Credentials cleared.": "凭据已清除。"
+    ,"Credentials saved for this peer. Use 'Clear credentials' on the peer card to remove them.": "已为此对端保存凭据。可在对端卡片上点击「清除凭据」移除。"
+    ,"Failed to clear credentials for ${peer.label || peerId}.": "清除 ${peer.label || peerId} 的凭据失败。"
+    ,"Failed to generate pairing link": "生成配对链接失败"
+    ,"Pairing link copied.": "配对链接已复制。"
+    ,"Copy from the field above.": "请从上方字段中复制。"
+    ,"Enter a label for the other device first.": "请先为另一台设备输入标签。"
+    ,"Select at least one category to sync.": "请至少选择一个要同步的类别。"
+    ,"Paste the pairing link or fill in the base URL and peer ID.": "请粘贴配对链接，或填写基础 URL 与对端 ID。"
+    ,"Failed to open LAN Sync": "打开局域网同步失败"
+    ,"LAN Sync is unavailable. The server reported: ${availability.reason || 'unknown reason'}.": "局域网同步不可用。服务器报告：${availability.reason || 'unknown reason'}。"
+    ,"Cross-mode restore detected. The backup is from a different storage engine than this server.": "检测到跨模式恢复：备份来自与当前服务器不同的存储引擎。"
+    ,"Scratch MySQL connection URL": "临时 MySQL 连接 URL"
+    ,"Scratch PostgreSQL connection URL": "临时 PostgreSQL 连接 URL"
+    ,"A temporary handle is created on this DB and removed when the restore completes.": "将在该数据库中临时创建一个用户句柄，恢复完成后自动删除。"
+    ,"A temporary handle is created on the scratch database and removed when the restore completes.": "将在临时数据库中临时创建一个用户句柄，恢复完成后自动删除。"
+    ,"Use Connection": "使用此连接"
+    ,"Cross-Mode Restore": "跨模式恢复"
+    ,"Cross-mode restore: converting backup into current storage engine.": "跨模式恢复：正在把备份转换为当前存储引擎的格式。"
+    ,"Restore cancelled — scratch DB connection not provided.": "已取消恢复——未提供临时数据库连接。"
+    ,"No connection URL entered; cancel and retry.": "未填写连接 URL，请取消后重试。"
+    ,"Export warning": "导出提示"
+    ,"Linked world book \"${0}\" was not found. The card was exported without an embedded world book.": "未找到绑定的世界书「${0}」。导出的角色卡未携带内嵌世界书。"
+    ,"Linked world book \"${0}\" could not be read. The card was exported without an embedded world book.": "无法读取绑定的世界书「${0}」。导出的角色卡未携带内嵌世界书。"
+    ,"Failed to embed world book \"${0}\". The card was exported without it.": "嵌入世界书「${0}」失败。导出的角色卡未携带它。"
+    ,"Merge chats": "合并聊天"
+    ,"Target name": "目标名称"
+    ,"Drag to reorder": "拖动以重排序"
+    ,"+ Add chat": "+ 添加聊天"
+    ,"The new chat contains only messages. Plugin state (memory graph, orchestrator, search-tools, etc.) does not migrate and must be regenerated.": "新聊天只包含消息本身。插件状态（记忆图谱、编排器、搜索工具等）不会迁移，需要在新聊天里重新生成。"
+    ,"Total: ${0} messages": "总计：${0} 条消息"
+    ,"Merge": "合并"
+    ,"Created ${0}": "已创建 ${0}"
+    ,"Request failed": "请求失败"
+    ,"Remove": "移除"
+    ,"from": "起始"
+    ,"to": "结束"
+    ,"Use all": "全选"
+    ,"Add chat to merge": "添加聊天到合并列表"
+    ,"No other chats available to add.": "没有其他可添加的聊天。"
+    ,"Split chat": "拆分聊天"
+    ,"Source": "源"
+    ,"Source:": "源："
+    ,"+ Add point": "+ 添加切点"
+    ,"Split": "拆分"
+    ,"msgs ${0}–${1}": "消息 ${0}–${1}"
+    ,"Created ${0} new chats": "已创建 ${0} 个新聊天"
+    ,"Chat is too short to split.": "聊天太短，无法拆分。"
+    ,"Split Chat": "拆分聊天"
+    ,"Need at least 2 messages to split.": "至少需要 2 条消息才能拆分。"
+    ,"Start time": "起始时间"
+    ,"End time": "结束时间"
+    ,"Invalid log filter": "无效的日志筛选"
+    ,"Start time must be earlier than end time.": "起始时间必须早于结束时间。"
+    ,"Card-bound": "本卡内嵌"
+    ,"Storage Inspector": "存储审查"
+    ,"Inspect your storage usage.": "查看你的存储使用情况。"
+    ,"Loading…": "加载中……"
+    ,"No data in this category.": "此类别下无数据。"
+    ,"Retry": "重试"
+    ,"Worldbooks": "世界书"
+    ,"Attachments": "附件与工作流"
+    ,"Presets & Settings": "预设与设置"
+    ,"Vector Stores": "向量库"
+    ,"Storage": "存储"
+    ,"Chat Images": "聊天图片"
+    ,"Persona Avatars": "用户头像"
+    ,"ComfyUI Workflows": "ComfyUI 工作流"
+    ,"API Presets": "API 预设"
+    ,"UI Elements": "UI 元素"
+    ,"Instruct Templates": "指令模板"
+    ,"Main Settings": "主设置"
+    ,"Chat Metadata": "聊天元数据"
+    ,"Contains API keys · not inspectable": "含 API 密钥，不可查看内容"
+    ,"Sprites": "表情图"
+    ,"Walk exceeded time limit; refresh to retry.": "目录遍历超时，请刷新重试。"
+    ,"Storage · All Users": "存储 · 全平台聚合"
+    ,"Storage Management": "存储管理"
+    ,"View:": "查看："
+    ,"Search users...": "搜索用户……"
+    ,"* All Users *": "* 全平台聚合 *"
+    ,"(admin)": "（管理员）"
+    ,"(disabled)": "（已停用）"
+    ,"Failed to load users.": "加载用户列表失败。"
+    ,"Browser Storage": "浏览器存储"
+    ,"Inspect this browser's storage.": "查看当前浏览器的存储使用情况。"
+    ,"localStorage": "localStorage"
+    ,"sessionStorage": "sessionStorage"
+    ,"IndexedDB": "IndexedDB"
+    ,"Cache Storage": "Cache Storage"
+    ,"Browser did not report a quota.": "浏览器未上报配额。"
+    ,"Delete %s?": "删除 %s？"
+    ,"This will permanently remove %s from your browser. This action cannot be undone.": "此操作将从浏览器中永久删除 %s，且无法撤销。"
+    ,"Deleted": "已删除"
+    ,"Failed to delete: %s": "删除失败：%s"
+    ,"stores": "存储"
+    ,"records": "条"
+    ,"requests": "请求"
+    ,"Refusing to save: chat is not fully loaded. Reload the page to prevent data loss.": "拒绝保存：聊天尚未完全加载。请重新加载页面以防止数据丢失。"
+    ,"Chat save aborted": "聊天保存已中止"
+    ,"Cache stable chat history": "缓存稳定的聊天历史"
+    ,"Keep recent turns uncached": "不缓存最近几轮"
+    ,"The current input is also kept uncached. Reuses a fixed history prefix for up to five minutes, then advances it. Changed history or summaries rebuild the prefix. Cache hits and savings depend on the provider.": "当前输入也不缓存。固定复用一段历史前缀，最多五分钟后向后推进；历史或总结变化时重建前缀。实际命中与节省取决于提供商。"
+    ,"Uncached turns must be a positive integer.": "不缓存的轮数必须为正整数。"
+    ,"OpenRouter Gemini history cache toggle state": "OpenRouter Gemini 历史缓存开关状态"
+    ,"Sets OpenRouter Gemini stable history caching on/off. Gets current value if no argument is provided.": "设置 OpenRouter Gemini 稳定历史缓存的开启/关闭。如未提供参数，则获取当前值。"
+    ,"Number of recent turns excluded from Gemini history caching": "Gemini 历史缓存不覆盖的最近回合数"
+    ,"Keeps this many completed turns plus the current input outside the cache. Default: 2.": "将最近这么多完整回合连同当前输入留在缓存之外。默认：2。"
 }

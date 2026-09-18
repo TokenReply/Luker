@@ -25,6 +25,12 @@ import {
     getUserDirectories,
     ensurePublicDirectoriesExist,
 } from '../users.js';
+import {
+    resolvePath,
+    enumerateAggregateRoot,
+    enumerateAggregateCategory,
+    StorageInspectorError,
+} from '../storage/inspector.js';
 import { DEFAULT_USER, PUBLIC_DIRECTORIES } from '../constants.js';
 import { clearCapturedLogs, getCapturedLogs } from '../log-capture.js';
 import {
@@ -47,6 +53,38 @@ import {
     updateServerPlugin,
 } from '../plugin-loader.js';
 import { SERVER_PLUGINS_DIRECTORY } from '../constants.js';
+import {
+    getStorageEngine,
+    initStorage,
+    isReadOnly,
+    setReadOnly,
+} from '../storage/index.js';
+import { FsEngine } from '../storage/engines/fs-engine.js';
+import { SqliteEngine } from '../storage/engines/sqlite-engine.js';
+import { MysqlEngine } from '../storage/engines/mysql-engine.js';
+import { PgEngine } from '../storage/engines/postgres-engine.js';
+import { ChatRepo } from '../storage/repositories/chat-repo.js';
+import { SettingsRepo } from '../storage/repositories/settings-repo.js';
+import { PresetRepo } from '../storage/repositories/preset-repo.js';
+import { WorldInfoRepo } from '../storage/repositories/world-info-repo.js';
+import { NamedDocRepo } from '../storage/repositories/named-doc-repo.js';
+import { GroupRepo } from '../storage/repositories/group-repo.js';
+import { StatsRepo } from '../storage/repositories/stats-repo.js';
+import { MigrationRunner } from '../storage/migration/runner.js';
+import { acquireMigrationLock, releaseMigrationLock, makeHolderId, startHeartbeat, stopHeartbeat } from '../storage/migration/lock.js';
+import { persistStorageBackendToConfig, resolveStorageDbConfig } from '../storage/config-persistence.js';
+import {
+    computeFingerprint,
+    createState,
+    shouldResume,
+    pendingHandles,
+    markStart,
+    markStage,
+    markDone,
+    markFailed,
+    isAllDone,
+    serializeStatus,
+} from '../storage/migration/state.js';
 
 export const router = express.Router();
 
@@ -852,6 +890,18 @@ router.post('/delete', requireAdminMiddleware, async (request, response) => {
 
         await storage.removeItem(toKey(request.body.handle));
 
+        // Order: keyv first (admin can no longer log in even if a later step
+        // throws), then engine rows, then the optional fs.rm dir wipe. If
+        // engine.deleteUser throws after the keyv removal, the user is
+        // half-deleted (auth gone, engine rows survive). engine.deleteUser
+        // is idempotent on every engine (fs/sqlite are no-ops per design
+        // spec §4.1 / §5.3; mysql/postgres run a transactional sweep and
+        // already have ECONNRESET/deadlock retry baked in), so an admin
+        // can simply re-POST /delete to complete the cleanup. The engine
+        // call runs BEFORE the optional fs.rm so sqlite can close+evict
+        // its cached Database handle without racing the directory rm.
+        await getStorageEngine().deleteUser(request.body.handle);
+
         if (request.body.purge) {
             const directories = getUserDirectories(request.body.handle);
             console.info('Deleting data directories for', request.body.handle);
@@ -945,5 +995,398 @@ router.post('/announcements/delete', requireAdminMiddleware, async (request, res
         return response.sendStatus(204);
     } catch (error) {
         return respondAnnouncementError(error, response);
+    }
+});
+
+// ----------------------------------------------------------------------------
+// Storage engine status / migration
+// ----------------------------------------------------------------------------
+//
+// Two admin endpoints back the migration UI / CLI. They live in this file so
+// they pick up `requireAdminMiddleware` automatically (same pattern as the
+// existing /storage/* user-account endpoints above).
+//
+// Concurrency model: a module-level `_migrationState` object holds resume
+// state for the in-flight migration (or null if none is running) and blocks
+// overlapping migrations whose target fingerprint differs. The migration
+// itself is synchronous from the HTTP caller's perspective — we don't return
+// until the per-user copy + verify pass is done (no SSE / progress stream).
+// The endpoint flips the global
+// read-only flag via setReadOnly() for the duration; the storage error
+// middleware turns the resulting StorageReadOnlyError from concurrent writers
+// into a 503.
+
+let _migrationState = null;
+let _lastMigrationAt = null;
+
+/**
+ * Return the current engine mode by inspecting the live engine instance.
+ * Each engine sets `this.kind = '<mode>'` in its constructor; we read that
+ * rather than chaining instanceof checks so the list of supported modes
+ * stays in one place (the engine classes themselves).
+ */
+function detectCurrentMode() {
+    const engine = getStorageEngine();
+    const kind = engine?.kind;
+    if (kind === 'fs' || kind === 'sqlite' || kind === 'mysql' || kind === 'postgres') {
+        return kind;
+    }
+    return 'unknown';
+}
+
+function buildRepos(engine) {
+    return {
+        chat: new ChatRepo({ engine }),
+        settings: new SettingsRepo({ engine }),
+        preset: new PresetRepo({ engine }),
+        worldInfo: new WorldInfoRepo({ engine }),
+        namedDoc: new NamedDocRepo({ engine }),
+        group: new GroupRepo({ engine }),
+        stats: new StatsRepo({ engine }),
+    };
+}
+
+router.post('/storage/status', requireAdminMiddleware, async (_request, response) => {
+    return response.send({
+        currentMode: detectCurrentMode(),
+        migrationInProgress: _migrationState != null,
+        readOnly: isReadOnly(),
+        lastMigration: _lastMigrationAt,
+        state: serializeStatus(_migrationState, Date.now()),
+    });
+});
+
+router.post('/storage/migrate', requireAdminMiddleware, async (request, response) => {
+    const targetMode = request.body?.targetMode;
+    const SUPPORTED_MODES = ['fs', 'sqlite', 'mysql', 'postgres'];
+    if (!SUPPORTED_MODES.includes(targetMode)) {
+        return response.status(400).send({
+            error: 'invalid_target_mode',
+            message: `targetMode must be one of: ${SUPPORTED_MODES.join(', ')}`,
+        });
+    }
+
+    // For shared-DB engines (mysql, postgres) the request body may carry
+    // connection credentials; if absent, fall back to config.yaml so an
+    // operator who has already filled storage.{mysql,postgres} in the
+    // config file can trigger migration without re-typing the URL.
+    // resolveStorageDbConfig tracks which fields came from the body so
+    // persistStorageBackendToConfig only rewrites the ones the operator
+    // actually typed.
+    function resolveDbConfig(mode) {
+        return resolveStorageDbConfig({
+            inline: request.body?.[mode],
+            fromConfig: getConfigValue(`storage.${mode}`, null),
+        });
+    }
+
+    let mysqlResolved = null;
+    let postgresResolved = null;
+    if (targetMode === 'mysql') {
+        mysqlResolved = resolveDbConfig('mysql');
+        if (!mysqlResolved) {
+            return response.status(400).send({
+                error: 'mysql_config_missing',
+                message: 'mode=mysql requires storage.mysql.url (in request body or config.yaml)',
+            });
+        }
+    }
+    if (targetMode === 'postgres') {
+        postgresResolved = resolveDbConfig('postgres');
+        if (!postgresResolved) {
+            return response.status(400).send({
+                error: 'postgres_config_missing',
+                message: 'mode=postgres requires storage.postgres.url (in request body or config.yaml)',
+            });
+        }
+    }
+    const mysqlConfig = mysqlResolved?.engine ?? null;
+    const postgresConfig = postgresResolved?.engine ?? null;
+
+    const sourceMode = detectCurrentMode();
+    if (sourceMode === targetMode && _migrationState == null) {
+        return response.status(400).send({
+            error: 'already_in_target_mode',
+            currentMode: sourceMode,
+        });
+    }
+
+    const fingerprint = computeFingerprint({ targetMode, mysqlConfig, postgresConfig });
+    const decision = shouldResume(_migrationState, fingerprint);
+    if (decision.kind === 'conflict') {
+        return response.status(409).send({
+            error: 'migration_in_progress_different_target',
+            message: 'a different migration target is already in progress; POST /storage/migrate/reset to clear',
+            currentTargetMode: _migrationState.targetMode,
+        });
+    }
+
+    const dataRoot = globalThis.DATA_ROOT;
+    if (!dataRoot) {
+        return response.status(500).send({
+            error: 'data_root_missing',
+            message: 'globalThis.DATA_ROOT is not set; server bootstrap incomplete',
+        });
+    }
+    const backupRoot = path.join(dataRoot, '_storage-migrations');
+
+    // Cross-process lock (spec §C item 6): refuse the request if another
+    // process (a parallel admin call, or the CLI in `scripts/storage-migrate.js`)
+    // is already migrating against the same dataRoot. Without this guard the
+    // two would race on the source→dest copy and the engine swap. Acquired
+    // here — after dataRoot is known but before any per-user work — so a
+    // contended request never touches user state.
+    const lockHolderId = makeHolderId();
+    try {
+        await acquireMigrationLock({ dataRoot, holderId: lockHolderId });
+    } catch (lockErr) {
+        return response.status(409).send({
+            error: 'migration_locked',
+            message: lockErr?.message || String(lockErr),
+        });
+    }
+
+    // Heartbeat (spec §4.5): a real migration can run well past the 60s
+    // default TTL — a multi-user dataRoot with large worldbooks routinely
+    // does. Without a refresh loop the lock would expire mid-migration and
+    // a competing acquirer could evict us between per-user steps. Started
+    // here (after acquire succeeded, so we never arm a timer that races a
+    // 409 return) and stopped in the matching `finally` below.
+    const heartbeat = startHeartbeat({ dataRoot, holderId: lockHolderId });
+
+    let destEngine;
+    try {
+        const handles = await getAllUserHandles();
+        if (decision.kind === 'fresh') {
+            _migrationState = createState({
+                targetMode, fingerprint, handles, now: new Date().toISOString(),
+            });
+        } else {
+            // Resume: detect users registered since the original attempt to avoid
+            // silently dropping them on the dest swap. Operator must reset and retry.
+            const knownHandles = new Set(Object.keys(_migrationState.perUser));
+            const newHandles = handles.filter(h => !knownHandles.has(h));
+            if (newHandles.length > 0) {
+                return response.status(409).send({
+                    error: 'migration_handles_changed',
+                    message: 'new users registered since the original migration attempt; POST /storage/migrate/reset and retry',
+                    newHandles,
+                });
+            }
+        }
+
+        const sourceEngine = getStorageEngine();
+        if (targetMode === 'sqlite') {
+            destEngine = new SqliteEngine({ directoriesByHandle: getUserDirectories });
+        } else if (targetMode === 'fs') {
+            destEngine = new FsEngine({ directoriesByHandle: getUserDirectories });
+        } else if (targetMode === 'mysql') {
+            destEngine = new MysqlEngine(mysqlConfig);
+        } else {
+            destEngine = new PgEngine(postgresConfig);
+        }
+
+        const runner = new MigrationRunner({
+            sourceRepos: buildRepos(sourceEngine),
+            sourceEngine,
+            destRepos: buildRepos(destEngine),
+            snapshotPaths: {
+                dataRoot,
+                backupRoot,
+                getUserRoot: (h) => getUserDirectories(h).root,
+            },
+        });
+
+        const startedAt = Date.now();
+        const toRun = pendingHandles(_migrationState);
+
+        setReadOnly(true);
+        try {
+            for (const handle of toRun) {
+                markStart(_migrationState, handle, new Date().toISOString());
+                try {
+                    const onProgress = (event) => {
+                        // Each runner-emitted stage carries (stage, counts) so
+                        // /storage/status surfaces per-user progress while the
+                        // migration is mid-flight.
+                        markStage(_migrationState, handle, {
+                            stage: event?.stage ?? null,
+                            counts: event?.counts ?? null,
+                        }, new Date().toISOString());
+                    };
+                    const stats = await runner.migrateUser(handle, { onProgress });
+                    markDone(_migrationState, handle, new Date().toISOString(), {
+                        settings: stats.settings,
+                        presets: stats.presets,
+                        preset_states: stats.preset_states,
+                        worlds: stats.worlds,
+                        chats: stats.chats,
+                        chat_states: stats.chat_states,
+                        named_docs: stats.named_docs,
+                        groups: stats.groups,
+                        stats: stats.stats,
+                    });
+                } catch (err) {
+                    markFailed(_migrationState, handle, err?.message || String(err), new Date().toISOString());
+                    console.error(`Storage migration error for ${handle}:`, err);
+                }
+            }
+        } finally {
+            setReadOnly(false);
+        }
+
+        if (!isAllDone(_migrationState)) {
+            if (destEngine?.close) {
+                try { await destEngine.close(); } catch { /* best-effort */ }
+            }
+            return response.status(500).send({
+                ok: false,
+                perUser: _migrationState.perUser,
+                durationMs: Date.now() - startedAt,
+                currentMode: sourceMode,
+                message: 'one or more users failed to migrate; source engine retained, run POST /storage/migrate again to resume',
+            });
+        }
+
+        // All users done — swap engine + persist config.
+        const oldEngine = sourceEngine;
+        initStorage({
+            mode: targetMode,
+            directoriesByHandle: getUserDirectories,
+            mysql: mysqlConfig,
+            postgres: postgresConfig,
+        });
+        if (oldEngine?.close) {
+            try { await oldEngine.close(); } catch { /* best-effort */ }
+        }
+        _lastMigrationAt = new Date().toISOString();
+        const finalPerUser = _migrationState.perUser;
+        _migrationState = null;
+
+        const persistResult = await persistStorageBackendToConfig({
+            configPath: getConfigFilePath(),
+            safetyCheck: validateConfigSafety,
+            targetMode,
+            mysqlInline: mysqlResolved?.inlineFields ?? null,
+            postgresInline: postgresResolved?.inlineFields ?? null,
+        });
+        if (persistResult.ok) {
+            reloadConfigCache();
+        } else {
+            console.error('Storage config persist failed:', persistResult.error);
+        }
+
+        return response.send({
+            ok: true,
+            perUser: finalPerUser,
+            durationMs: Date.now() - startedAt,
+            currentMode: targetMode,
+            configPersisted: persistResult.ok,
+            configPersistError: persistResult.ok ? undefined : persistResult.error,
+        });
+    } catch (err) {
+        console.error('Storage migration failed:', err);
+        if (destEngine?.close) {
+            try { await destEngine.close(); } catch { /* best-effort */ }
+        }
+        return response.status(500).send({
+            error: 'migration_error',
+            message: err?.message || String(err),
+        });
+    } finally {
+        // Always release the lock, whether the migration ran to completion,
+        // returned a 500 partial-failure, threw, or short-circuited via an
+        // early `return response.status(...)` from inside the try. Release
+        // is conditional on holder match so it's safe even in the
+        // pathological case of a TTL-eviction overlap.
+        //
+        // Stop the heartbeat first — clearing the interval before release
+        // means we can't race ourselves (a tick already fired but mid-acquire
+        // would re-write the lockfile after release rms it). `stopHeartbeat`
+        // is null-safe so this is fine even if we never got that far.
+        stopHeartbeat(heartbeat);
+        await releaseMigrationLock({ dataRoot, holderId: lockHolderId });
+    }
+});
+
+router.post('/storage/migrate/reset', requireAdminMiddleware, async (request, response) => {
+    if (request.body?.confirm !== true) {
+        return response.status(400).send({
+            error: 'reset_requires_confirm',
+            message: 'pass { confirm: true } to reset in-memory migration state',
+        });
+    }
+    _migrationState = null;
+    setReadOnly(false);
+    return response.send({ ok: true });
+});
+
+/**
+ * POST /storage/inspect-any — admin Storage Inspector · 看任意用户或全平台聚合。
+ *
+ * Body: { target: string, path?: string[] }
+ *   target = '<handle>'   → 看该 user
+ *   target = '__all__'    → 全平台聚合(depth ≤ 2 · depth ≥ 3 返回 redirect 让前端跳该 user)
+ *
+ * Response 200: InspectorResponse · 或 { redirect: { target, path } }(aggregate 深钻时)
+ * Response 400: { error: { code, message } }  E_INVALID_PATH · E_NOT_INSPECTABLE
+ * Response 404: { error: { code: 'E_TARGET_NOT_FOUND', message } } 用户不存在
+ * Response 500: { error: { code: 'E_INTERNAL', message } }
+ * (403 由 requireAdminMiddleware 触发 · 不在本 handler 内处理)
+ */
+router.post('/storage/inspect-any', requireAdminMiddleware, async (request, response) => {
+    try {
+        const { target, path: rawPath } = request.body ?? {};
+        if (typeof target !== 'string' || target.length === 0) {
+            return response.status(400).json({ error: { code: 'E_INVALID_PATH', message: 'target required' } });
+        }
+        const pathArr = Array.isArray(rawPath) ? rawPath : [];
+        const adminSettings = await getAdminSettings();
+
+        if (target === '__all__') {
+            // Aggregate 模式
+            if (pathArr.length >= 2) {
+                // depth ≥ 3(L2 是 [categoryKey, userHandle],再深就 redirect 到该 user)
+                const [categoryKey, userHandle, ...rest] = pathArr;
+                if (categoryKey && userHandle) {
+                    return response.json({ redirect: { target: userHandle, path: [categoryKey, ...rest] } });
+                }
+            }
+            const handles = await getAllUserHandles();
+            const users = handles.map(h => {
+                const dirs = getUserDirectories(h);
+                return { handle: h, root: dirs.root };
+            });
+            if (pathArr.length === 0) {
+                return response.json(await enumerateAggregateRoot(users, adminSettings));
+            }
+            // L1 aggregate(单类别下的用户 top 排列)
+            return response.json(await enumerateAggregateCategory(users, pathArr[0]));
+        }
+
+        // Specific user 模式
+        const dirs = getUserDirectories(target);
+        try {
+            await fsPromises.access(dirs.root);
+        } catch {
+            return response.status(404).json({ error: { code: 'E_TARGET_NOT_FOUND', message: `user ${target} not found` } });
+        }
+        // 无 quota 语义(admin 视图不套配额) · 传 -1 表示 unlimited
+        const pseudoUser = { handle: target, storageQuotaBytes: -1 };
+        const result = await resolvePath(dirs.root, pathArr, {
+            target: { type: 'user', handle: target },
+            user: pseudoUser,
+            adminSettings,
+        });
+        // pure lib 默认 target.handle:null · 这里补齐当前 admin 指定的目标
+        result.target = { type: 'user', handle: target };
+        return response.json(result);
+    } catch (err) {
+        if (err instanceof StorageInspectorError) {
+            const status = err.code === 'E_TARGET_NOT_FOUND' ? 404 : 400;
+            return response.status(status).json({ error: { code: err.code, message: err.message } });
+        }
+        console.error('storage-inspector /inspect-any error:', err);
+        return response.status(500).json({ error: { code: 'E_INTERNAL', message: String(err?.message ?? err) } });
     }
 });

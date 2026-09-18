@@ -14,11 +14,11 @@
 一個迭代工作台會話，是用戶與 LLM 之間的彈窗對話，LLM 輸出**描述編輯動作的工具呼叫**。每一輪：
 
 1. 用戶輸入請求並點擊發送。
-2. 外殼帶著適配器的工具集(外加適配器自己宣告的任何控制工具)請求 LLM。
-3. 對每個返回的工具呼叫,適配器將其歸一化為一組 op 類型化的 `Edit`(見 [edits-lib](./edits-lib.md))。
-4. 外殼透過 edits 庫把編輯應用到 `adapter.live()`,在應用時逐條做漂移檢測。
+2. 外殼帶著適配器的工具集（外加適配器自己宣告的任何控制工具）請求 LLM。
+3. 對每個返回的工具呼叫，適配器將其歸一化為一組 op 類型化的 `Edit`（見 [edits-lib](./edits-lib.md)）。
+4. 外殼透過 edits 庫把編輯應用到 `adapter.live()`，在應用時逐條做漂移檢測。
 5. 批准的變更透過 `adapter.commit(newLive)` 提交回去。
-6. 只要這一輪發出過任何工具呼叫,外殼就會自動續到下一輪(程式按工具呼叫是否存在判定)。一旦 AI 改回純文字、不再發工具,迭代就結束,控制權回到用戶。
+6. 只要這一輪發出過任何工具呼叫，外殼就會自動續到下一輪（程式按工具呼叫是否存在判定）。一旦 AI 改回純文字、不再發工具，迭代就結束，控制權回到用戶。
 
 外殼不持有工件的工作副本。`adapter.live()` 是唯一權威源，外殼每次需要當前值時都重新呼叫它。
 
@@ -94,25 +94,25 @@ await openIterationStudio(adapter, SillyTavern.getContext(), settings, document.
 
 ## 工具分發
 
-`buildToolCatalog(session)` 返回適配器自己的可編輯工具加上自定義控制工具。外殼不再注入 continue / finalize 控制工具——多輪自動續輪由程式判定:這一輪發出過任意工具呼叫就續到下一輪,只回純文字不呼叫工具就停下來。如果你的適配器需要 popup 側控制工具(比如重置狀態、切模式),自行在 catalog 裡宣告,透過 `classifyToolCall` / `executeControlToolCall` 走和普通適配器特定控制工具一樣的路徑。
+`buildToolCatalog(session)` 返回適配器自己的可編輯工具加上自定義控制工具。外殼不再注入 continue / finalize 控制工具——多輪自動續輪由程式判定：這一輪發出過任意工具呼叫就續到下一輪，只回純文字不呼叫工具就停下來。如果你的適配器需要 popup 側控制工具（比如重置狀態、切模式），自行在 catalog 裡宣告，透過 `classifyToolCall` / `executeControlToolCall` 走和普通適配器特定控制工具一樣的路徑。
 
-每個 LLM 工具呼叫先經過 `classifyToolCall(call)`(預設:不匹配適配器宣告的控制名的都是可編輯)。可編輯呼叫進入:
+每個 LLM 工具呼叫先經過 `classifyToolCall(call)`（預設：不匹配適配器宣告的控制名的都是可編輯）。可編輯呼叫進入：
 
 ```ts
 normalizeToolCallToEdit(call, { session, live }): Edit[] | null | Promise<Edit[] | null>
 ```
 
-返回 op 類型化編輯(op 形態見 [edits-lib](./edits-lib.md))。返回 `null` 跳過此呼叫。
+返回 op 類型化編輯（op 形態見 [edits-lib](./edits-lib.md)）。返回 `null` 跳過此呼叫。
 
-**sandbox-diff 模式** —— 當你已經有一個原地變更器時,這是快速 bootstrap 的方式:
+**sandbox-diff 模式** —— 當你已經有一個原地變更器時，這是快速 bootstrap 的方式：
 
 1. 把 `live` 克隆成一個 sandbox profile。
 2. 在 sandbox 上跑現有變更器。
 3. 發射一條粗粒度的 `{ op: 'set', path: '', oldValue: live, newValue: sandbox }` 編輯。
 
-兩個參考適配器都用此模式。它足夠上線,但產出 profile 級衝突(任何併發變更都會與整批衝突)。要做生產級衝突解決,應當把每個工具呼叫歸一化成逐欄位 op(`set` / `str_replace` / `list_insert` 等)。
+兩個參考適配器都用此模式。它足夠上線，但產出 profile 級衝突（任何併發變更都會與整批衝突）。要做生產級衝突解決，應當把每個工具呼叫歸一化成逐欄位 op（`set` / `str_replace` / `list_insert` 等）。
 
-適配器宣告的控制工具(重置、切模式等)透過 runner 的 `isControlCall` 謂詞路由到你的 `onControlCall` 處理函式,不走 normalize-to-edit 路徑。外殼把它們也算成「這一輪有工具呼叫」——任意控制工具發射都會觸發下一輪。
+適配器宣告的控制工具（重置、切模式等）透過 runner 的 `isControlCall` 謂詞路由到你的 `onControlCall` 處理函式，不走 normalize-to-edit 路徑。外殼把它們也算成「這一輪有工具呼叫」——任意控制工具發射都會觸發下一輪。
 
 ## Runner 設定
 
@@ -128,11 +128,10 @@ getRunnerSettings(settings): RunnerSettings | null
 type RunnerSettings = {
     toolCallRetryMax?: number;       // 預設 0——工具呼叫畸形/缺失時的重試次數
     rpmLimit?: number;               // 預設 0——iteration-studio 共享的 RPM 上限（0 表示不限）
-    useStreamingTransport?: boolean; // 預設 false——使用 generateTaskStream() 而非 generateTask()
 };
 ```
 
-回傳 `null` / `undefined` / `{}` 即採用全部預設值。外殼不會直接讀取你的 settings 欄位——只走這一個 hook。這樣每個適配器可以自由暴露自己的設定 UI（CPA 把三項全部暴露在面板上；CardApp Studio 只暴露 `useStreamingTransport`），外殼不需要知道你的儲存路徑。
+回傳 `null` / `undefined` / `{}` 即採用全部預設值。外殼不會直接讀取你的 settings 欄位——只走這一個 hook。這樣每個適配器可以自由暴露自己的設定 UI（CPA 兩項都暴露；CardApp Studio 都不暴露），外殼不需要知道你的儲存路徑。底層傳輸（SSE / 一次性 POST）由 `generateTask` 依解析後預設的 `stream_openai` 決定，適配器不需要再暴露相應開關。
 
 ## 會話存儲
 
@@ -253,6 +252,6 @@ Layer 3 表面重新匯出與 Layer 1 相同的函式；`open` 是 `openIteratio
 - `public/scripts/extensions/orchestrator/iteration-adapter.js` —— 用 sandbox-diff 模式包裹編排器既有的變更器。佈局 `split`、按 mode 分桶的會話、執行時 world-info 解析、自定義控制工具名。
 - `public/scripts/extensions/memory-graph/schema-adapter.js` —— 直接基於 v2 契約構建的節點類型 schema 編輯器。佈局 `split`、僅全域會話、預覽面板裡有「應用到全域」/「應用到角色」動作按鈕。
 - **CEA 角色編輯器** —— `public/scripts/extensions/character-editor-assistant/character-editor-adapter.js`，佈局 `split`、按角色範圍 `char_<avatar>`。即時資料結構為 `{ card, lorebook: { bookName, entries: { [uid]: entry } } }`。透過 `mergeCharacterAttributes` 編輯角色卡欄位，透過 `context.saveWorldInfo` 編輯世界書。註冊 3 個以條目 uid 為鍵的自定義 op（`lorebook_entry_add / update / remove`）。
-- **CPA（補全預設助手）** —— `public/scripts/extensions/completion-preset-assistant/cpa-iteration-adapter.js`，佈局 `popup`，按預設範圍 `preset_<name>`。即時目標是使用者當前選擇的 OpenAI 預設（透過 `context.presets.get`）；`commit()` 透過 `context.presets.save(..., { select: true })` 寫回。工具集為 7 個可編輯操作（與 edits-lib 內建操作一對一對應）加 3 個唯讀檢查工具。無預覽面板——聊天中的每則訊息編輯摘要即為差異顯示。
+- **CPA（補全預設助手）** —— `public/scripts/extensions/completion-preset-assistant/cpa-iteration/`（studio 透過 `openCpaIterationStudio` 自掛為 popup，獨立於分層 `iterationStudio` open / defineAdapter 契約）。按預設範圍 `preset_<name>`。即時目標是使用者當前選擇的 OpenAI 預設（透過 `context.presets.get`）；`commit()` 透過 `context.presets.save(..., { select: true })` 寫回。工具集為 15 個可編輯預設操作 + 5 個唯讀檢查工具 + 12 個 Skills 編寫工具（清單 + 寫入 + 逐字擷取，僅在會話模式為 `orchestrator-optimize` 時暴露，直接重用編排器側 `skill-iter-studio-tools.js` 的註冊表）。無預覽面板——聊天中的每則訊息編輯摘要即為差異顯示。
 
 適配器契約 JSDoc 位於 `public/scripts/iteration-studio/adapter.js` —— 該檔案是必需 vs 可選欄位與精確簽名的規範來源。

@@ -30,10 +30,6 @@
  *     helper — kebab-friendly characters only, replaces whitespace with
  *     underscore, falls back to the supplied default when the value
  *     normalizes to empty.
- *   - `resolveOverridePresetMap(override, basePresets)` returns the
- *     effective preset map for a per-character override, honoring both
- *     the modern `override.presets` shape and the legacy `override.presetPatch`
- *     fallback that merges into the base map.
  *
  * All functions are pure and side-effect-free except for the in-place
  * `presets[defaultPreset] = …` writes in `toEditableSpec`, which mutates
@@ -55,6 +51,14 @@ import {
 } from './spec-schema.js';
 import { sanitizeOptionalAgentToolFlags } from './persistence.js';
 
+function cloneSkillsField(skills) {
+    if (!skills || typeof skills !== 'object') return undefined;
+    return {
+        visible: Array.isArray(skills.visible) ? skills.visible.slice() : [],
+        deny: Array.isArray(skills.deny) ? skills.deny.slice() : [],
+    };
+}
+
 export function sanitizeIdentifierToken(value, fallback = '') {
     const normalized = String(value || '')
         .trim()
@@ -64,7 +68,7 @@ export function sanitizeIdentifierToken(value, fallback = '') {
 }
 
 export function createPresetDraft(seed = {}) {
-    return {
+    const out = {
         systemPrompt: String(seed.systemPrompt || '').trim(),
         userPromptTemplate: String(seed.userPromptTemplate || '').trim(),
         apiPresetName: getPresetApiPresetName(seed),
@@ -75,6 +79,16 @@ export function createPresetDraft(seed = {}) {
         // this opt-in path; loop mode does its own all-on layering).
         tools: sanitizeOptionalAgentToolFlags(seed.tools),
     };
+    // Per-preset skills (opt-in). Mirrors normalizeNodeSpec — left undefined
+    // when absent so the resolver inherits the mode default. Carries an
+    // explicit value through unchanged otherwise.
+    if (seed && typeof seed === 'object' && seed.skills && typeof seed.skills === 'object') {
+        out.skills = {
+            visible: Array.isArray(seed.skills.visible) ? seed.skills.visible.slice() : [],
+            deny: Array.isArray(seed.skills.deny) ? seed.skills.deny.slice() : [],
+        };
+    }
+    return out;
 }
 
 export function createAgendaPlannerDraft(seed = {}) {
@@ -158,12 +172,17 @@ export function toEditableSpec(spec, presets) {
                 if (!presets[preset]) {
                     presets[preset] = createPresetDraft();
                 }
-                return {
+                const editableNode = {
                     id: sanitizeIdentifierToken(normalizedNode.id || preset, `node_${nodeIndex + 1}`),
                     preset,
                     type: normalizeNodeType(normalizedNode.type),
                     userPromptTemplate: String(normalizedNode.userPromptTemplate || ''),
+                    // null = inherit profile defaultTools; object = explicit override.
+                    tools: sanitizeOptionalAgentToolFlags(normalizedNode.tools),
                 };
+                const skills = cloneSkillsField(normalizedNode.skills);
+                if (skills) editableNode.skills = skills;
+                return editableNode;
             });
             return {
                 id: stageId,
@@ -175,16 +194,31 @@ export function toEditableSpec(spec, presets) {
                         preset: defaultPreset,
                         type: ORCH_NODE_TYPE_WORKER,
                         userPromptTemplate: '',
+                        tools: null,
                     }],
             };
         })
         .filter(stage => stage.nodes.length > 0);
 
+    const rootExtras = {
+        // sanitizeSpec already canonicalized these — pass through verbatim
+        // so the editor renders the persisted state, including explicit
+        // null (no profile default) and the full custom-tool list.
+        defaultTools: sanitized.defaultTools === undefined ? null : sanitized.defaultTools,
+        customTools: Array.isArray(sanitized.customTools) ? sanitized.customTools : [],
+        skills: cloneSkillsField(sanitized.skills) || { visible: ['*'], deny: [] },
+        // Round-trip the per-preset lorebook filter: sanitizeSpec always
+        // emits a canonical `{ bookPattern, entryPattern }` shape, so the
+        // editor draft carries it verbatim for the popup textareas.
+        lorebookFilter: sanitized.lorebookFilter || { bookPattern: '', entryPattern: '' },
+    };
+
     if (stages.length > 0) {
-        return { stages };
+        return { ...rootExtras, stages };
     }
 
     return {
+        ...rootExtras,
         stages: [{
             id: 'distill',
             mode: 'serial',
@@ -193,6 +227,7 @@ export function toEditableSpec(spec, presets) {
                 preset: defaultPreset,
                 type: ORCH_NODE_TYPE_WORKER,
                 userPromptTemplate: '',
+                tools: null,
             }],
         }],
     };
@@ -200,7 +235,13 @@ export function toEditableSpec(spec, presets) {
 
 export function serializeEditorSpec(editorSpec) {
     const stages = Array.isArray(editorSpec?.stages) ? editorSpec.stages : [];
-    return sanitizeSpec({
+    // defaultTools: explicit null = "no profile default" — preserve.
+    // Undefined / missing key = unset; pass through so sanitizeSpec's
+    // fresh-profile seeder reseeds Layer-2 customs once. Object = user
+    // edit; pass through for sanitization.
+    const hasDefaultToolsKey = editorSpec
+        && Object.prototype.hasOwnProperty.call(editorSpec, 'defaultTools');
+    const payload = {
         stages: stages
             .map((stage, stageIndex) => ({
                 id: sanitizeIdentifierToken(stage?.id, `stage_${stageIndex + 1}`),
@@ -215,25 +256,36 @@ export function serializeEditorSpec(editorSpec) {
                         if (userPromptTemplate) {
                             serialized.userPromptTemplate = userPromptTemplate;
                         }
+                        // Per-node tool override: null = inherit (omit so
+                        // sanitizer carries null through); object = explicit
+                        // override (let sanitizer canonicalize the shape).
+                        if (node?.tools !== undefined) {
+                            serialized.tools = node.tools;
+                        }
+                        const skills = cloneSkillsField(node?.skills);
+                        if (skills) serialized.skills = skills;
                         return serialized;
                     })
                     .filter(Boolean),
             }))
             .filter(stage => Array.isArray(stage.nodes) && stage.nodes.length > 0),
-    });
+        customTools: Array.isArray(editorSpec?.customTools) ? editorSpec.customTools : [],
+    };
+    if (hasDefaultToolsKey) {
+        payload.defaultTools = editorSpec.defaultTools;
+    }
+    const skills = cloneSkillsField(editorSpec?.skills);
+    if (skills) payload.skills = skills;
+    // Round-trip the per-preset lorebook filter through the sanitizer
+    // so a bookPattern / entryPattern edited in the popup lands in
+    // sanitizeSpec's output rather than being replaced by the empty
+    // default when the payload is rebuilt here (Task 5).
+    if (editorSpec && editorSpec.lorebookFilter !== undefined) {
+        payload.lorebookFilter = editorSpec.lorebookFilter;
+    }
+    return sanitizeSpec(payload);
 }
 
 export function serializeEditorPresetMap(editorPresets) {
     return sanitizePresetMap(editorPresets || {});
-}
-
-export function resolveOverridePresetMap(override, basePresets = {}) {
-    if (override?.presets && typeof override.presets === 'object') {
-        return sanitizePresetMap(override.presets);
-    }
-    // Legacy compatibility: older overrides stored only presetPatch.
-    if (override?.presetPatch && typeof override.presetPatch === 'object') {
-        return mergePresetMaps(basePresets, override.presetPatch);
-    }
-    return {};
 }

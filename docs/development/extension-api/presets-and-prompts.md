@@ -66,15 +66,129 @@ This function does **not** return API endpoint, model, or secret information. To
 
 ### presets.state
 
+Plugin runtime/session data bound to a preset. State sidecars live next to the preset on disk and are NOT exported with the preset itself — they are strictly for plugin-side runtime state (e.g., the orchestrator's per-preset agent override, the preset assistant's last-used template). Do not stuff plugin data into the preset body; use `presets.state.*` instead.
+
+All methods accept `options.target` (a `PresetRef`) and `options.collection` for cross-preset reads/writes; both default to the currently selected preset.
+
+::: warning Behavior change (2026-06-28)
+Preset state read/write APIs (`get`, `getBatch`, `update`, `patch`, `delete`, `deleteAll`) no longer throw on HTTP failures. They now return a `{ok, ...}` envelope (matching the chat-state pattern). If your plugin previously wrote `try { await ctx.presets.state.get(...) } catch (e) { ... }`, switch to `if (!result.ok) { ... }`.
+:::
+
+#### presets.state.get
+
+```ts
+presets.state.get(
+  namespace: string,
+  options?: { target?: PresetRef, collection?: string }
+): Promise<
+  | { ok: true, state: object | null }
+  | { ok: false, state: null, reason: string, hint: string }
+>
+```
+
+Reads the preset state for a given namespace. On success returns `{ok: true, state}` where `state` is the stored value or `null` if no data exists for that namespace. On failure returns `{ok: false, state: null, reason, hint}` — see [Error reasons](#error-reasons-1) below.
+
+#### presets.state.getBatch
+
+```ts
+presets.state.getBatch(
+  namespaces: string[],
+  options?: { target?: PresetRef, collection?: string }
+): Promise<
+  | { ok: true, results: Map<string, { ok: true, state: object | null }> }
+  | { ok: false, results: Map<string, never>, reason: string, hint: string }
+>
+```
+
+Reads preset state for multiple namespaces in batch. On success returns `{ok: true, results}` where `results` is a `Map` keyed by namespace; each entry is `{ok: true, state}` and missing namespaces map to `{ok: true, state: null}`. On failure (no active preset, transport error, HTTP error) returns `{ok: false, results: <empty Map>, reason, hint}`.
+
+#### presets.state.update
+
 ```ts
 presets.state.update(
   namespace: string,
   updater: (current: any) => any,
-  options?: { target: PresetRef }
-): Promise<void>
+  options?: { target?: PresetRef, collection?: string, maxOperations?: number, maxRetries?: number }
+): Promise<
+  | { ok: true, state: object | null, updated: boolean }
+  | { ok: false, reason: string, hint: string }
+>
 ```
 
-Manages plugin runtime/session data bound to a preset. This data is not exported with the preset and is only used for plugin runtime state.
+**Recommended read-modify-write approach.** The `updater` function receives the current state (`{}` when none exists) and returns the new state. The system computes the minimal incremental patch under the hood, so only the changed slice crosses the wire. Returning `null` / `undefined` is treated as "no change" and resolves with `{ok: true, updated: false}`. 409 conflicts (concurrent edit) are retried automatically; the retry budget is controlled by `options.maxRetries` (default 1). On failure returns `{ok: false, reason, hint}` — see [Error reasons](#error-reasons-1) below. This function never throws; exceptions inside the reducer are caught and surfaced as `reason: 'VALIDATION_ARGS'`.
+
+```js
+await context.presets.state.update('my-plugin', (current = {}) => ({
+  ...current,
+  lastUsedTemplate: 'compact',
+  updatedAt: Date.now(),
+}));
+```
+
+#### presets.state.patch
+
+```ts
+presets.state.patch(
+  namespace: string,
+  operations: object[],
+  options?: { target?: PresetRef, collection?: string }
+): Promise<
+  | { ok: true }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+Applies RFC 6902 patch operations directly. Prefer `update()` for typical read-modify-write flows; reach for `patch()` only when you already have the operation list (e.g., re-applying a previously computed diff). On success returns `{ok: true}`; on failure returns `{ok: false, reason, hint}` — see [Error reasons](#error-reasons-1) below.
+
+#### presets.state.delete
+
+```ts
+presets.state.delete(
+  namespace: string,
+  options?: { target?: PresetRef, collection?: string }
+): Promise<
+  | { ok: true }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+Deletes the preset state for a given namespace. Idempotent — succeeds when the sidecar does not exist. On success returns `{ok: true}`; on failure returns `{ok: false, reason, hint}` — see [Error reasons](#error-reasons-1) below.
+
+#### presets.state.deleteAll
+
+```ts
+presets.state.deleteAll(target?: PresetRef | string | null): Promise<
+  | { ok: true }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+Wipes every namespace under the given preset. Use sparingly — typically only when the preset itself is being deleted or reset. On success returns `{ok: true}`; on failure returns `{ok: false, reason, hint}` — see [Error reasons](#error-reasons-1) below.
+
+#### Best Practices
+
+- Use `presets.state.update()` for read-modify-write instead of manually chaining `get()` + a full overwrite — the helper ships only the diff and handles the 409 retry for you.
+- Keep payloads as JSON-serializable plain objects; arrays and primitives at the top level are not supported.
+- One namespace per logical state slice; don't pack unrelated data under a single namespace.
+- Handle `ok: false` return values to keep your plugin UI resilient — switch on `reason` rather than translating `hint` (see [Error reasons](#error-reasons-1)).
+
+#### Error reasons
+
+Preset state read/write methods (`get`, `getBatch`, `update`, `patch`, `delete`, `deleteAll`) return `{ok: false, reason, hint}` on failure. The `reason` field uses the same vocabulary as [Chat State](/development/extension-api/chat-and-state#error-reasons):
+
+| Reason | When it fires | Suggested handling |
+|---|---|---|
+| `VALIDATION_ARGS` | Bad arguments (empty namespace, non-function updater, non-array operations, reducer threw) | Fix caller — this is a programmer bug |
+| `VALIDATION_TARGET` | No active preset (apiId/name resolution failed) | Skip the write, retry once a preset is selected |
+| `VALIDATION_COMMIT` | floor-state only (not applicable to preset state) | — |
+| `INSTANCE_DESTROYED` | floor-state only (not applicable to preset state) | — |
+| `CONFLICT` | HTTP 409 even after retry | Re-read current state and try again |
+| `HTTP_ERROR` | Other non-2xx response | Inspect `hint` for the status code, user-visible toast acceptable |
+| `TRANSPORT_ERROR` | fetch threw (network, CORS, abort) | Retry or surface network error to user |
+| `REPLAY_BROKEN` | floor-state only (not applicable to preset state) | — |
+| `LOG_WRITE_FAILED` | floor-state only (not applicable to preset state) | — |
+
+The `hint` field is English, no longer than 120 characters, and contains actionable diagnostic info. It is not localized — surface a localized message to users by switching on `reason`, not by translating `hint`.
 
 ### Usage Rules
 
@@ -312,6 +426,14 @@ updateReasoningUI(
 
 Triggers a UI refresh of the reasoning block on a message. Pass a chat index, a raw DOM element, or a JQuery wrapper. `reset: true` skips reading the message's current reasoning state — used during swipes when the new reasoning hasn't been written yet.
 
+### removeReasoningFromString
+
+```ts
+removeReasoningFromString(str: string): string
+```
+
+Strips the reasoning prefix/suffix block from a string using the active reasoning template. Returns the input unchanged when no template is configured or no reasoning span is found. Use when you need just the user-facing answer text from a model output that may include `<thinking>...</thinking>`-style sections.
+
 ```js
 const ctx = Luker.getContext();
 const parsed = ctx.parseReasoningFromString(modelOutput);
@@ -352,3 +474,33 @@ Reference to `power_user`. Holds tokenizer choice, reasoning template selection,
 ::: warning Mutate via APIs, not directly
 These views are exposed for inspection only. Writing to them directly may bypass debounced save logic. To change connection or model, use the user-facing UI or [`presets.save`](#presets-save). To change generation parameters, use a chat completion preset.
 :::
+
+## Connection Helpers
+
+### context.openai
+
+```ts
+context.openai: {
+    proxies: Array<{ name: string, url: string, ... }>,
+    ZAI_ENDPOINT: Record<string, string>,
+    stripPresetConnectionFields(preset: object): object,
+}
+```
+
+Helpers for working with chat-completion connection state. `proxies` is the live list of user-configured reverse proxies. `ZAI_ENDPOINT` enumerates the well-known Zhipu / Z.AI endpoint URLs. `stripPresetConnectionFields` returns a clone of a preset with connection-specific fields (api source, model, proxy, etc.) removed — used when exporting a preset that should be portable across user setups.
+
+```js
+const ctx = Luker.getContext();
+const portable = ctx.openai.stripPresetConnectionFields(preset);
+const json = JSON.stringify(portable, null, 2);
+```
+
+### context.textCompletion
+
+```ts
+context.textCompletion: {
+    types: Record<string, string>,
+}
+```
+
+`textCompletion.types` enumerates supported text-completion backend identifiers (`OOBA`, `MANCER`, `APHRODITE`, `KOBOLDCPP`, …). Use when branching behavior on which text-completion provider is active.

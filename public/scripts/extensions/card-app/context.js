@@ -2,29 +2,62 @@
  * CardApp Context - builds the ctx object passed to CardApp's init() function.
  */
 
-import { eventSource, event_types, chat, chat_metadata, this_chid, characters, getRequestHeaders, openCharacterChat, doNewChat, closeCurrentChat, getPastCharacterChats, deleteMessage as lukerDeleteMessage, deleteLastMessage, swipe_right, saveMetadata, messageFormatting, getChatState as lukerGetChatState, updateChatState as lukerUpdateChatState, patchChatState as lukerPatchChatState, deleteChatState as lukerDeleteChatState, deleteCharacterChatByName, renameChat as lukerRenameChat, setVariable as lukerSetVariable } from '../../../script.js';
-import { getContext, extension_settings, getCharacterState as lukerGetCharacterState, setCharacterState as lukerSetCharacterState } from '../../extensions.js';
-import { executeSlashCommandsWithOptions } from '../../slash-commands.js';
-import { removeReasoningFromString } from '../../reasoning.js';
-import { loadWorldInfo, createWorldInfoEntry, deleteWorldInfoEntry, saveWorldInfo, createNewWorldInfo, world_names, selected_world_info, getChatWorldInfoNames, setChatWorldInfoSelection, getCharaAuxWorlds } from '../../world-info.js';
 import { getScriptsByType, saveScriptsByType, SCRIPT_TYPES } from '../regex/engine.js';
-import { uuidv4, getCharaFilename } from '../../utils.js';
-import {
-    getCharacterOverrideByAvatar as orchGetCharacterOverrideByAvatar,
-    getCharacterIndexByAvatar as orchGetCharacterIndexByAvatar,
-    getCharacterExtensionDataByAvatar as orchGetCharacterExtensionDataByAvatar,
-    normalizeCharacterOverrideMode as orchNormalizeCharacterOverrideMode,
-    applyCharacterExecutionModeForAvatar as orchApplyCharacterExecutionModeForAvatar,
-} from '../orchestrator/character-overrides.js';
-import { persistOrchestratorCharacterExtension } from '../orchestrator/editor-persist.js';
-import {
-    getSchemaScopeInfo as mgGetSchemaScopeInfo,
-    getAdvancedScopeInfo as mgGetAdvancedScopeInfo,
-    persistCharacterSchemaOverride as mgPersistCharacterSchemaOverride,
-    removeCharacterSchemaOverride as mgRemoveCharacterSchemaOverride,
-    persistCharacterAdvancedOverride as mgPersistCharacterAdvancedOverride,
-    removeCharacterAdvancedOverride as mgRemoveCharacterAdvancedOverride,
-} from '../memory-graph/character-overrides.js';
+
+const __ctx = Luker.getContext();
+const eventSource = __ctx.eventSource;
+const event_types = __ctx.eventTypes;
+const chat = __ctx.chat;
+const characters = __ctx.characters;
+const getRequestHeaders = __ctx.getRequestHeaders;
+const openCharacterChat = __ctx.openCharacterChat;
+const doNewChat = __ctx.doNewChat;
+const closeCurrentChat = __ctx.closeCurrentChat;
+const getPastCharacterChats = __ctx.getPastCharacterChats;
+const lukerDeleteMessage = __ctx.deleteMessage;
+const deleteLastMessage = __ctx.deleteLastMessage;
+const swipe_right = __ctx.swipe.right;
+const saveMetadata = __ctx.saveMetadata;
+const messageFormatting = __ctx.messageFormatting;
+const lukerGetChatState = __ctx.getChatState;
+const lukerUpdateChatState = __ctx.updateChatState;
+const lukerPatchChatState = __ctx.patchChatState;
+const lukerDeleteChatState = __ctx.deleteChatState;
+const deleteCharacterChatByName = __ctx.deleteCharacterChat;
+const lukerRenameChat = __ctx.renameChat;
+const lukerSetVariable = __ctx.setVariable;
+const getContext = Luker.getContext;
+const extension_settings = __ctx.extensionSettings;
+const lukerGetCharacterState = __ctx.getCharacterState;
+const lukerSetCharacterState = __ctx.setCharacterState;
+const lukerUpdateCharacterState = __ctx.updateCharacterState;
+const lukerDeleteCharacterState = __ctx.deleteCharacterState;
+const executeSlashCommandsWithOptions = __ctx.executeSlashCommandsWithOptions;
+const removeReasoningFromString = __ctx.removeReasoningFromString;
+const loadWorldInfo = __ctx.loadWorldInfo;
+const createWorldInfoEntry = __ctx.worldInfoEntry.create;
+const deleteWorldInfoEntry = __ctx.worldInfoEntry.delete;
+const saveWorldInfo = __ctx.saveWorldInfo;
+const createNewWorldInfo = __ctx.createWorldBook;
+const getChatWorldInfoNames = __ctx.chatWorldInfo.getNames;
+const setChatWorldInfoSelection = __ctx.chatWorldInfo.setSelection;
+const getCharaAuxWorlds = __ctx.getCharaAuxWorlds;
+const uuidv4 = __ctx.uuidv4;
+const getCharaFilename = __ctx.getCharaFilename;
+
+/**
+ * Look up a sibling plugin's published Extension API. Returns the API
+ * object if the plugin is loaded, or throws a clear error otherwise so
+ * the caller surfaces "needs plugin X installed" instead of a generic
+ * undefined-method crash.
+ */
+function requireExtensionApi(name) {
+    const api = __ctx.getExtensionApi(name);
+    if (!api) {
+        throw new Error(`[CardApp] requires the '${name}' extension to be installed and enabled`);
+    }
+    return api;
+}
 
 /**
  * Map a friendly regex scope label to the engine's SCRIPT_TYPES enum.
@@ -79,6 +112,16 @@ export function buildContext(container, charId, config) {
          */
         get lukerContext() { return getContext(); },
 
+        /**
+         * Skills API namespace. Mirrors `getContext().skills` so CardApp
+         * authors can list/read/install/write/transport skills without
+         * reaching for `lukerContext`. Re-evaluated on each access so the
+         * mirror stays in lockstep with the canonical surface in
+         * st-context.js. See public/scripts/skills/api.js for the full
+         * method list.
+         */
+        get skills() { return getContext().skills; },
+
         // ==================== Renderer ====================
 
         /**
@@ -117,16 +160,14 @@ export function buildContext(container, charId, config) {
          */
         async sendMessage(text, options = {}) {
             if (options.silent) {
-                const { generateQuietPrompt } = await import('../../../script.js');
-                return await generateQuietPrompt({ quietPrompt: String(text ?? '') });
+                return await __ctx.generateQuietPrompt({ quietPrompt: String(text ?? '') });
             }
             const textarea = document.getElementById('send_textarea');
             if (textarea) {
                 textarea.value = text;
                 textarea.dispatchEvent(new Event('input', { bubbles: true }));
             }
-            const { sendTextareaMessage } = await import('../../../script.js');
-            await sendTextareaMessage();
+            await __ctx.sendTextareaMessage();
         },
 
         /**
@@ -191,8 +232,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async regenerate() {
-            const { Generate } = await import('../../../script.js');
-            await Generate('regenerate');
+            await __ctx.generate('regenerate');
         },
 
         /**
@@ -210,8 +250,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async continueGeneration() {
-            const { Generate } = await import('../../../script.js');
-            await Generate('continue');
+            await __ctx.generate('continue');
         },
 
         // ==================== Data ====================
@@ -240,7 +279,7 @@ export function buildContext(container, charId, config) {
          * @throws {Error} If no active character
          */
         async updateCharacterFields(fields) {
-            if (this_chid === undefined || this_chid === null) {
+            if (__ctx.characterId === undefined || __ctx.characterId === null) {
                 throw new Error('[CardApp] No active character to update');
             }
 
@@ -272,7 +311,7 @@ export function buildContext(container, charId, config) {
             };
 
             const lukerCtx = getContext();
-            const character = lukerCtx.characters[this_chid];
+            const character = lukerCtx.characters[__ctx.characterId];
             const prevExt = (character?.data?.extensions && typeof character.data.extensions === 'object')
                 ? character.data.extensions
                 : {};
@@ -332,11 +371,11 @@ export function buildContext(container, charId, config) {
             // Apply form-level changes (deep-merge path) first so they're
             // in memory before the extension writes flush.
             if (Object.keys(formPatch).length > 0) {
-                await lukerCtx.updateCharacterData(this_chid, formPatch);
+                await lukerCtx.updateCharacterData(__ctx.characterId, formPatch);
             }
             // Apply each extension blob via writeExtensionField (replace semantics).
             for (const [topKey, value] of Object.entries(extPatchesByTopKey)) {
-                await lukerCtx.writeExtensionField(this_chid, topKey, value);
+                await lukerCtx.writeExtensionField(__ctx.characterId, topKey, value);
             }
         },
 
@@ -346,7 +385,7 @@ export function buildContext(container, charId, config) {
          * @returns {*}
          */
         getVariable(key) {
-            return chat_metadata?.variables?.[key];
+            return __ctx.chatMetadata?.variables?.[key];
         },
 
         /**
@@ -389,10 +428,15 @@ export function buildContext(container, charId, config) {
          * structured namespace not driven by macros (e.g. CardApp UI panels
          * that own their own settled object).
          *
+         * Returns an envelope: `{ok: true, state}` on hit or empty miss (state
+         * is `null` when nothing is stored); `{ok: false, state: null, reason,
+         * hint}` on validation/transport/HTTP failure. The wrapper does not
+         * throw — every failure mode is reported through `reason`/`hint`.
+         *
          * @param {string} namespace
          * @param {object} [options] Optional `target` for cross-chat reads
          *   (e.g. branching scenarios). See script.js#getChatState.
-         * @returns {Promise<object|null>}
+         * @returns {Promise<{ok: true, state: object|null} | {ok: false, state: null, reason: string, hint: string}>}
          */
         async getChatState(namespace, options = {}) {
             return await lukerGetChatState(namespace, options);
@@ -403,13 +447,19 @@ export function buildContext(container, charId, config) {
          * the current namespace value and returns the next one; the diff is
          * computed and patched server-side.
          *
+         * Returns an envelope: `{ok: true, state, updated}` on success
+         * (`updated` is `false` when the reducer returns `null`/`undefined`
+         * or produces no net change); `{ok: false, reason, hint}` on
+         * validation/transport/HTTP/conflict failure. The wrapper never
+         * throws — inspect `result.ok` before consuming `result.state`.
+         *
          * @param {string} namespace
          * @param {(current: object, meta?: { attempt: number, target: object, namespace: string }) => (object|null|undefined|Promise<object|null|undefined>)} updater
          *   Return `null`/`undefined` from the reducer to leave state
          *   unchanged.
          * @param {object} [options] Optional `target` / `maxOperations` /
          *   `maxRetries`. See script.js#updateChatState.
-         * @returns {Promise<{ ok: boolean, state: object|null, updated: boolean }>}
+         * @returns {Promise<{ok: true, state: object|null, updated: boolean} | {ok: false, reason: string, hint: string}>}
          */
         async updateChatState(namespace, updater, options = {}) {
             return await lukerUpdateChatState(namespace, updater, options);
@@ -421,21 +471,32 @@ export function buildContext(container, charId, config) {
          * case — `patchChatState` is here for when you've already computed
          * patch ops yourself.
          *
+         * Returns an envelope: `{ok: true}` on success;
+         * `{ok: false, reason, hint}` on validation/transport/HTTP/conflict
+         * failure. The wrapper never throws — branch on `result.ok` rather
+         * than catching.
+         *
          * @param {string} namespace
          * @param {object[]} operations JSON-Patch-style ops (with optional
          *   tests; see script.js#patchChatState).
          * @param {object} [options]
-         * @returns {Promise<boolean>}
+         * @returns {Promise<{ok: true} | {ok: false, reason: string, hint: string}>}
          */
         async patchChatState(namespace, operations, options = {}) {
             return await lukerPatchChatState(namespace, operations, options);
         },
 
         /**
-         * Delete the entire chat-bound sidecar namespace.
+         * Delete the entire chat-bound sidecar namespace. Idempotent at the
+         * envelope level — succeeds even when the namespace was empty.
+         *
+         * Returns an envelope: `{ok: true}` on success;
+         * `{ok: false, reason, hint}` on validation/transport/HTTP failure.
+         * The wrapper never throws.
+         *
          * @param {string} namespace
          * @param {object} [options]
-         * @returns {Promise<boolean>}
+         * @returns {Promise<{ok: true} | {ok: false, reason: string, hint: string}>}
          */
         async deleteChatState(namespace, options = {}) {
             return await lukerDeleteChatState(namespace, options);
@@ -443,18 +504,24 @@ export function buildContext(container, charId, config) {
 
         /**
          * Read character-bound sidecar state for the active character.
-         * Avatar is resolved automatically from `this_chid`; CardApp code
+         * Avatar is resolved automatically from the active character; CardApp code
          * never has to pass it. Same storage as `getContext().getCharacterState(avatar, ns)`.
          *
          * Character-state survives across every chat with this character —
          * use it for plugin config that should follow the card, not the
          * conversation.
          *
+         * Returns an envelope: `{ok: true, state}` on hit or empty miss
+         * (`state` is `null` when nothing is stored); `{ok: false, state: null,
+         * reason, hint}` on validation/transport/HTTP failure. The wrapper
+         * never throws for state failures — only when no character is
+         * active (which is a CardApp lifecycle bug, not a state failure).
+         *
          * @param {string} namespace
-         * @returns {Promise<any>}
+         * @returns {Promise<{ok: true, state: object|null} | {ok: false, state: null, reason: string, hint: string}>}
          */
         async getCharacterState(namespace) {
-            const character = characters[this_chid];
+            const character = characters[__ctx.characterId];
             const avatar = String(character?.avatar || '').trim();
             if (!avatar) throw new Error('[CardApp] No active character');
             return await lukerGetCharacterState(avatar, namespace);
@@ -462,16 +529,68 @@ export function buildContext(container, charId, config) {
 
         /**
          * Write character-bound sidecar state for the active character.
-         * Pass `null` as `data` to delete the namespace.
+         * Pass `null` as `data` to delete the namespace. Whole-object write —
+         * prefer `updateCharacterState` for non-trivial payloads so only the
+         * changed slice crosses the wire.
+         *
+         * Returns an envelope: `{ok: true, state}` on success (state echoes
+         * what was written); `{ok: false, reason, hint}` on validation /
+         * transport / HTTP failure. The wrapper never throws for state
+         * failures — only when no character is active.
+         *
          * @param {string} namespace
          * @param {any} data
-         * @returns {Promise<void>}
+         * @returns {Promise<{ok: true, state: any} | {ok: false, reason: string, hint: string}>}
          */
         async setCharacterState(namespace, data) {
-            const character = characters[this_chid];
+            const character = characters[__ctx.characterId];
             const avatar = String(character?.avatar || '').trim();
             if (!avatar) throw new Error('[CardApp] No active character');
             return await lukerSetCharacterState(avatar, namespace, data);
+        },
+
+        /**
+         * Reducer-style write of character-bound sidecar state. The `updater`
+         * receives the current state (`{}` when none exists) and returns the
+         * next state; the diff is computed and shipped, so only changed
+         * fields cross the wire. Recommended for any non-trivial payload.
+         *
+         * Returns an envelope: `{ok: true, state, updated, created?}` on
+         * success (`updated` is `false` when the reducer returns
+         * `null`/`undefined` or produces no net change; `created` is `true`
+         * the first time the sidecar is written); `{ok: false, reason, hint}`
+         * on validation/transport/HTTP/conflict failure. The wrapper never
+         * throws for state failures — only when no character is active.
+         *
+         * @param {string} namespace
+         * @param {(current: object) => object | null | undefined | Promise<object | null | undefined>} updater
+         * @param {object} [options] - { maxOperations?, maxRetries?, asyncDiff? }
+         * @returns {Promise<{ok: true, state: object|null, updated: boolean, created?: boolean} | {ok: false, reason: string, hint: string}>}
+         */
+        async updateCharacterState(namespace, updater, options = {}) {
+            const character = characters[__ctx.characterId];
+            const avatar = String(character?.avatar || '').trim();
+            if (!avatar) throw new Error('[CardApp] No active character');
+            return await lukerUpdateCharacterState(avatar, namespace, updater, options);
+        },
+
+        /**
+         * Remove the character-state sidecar for this namespace. Idempotent
+         * at the envelope level — succeeds when the sidecar does not exist.
+         *
+         * Returns an envelope: `{ok: true}` on success;
+         * `{ok: false, reason, hint}` on validation/transport/HTTP failure.
+         * The wrapper never throws for state failures — only when no
+         * character is active.
+         *
+         * @param {string} namespace
+         * @returns {Promise<{ok: true} | {ok: false, reason: string, hint: string}>}
+         */
+        async deleteCharacterState(namespace) {
+            const character = characters[__ctx.characterId];
+            const avatar = String(character?.avatar || '').trim();
+            if (!avatar) throw new Error('[CardApp] No active character');
+            return await lukerDeleteCharacterState(avatar, namespace);
         },
 
         // ==================== Chat Management ====================
@@ -648,7 +767,7 @@ export function buildContext(container, charId, config) {
                 entries.push({ name: trimmed, source });
             };
             // Character-bound primary world book
-            const charData = characters[this_chid];
+            const charData = characters[__ctx.characterId];
             push(charData?.data?.extensions?.world, 'character');
             // Character-bound auxiliary world books (world_info.charLore[].extraBooks)
             for (const name of this.getCharacterAuxWorldBooks()) {
@@ -656,13 +775,14 @@ export function buildContext(container, charId, config) {
             }
             // Chat-bound books (chat_metadata.world_info)
             try {
-                for (const name of getChatWorldInfoNames(chat_metadata)) {
+                for (const name of getChatWorldInfoNames(__ctx.chatMetadata)) {
                     push(name, 'chat');
                 }
             } catch { /* extension or chat not ready */ }
             // Globally activated world books
-            if (Array.isArray(selected_world_info)) {
-                for (const name of selected_world_info) push(name, 'global');
+            const globalSelection = __ctx.chatWorldInfo.globalSelection;
+            if (Array.isArray(globalSelection)) {
+                for (const name of globalSelection) push(name, 'global');
             }
             return withSource ? entries : entries.map((e) => e.name);
         },
@@ -680,7 +800,7 @@ export function buildContext(container, charId, config) {
          * @returns {string[]}
          */
         getCharacterAuxWorldBooks() {
-            const fileName = getCharaFilename(this_chid);
+            const fileName = getCharaFilename(__ctx.characterId);
             return getCharaAuxWorlds(fileName);
         },
 
@@ -694,7 +814,7 @@ export function buildContext(container, charId, config) {
          */
         getChatWorldBooks() {
             try {
-                return getChatWorldInfoNames(chat_metadata);
+                return getChatWorldInfoNames(__ctx.chatMetadata);
             } catch {
                 return [];
             }
@@ -709,7 +829,7 @@ export function buildContext(container, charId, config) {
          */
         async setChatWorldBooks(names = []) {
             const list = Array.isArray(names) ? names : [names];
-            const written = setChatWorldInfoSelection(list, chat_metadata);
+            const written = setChatWorldInfoSelection(list, __ctx.chatMetadata);
             await saveMetadata();
             return written;
         },
@@ -755,7 +875,7 @@ export function buildContext(container, charId, config) {
         async createChatWorldBook(name) {
             const target = String(name || '').trim();
             if (!target) throw new Error('[CardApp] createChatWorldBook: name required');
-            if (!world_names.includes(target)) {
+            if (!__ctx.getWorldInfoNames().includes(target)) {
                 const ok = await createNewWorldInfo(target, { interactive: false });
                 if (!ok) throw new Error(`[CardApp] Failed to create world book "${target}"`);
             }
@@ -787,7 +907,7 @@ export function buildContext(container, charId, config) {
             if (fields && typeof fields === 'object') {
                 Object.assign(newEntry, fields);
             }
-            await saveWorldInfo(bookName, data, true);
+            await saveWorldInfo(bookName, data, true, { refreshEditor: true });
             return newEntry;
         },
 
@@ -806,7 +926,7 @@ export function buildContext(container, charId, config) {
             Object.assign(entry, patch);
             // Prevent uid from being overwritten
             entry.uid = uid;
-            await saveWorldInfo(bookName, data, true);
+            await saveWorldInfo(bookName, data, true, { refreshEditor: true });
         },
 
         /**
@@ -819,7 +939,7 @@ export function buildContext(container, charId, config) {
             const data = await loadWorldInfo(bookName);
             if (!data) throw new Error(`[CardApp] World book "${bookName}" not found`);
             await deleteWorldInfoEntry(data, uid, { silent: true });
-            await saveWorldInfo(bookName, data, true);
+            await saveWorldInfo(bookName, data, true, { refreshEditor: true });
         },
 
         /**
@@ -855,7 +975,7 @@ export function buildContext(container, charId, config) {
                 }
                 created.push(newEntry);
             }
-            await saveWorldInfo(bookName, data, true);
+            await saveWorldInfo(bookName, data, true, { refreshEditor: true });
             return created;
         },
 
@@ -991,92 +1111,95 @@ export function buildContext(container, charId, config) {
         // ==================== Orchestrator (per-character override) ====================
 
         /**
-         * Get the orchestrator override stored on the active character card.
-         * Returns the raw payload from `character.data.extensions.orchestrator.override`
-         * (or `null` if none). Always character-scoped — this never reads the
-         * global `extension_settings.orchestrator`.
-         *
-         * Shape: `{ mode: 'spec'|'agenda'|'loop', enabled, spec?, agenda?, loop?, presets?, name?, notes?, updatedAt }`.
+         * Get the orchestrator override summary for the active character.
+         * Returns a `{ mode, enabled }` view per active mode (or `null`
+         * when no per-character preset library exists for that mode).
+         * Always character-scoped — never reads the global
+         * `extension_settings.orchestrator`. The full per-mode preset
+         * payload is read separately through the preset-library
+         * accessors.
          *
          * @returns {object|null}
          */
         getOrchestratorOverride() {
             const lukerCtx = getContext();
-            const charData = characters[this_chid];
+            const charData = characters[__ctx.characterId];
             const avatar = String(charData?.avatar || '').trim();
             if (!avatar) return null;
-            return orchGetCharacterOverrideByAvatar(lukerCtx, avatar);
+            const orch = requireExtensionApi('orchestrator');
+            return orch.getCharacterOverrideByAvatar(lukerCtx, avatar);
         },
 
         /**
-         * Replace the orchestrator override on the active character card.
-         * The override is sanitized through `normalizeCharacterOverrideMode`
-         * (which pins `mode` based on which sub-payload is present + freshest
-         * `updatedAt`) and persisted via the existing character-extension
-         * write path. Always character-scoped — global orchestrator settings
-         * are never touched.
+         * Toggle the per-character orchestrator override enabled flag for
+         * the saved execution mode (`overrideEnabled[mode]`). The card's
+         * preset library is preserved either way; only the flag flips.
+         * Always character-scoped.
          *
-         * Pass the full override object you want stored. Mode-specific
-         * sub-payloads (`spec`, `agenda`, `loop`) should already match the
-         * orchestrator's internal schemas; if you're starting from an
-         * existing override, fetch it via {@link getOrchestratorOverride}
-         * and mutate.
+         * The override mode must already have a preset library on the
+         * card (otherwise there is nothing to enable / disable). Use the
+         * orchestrator editor to populate it first.
          *
-         * @param {object} override - The override payload to persist
+         * @param {{enabled:boolean}} options
          * @returns {Promise<boolean>} true on success
          */
-        async setOrchestratorOverride(override) {
-            if (!override || typeof override !== 'object') {
-                throw new Error('[CardApp] setOrchestratorOverride requires an override object');
+        async setOrchestratorOverride(options) {
+            if (!options || typeof options !== 'object' || typeof options.enabled !== 'boolean') {
+                throw new Error('[CardApp] setOrchestratorOverride requires { enabled: boolean }');
             }
             const lukerCtx = getContext();
-            const charData = characters[this_chid];
+            const charData = characters[__ctx.characterId];
             const avatar = String(charData?.avatar || '').trim();
             if (!avatar) throw new Error('[CardApp] No active character');
-            const characterIndex = orchGetCharacterIndexByAvatar(lukerCtx, avatar);
+            const orch = requireExtensionApi('orchestrator');
+            const characterIndex = orch.getCharacterIndexByAvatar(lukerCtx, avatar);
             if (characterIndex < 0) throw new Error('[CardApp] Character not found in context');
-            const previous = orchGetCharacterExtensionDataByAvatar(lukerCtx, avatar);
-            const nextOverride = orchNormalizeCharacterOverrideMode({ ...override });
-            const nextPayload = { ...previous, override: nextOverride };
-            const ok = await persistOrchestratorCharacterExtension(lukerCtx, characterIndex, nextPayload);
+            const savedMode = orch.getCharacterSavedExecutionModeByAvatar
+                ? orch.getCharacterSavedExecutionModeByAvatar(lukerCtx, avatar)
+                : '';
+            if (!savedMode) return false;
+            const setter = ({
+                spec: orch.setCharacterSpecOverrideEnabled,
+                agenda: orch.setCharacterAgendaOverrideEnabled,
+                loop: orch.setCharacterLoopOverrideEnabled,
+                director: orch.setCharacterDirectorOverrideEnabled,
+            })[savedMode];
+            if (typeof setter !== 'function') return false;
+            const ok = await setter(lukerCtx, avatar, options.enabled);
             if (ok) {
-                // The orchestrator dispatcher reads the active mode from
-                // extension_settings.orchestrator.executionMode, NOT from the
-                // override directly. Without realigning that flag, an override
-                // that switches modes (e.g. spec → agenda) is silently ignored
-                // by the runtime. This mirrors what the in-app editor does at
-                // orchestrator/main.js:6684.
-                orchApplyCharacterExecutionModeForAvatar(lukerCtx, extension_settings?.orchestrator, avatar);
+                orch.applyCharacterExecutionModeForAvatar(lukerCtx, extension_settings?.orchestrator, avatar);
             }
             return ok;
         },
 
         /**
-         * Remove the orchestrator override from the active character card,
-         * letting it fall back to global orchestrator settings. Always
-         * character-scoped.
+         * Remove the orchestrator override from the active character card
+         * so it falls back to global orchestrator settings. Wipes every
+         * mode's preset library, active-preset id, enabled flag, and
+         * the saved-mode pin. Always character-scoped.
          * @returns {Promise<boolean>} true on success
          */
         async clearOrchestratorOverride() {
             const lukerCtx = getContext();
-            const charData = characters[this_chid];
+            const charData = characters[__ctx.characterId];
             const avatar = String(charData?.avatar || '').trim();
             if (!avatar) throw new Error('[CardApp] No active character');
-            const characterIndex = orchGetCharacterIndexByAvatar(lukerCtx, avatar);
+            const orch = requireExtensionApi('orchestrator');
+            const characterIndex = orch.getCharacterIndexByAvatar(lukerCtx, avatar);
             if (characterIndex < 0) throw new Error('[CardApp] Character not found in context');
-            const previous = orchGetCharacterExtensionDataByAvatar(lukerCtx, avatar);
+            const previous = orch.getCharacterExtensionDataByAvatar(lukerCtx, avatar);
             const nextPayload = { ...previous };
             delete nextPayload.override;
-            // If the override was the only key on extensions.orchestrator,
-            // pass null so persistOrchestratorCharacterExtension removes the
-            // whole blob server-side instead of leaving an empty {} behind.
+            delete nextPayload.presetLibraries;
+            delete nextPayload.activePresetIds;
+            delete nextPayload.overrideEnabled;
+            // If nothing else is left on the orchestrator blob, pass null
+            // so persistOrchestratorCharacterExtension removes the whole
+            // key server-side instead of leaving an empty {} behind.
             const finalPayload = Object.keys(nextPayload).length === 0 ? null : nextPayload;
-            const ok = await persistOrchestratorCharacterExtension(lukerCtx, characterIndex, finalPayload);
+            const ok = await orch.persistOrchestratorCharacterExtension(lukerCtx, characterIndex, finalPayload);
             if (ok) {
-                // After clearing, also realign the dispatcher mode — without
-                // this the runtime keeps using whatever mode the prior
-                // override pinned, even though the override is gone.
-                orchApplyCharacterExecutionModeForAvatar(lukerCtx, extension_settings?.orchestrator, avatar);
+                orch.applyCharacterExecutionModeForAvatar(lukerCtx, extension_settings?.orchestrator, avatar);
             }
             return ok;
         },
@@ -1101,8 +1224,9 @@ export function buildContext(container, charId, config) {
          */
         getMemoryGraphSchema() {
             const lukerCtx = getContext();
-            const schemaInfo = mgGetSchemaScopeInfo(lukerCtx);
-            const advancedInfo = mgGetAdvancedScopeInfo(lukerCtx);
+            const mg = requireExtensionApi('memory-graph');
+            const schemaInfo = mg.getSchemaScopeInfo(lukerCtx);
+            const advancedInfo = mg.getAdvancedScopeInfo(lukerCtx);
             return {
                 schema: {
                     scope: schemaInfo.scope,
@@ -1129,13 +1253,14 @@ export function buildContext(container, charId, config) {
          */
         async setMemoryGraphSchema(schema) {
             const lukerCtx = getContext();
-            const charData = characters[this_chid];
+            const charData = characters[__ctx.characterId];
             const avatar = String(charData?.avatar || '').trim();
             if (!avatar) throw new Error('[CardApp] No active character');
+            const mg = requireExtensionApi('memory-graph');
             if (schema === null || schema === undefined) {
-                return await mgRemoveCharacterSchemaOverride(lukerCtx, avatar);
+                return await mg.removeCharacterSchemaOverride(lukerCtx, avatar);
             }
-            return await mgPersistCharacterSchemaOverride(lukerCtx, avatar, schema);
+            return await mg.persistCharacterSchemaOverride(lukerCtx, avatar, schema);
         },
 
         /**
@@ -1151,13 +1276,14 @@ export function buildContext(container, charId, config) {
          */
         async setMemoryGraphAdvanced(advanced) {
             const lukerCtx = getContext();
-            const charData = characters[this_chid];
+            const charData = characters[__ctx.characterId];
             const avatar = String(charData?.avatar || '').trim();
             if (!avatar) throw new Error('[CardApp] No active character');
+            const mg = requireExtensionApi('memory-graph');
             if (advanced === null || advanced === undefined) {
-                return await mgRemoveCharacterAdvancedOverride(lukerCtx, avatar);
+                return await mg.removeCharacterAdvancedOverride(lukerCtx, avatar);
             }
-            return await mgPersistCharacterAdvancedOverride(lukerCtx, avatar, advanced);
+            return await mg.persistCharacterAdvancedOverride(lukerCtx, avatar, advanced);
         },
 
         // ==================== Rendering ====================

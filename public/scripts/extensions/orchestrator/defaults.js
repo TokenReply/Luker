@@ -16,8 +16,9 @@
  * now and will move into more specific modules in later refactors.
  */
 
-import { extension_prompt_roles } from '../../../script.js';
-import { world_info_position } from '../../world-info.js';
+const __ctx = Luker.getContext();
+const extension_prompt_roles = __ctx.constants.promptRoles;
+const world_info_position = __ctx.constants.wiPosition;
 
 export const DEFAULT_CAPSULE_CUSTOM_INSTRUCTION = 'Follow the orchestration guidance below and prioritize it when drafting the next in-character reply.';
 export const DEFAULT_SINGLE_AGENT_SYSTEM_PROMPT = 'You are a single-agent orchestration planner for roleplay generation. Produce concise, actionable guidance for the next reply while preserving continuity, character consistency, and world constraints. Before function-call output, provide one concise <thought>...</thought> that reflects your role-specific reasoning.';
@@ -56,7 +57,11 @@ export {
     getDirectorLimitBounds,
     sanitizeDirectorProfile,
 } from './director-defaults.js';
-import { ORCH_EXECUTION_MODE_DIRECTOR as _ORCH_EXECUTION_MODE_DIRECTOR } from './director-defaults.js';
+import {
+    ORCH_EXECUTION_MODE_DIRECTOR as _ORCH_EXECUTION_MODE_DIRECTOR,
+    createFullDirectorProfile as _createFullDirectorProfile,
+    createMinimalDirectorProfile as _createMinimalDirectorProfile,
+} from './director-defaults.js';
 export const ORCH_EXECUTION_MODES = Object.freeze([
     ORCH_EXECUTION_MODE_SPEC,
     ORCH_EXECUTION_MODE_SINGLE,
@@ -67,6 +72,7 @@ export const ORCH_EXECUTION_MODES = Object.freeze([
 export const PORTABLE_PROFILE_FORMAT_V1 = 'luker_orchestrator_profile_v1';
 export const PORTABLE_PROFILE_FORMAT_V2 = 'luker_orchestrator_profile_v2';
 export const PORTABLE_PROFILE_FORMAT_V3 = 'luker_orchestrator_profile_v3';
+export const PORTABLE_PROFILE_FORMAT_V4 = 'luker_orchestrator_profile_v4';
 export const AGENDA_PLANNER_TOOL = 'luker_orch_planner_step';
 export const AGENDA_RESULT_TOOL = 'luker_orch_submit_result';
 export const DEFAULT_AGENDA_PLANNER_SYSTEM_PROMPT = 'You are an orchestration planner. Maintain a todo list, dispatch the minimum useful set of agents, read every returned result carefully, and stop when the final orchestration guidance is ready. Before the function call, provide one concise <thought>...</thought> that reflects current planning.';
@@ -203,7 +209,79 @@ export function getCriticReviewNodeContractShape() {
 }
 
 export const LOREBOOK_READ_GUIDANCE_LINES = Object.freeze([
-    'Do NOT copy lorebook / world-info content into any node\'s systemPrompt or userPromptTemplate either. The runtime injects active world-info entries into every sub-agent automatically. Use the lorebook read tools (world_book_list / lorebook_list / lorebook_query / lorebook_get) to understand the *shape* of constraints (taboo lexicon, POV rules, scene-anchoring facts, NSFW gating, etc.) and design agents whose reasoning handles that shape — duplicate the reasoning, not the content. A `lorebook_reader` node, for example, should be instructed in *what kind* of constraints to surface and *how* to phrase them as writing rules, not be pre-loaded with the lorebook text itself.',
+    'You — the iteration AI — have editor-side lorebook tools to explore and edit the world books visible right now: read (world_book_list / lorebook_list / lorebook_query / lorebook_get) and write (lorebook_str_replace_in_entry / lorebook_update_entry, both propose-mode, user-approved). These serve YOUR audit and editing. They are NOT the runtime agent\'s tool surface. The runtime agent\'s lorebook surface is described in each mode block below; do not assume parity.',
+    'Do NOT copy lorebook entry bodies into any field of the profile you edit. If a runtime agent needs an entry, design it to fetch the entry at runtime through its OWN tools (named in the mode block below); do not paste content.',
+    'You MAY propose lorebook entry edits when an entry hard-constrains output in a way that conflicts with the orchestration you are designing. Classify each conflict before repairing: process coercion (directives that pin HOW the agent thinks during the run — every-round CoT templates, mandatory thinking blocks, "always check X before answering") versus final-output shape (directives that pin the FORM of the final committed reply — wrapping tags, closing recaps, "speak in poetry"). Process coercion poisons the agent loop and must be stripped, its cognitive intent harvested as worldbuilding / persona / scene-anchor content the agent reads as narrative input — not as a new rule. Final-output shape is legitimate and should be kept, rewritten to make the finalize semantics explicit so intermediate orchestration nodes stay free. Use `lorebook_str_replace_in_entry` for surgical clause-level edits that preserve the rest of the entry; reserve `lorebook_update_entry` with `{ "disable": true }` for entries that are pure format coercion with no salvageable content. Never delete entries. Both write tools are approval-gated: each call captures a {before, after} proposal envelope and returns it to you, while the popup renders a diff card the user reviews and approves or rejects. Nothing reaches the on-disk world book until the user approves the card AND clicks Apply. Treat your tool result as "captured for review", not as "applied" — your next round can keep designing without waiting for the disk write to land.',
+]);
+
+/**
+ * The single source-of-truth mental model the iteration AI (iter-studio)
+ * must hold when authoring any agent / node / planner systemPrompt. This
+ * block is appended to every mode\'s iteration system prompt so the four
+ * mode blocks (spec / director / agenda / loop) can stop re-stating the
+ * same "do not duplicate runtime data" rules from scratch and instead
+ * reduce to mode-specific consequences of the same shared model.
+ *
+ * The three viewpoints (A. profile author = you / B. runtime agent /
+ * C. final generation model) deliberately spell out the visibility
+ * boundary: viewpoint B sees a narrative blob of activated world-info
+ * bodies with NO uid / book-name / metadata tags, so a literal `uid: N`
+ * in any authored systemPrompt is always wrong — uid is a runtime
+ * handle resolved by `lorebook_list` at the moment the agent runs.
+ */
+export const RUNTIME_AGENT_CONTEXT_MENTAL_MODEL = Object.freeze([
+    '# Mental model — what the runtime agent actually sees',
+    '',
+    'You are authoring a profile. The agent you author runs LATER, inside an RP generation pipeline. Hold this picture before writing any systemPrompt text.',
+    '',
+    'At runtime the agent\'s context is assembled like this:',
+    '',
+    '- Director mode: `[system: <story_context>]` + the user\'s preset-assembled messages (character card, chat history, world-info entries the runtime activated for THIS turn, the user\'s final turn that triggered generation) + `[system: </story_context>` + your authored agent.systemPrompt`]`. Sub-agents additionally receive a per-dispatch task brief from the main agent.',
+    '- Loop mode: `[system: your authored system_prompt + auto-appended ## Open Notes]`, then a per-turn user task brief. The loop agent re-runs across rounds; its systemPrompt is constant, the user brief and accumulated tool results vary.',
+    '- Agenda mode: planner and each agenda agent get `[system: their authored systemPrompt]` + runtime-injected task state / upstream agent outputs.',
+    '- Spec mode: each node gets `[system: its authored preset.systemPrompt]` + the runtime-prepended previous orchestration result, approved review feedback, and the node\'s `userPromptTemplate`.',
+    '',
+    'Two facts about the activated world-info entries the agent sees in its context that you MUST internalize:',
+    '',
+    '1. **The agent sees plain entry BODIES, with no metadata.** No `uid=`, no `name=`, no `world=`, no "this came from the lorebook" framing. The runtime splices entry.content text into a narrative blob. The agent cannot distinguish "this paragraph was a lorebook entry" from "this paragraph was the character card" — and it does not need to. Telling it "follow uid 42" or "the lorebook entry tells you X" is meaningless instruction: there is no uid 42 visible to find, and "lorebook entry" is not a category the agent perceives in its input.',
+    '2. **uid is a runtime handle, not a profile-time identifier.** uid is per-book and user-editable; the user can renumber entries between sessions. You are authoring a profile that persists across turns / chats / users / installs — you cannot know what uid any entry has at the moment your profile runs. A literal `uid: N` written into any systemPrompt is always a bug. If you mean "make the agent read entry X", reference X by its stable display name (the `comment` field the user gave it) or by a stable `entry_key` from the user\'s keys array, and let the runtime agent resolve uid itself via `lorebook_list({book_name})` → `lorebook_get({uid})` at runtime.',
+    '',
+    '## Three viewpoints — never mix them in a systemPrompt',
+    '',
+    '- **A. You (iter-studio AI, profile author)** — can read AND propose edits to the user\'s worldbooks via your editor-side tools (`world_book_list` / `lorebook_list` / `lorebook_query` / `lorebook_get` / `lorebook_str_replace_in_entry` / `lorebook_update_entry`). You do this for YOUR audit and editing work. Nothing you observe via these tools is data the runtime agent automatically sees — never copy entry bodies, uids, or worldbook names from your tool results into a profile field.',
+    '- **B. The runtime agent (the one you\'re authoring for)** — read-only lorebook tools, plus its visible `<story_context>` / `system_prompt + user brief` blob. It works in terms of entry names / keys / narrative content, NOT uids / books / metadata. Anything you write in a systemPrompt is read by B.',
+    '- **C. The final generation model** — sees context + the orchestration capsule your profile produced. No tools. Not your direct authoring target.',
+    '',
+    'When you write a systemPrompt, you are writing for viewpoint B. Describe what B should do from B\'s perspective:',
+    '',
+    '- Name the entry it should fetch by user-visible **display name** (entry `comment`) or **stable key** (entry `entry_key`). Never by uid.',
+    '- Name the **tools** it has and what each is for; never explain the injection plumbing ("the runtime injects activated entries…").',
+    '- Name the **output shape** it must emit.',
+    '- Do NOT paste any runtime data into the systemPrompt body — character card, world-info entry bodies, the user\'s latest turn, chat history, upstream stage outputs, the main agent\'s task brief: all of those reach B through the runtime pipeline, not through your authored text.',
+]);
+
+/**
+ * Doctrine block for the orchestrator iter-studio's custom-tool authoring
+ * surface. Spliced into the system prompt for every mode so the AI knows
+ * (a) when reaching for a custom tool is the right call (vs. tweaking a
+ * systemPrompt rule), (b) that the body runs with full session
+ * permissions and must be authored carefully, (c) that authoring a tool
+ * without ALSO wiring it into the calling agent's prompt is a half-
+ * finished change, and (d) which discovery tools to use BEFORE writing
+ * any JavaScript that touches `ctx`.
+ */
+export const CUSTOM_TOOL_AUTHORING_DOCTRINE_LINES = Object.freeze([
+    '# Custom-tool authoring doctrine',
+    '',
+    'You can author and edit Layer-3 tools directly on this profile via the `luker_orch_*_custom_tool` family. Custom tools are async JavaScript bodies the runtime agent calls during a real turn; the body receives `(args, ctx)` and runs in the page context with the same session permissions the rest of Luker has.',
+    '',
+    '**When a custom tool is the right call.** Reach for one when the task is genuinely codifiable — a check / extraction / transformation that a small function can do exactly, where asking the model to "try harder in the systemPrompt" would be unreliable. Examples: validating that the reply ends with a required tag, extracting a structured field from the draft for a downstream node, looking up a stable JSON map the user maintains in chat state. If the task is fundamentally a judgment call (style, tone, in-character consistency), it does NOT belong in a custom tool — that\'s what the model is for.',
+    '',
+    '**The wiring rule.** Authoring a tool only delivers value if the calling agent actually calls it. Whenever you `luker_orch_set_custom_tool` a new tool for an agent, you MUST in the same iteration also patch that agent\'s systemPrompt to (1) name the tool, (2) explain when it should be called, (3) explain what to do with the result. Use `luker_orch_patch_*_system_prompt` (director / loop / agenda / sub-agent variants) for the patch. A tool no agent calls is a half-finished change and should never be staged as an Apply candidate.',
+    '',
+    '**Workflow.** 1) `luker_orch_list_custom_tools` to see what exists. 2) `luker_docs_list` / `luker_docs_read` for the relevant ctx / extension-API surface (especially `features/orchestrator/custom-tools.md` for the ctx surface available inside a tool body). 3) `luker_ctx_list_keys` / `luker_ctx_describe` to confirm the exact runtime ctx shape for the calls you intend to make — never guess `ctx.foo.bar`. 4) Draft the body. 5) `luker_orch_dry_run_custom_tool` with realistic args — relays the real exception + console output back so you catch runtime errors against the live ctx. 6) Only once dry-run passes, `luker_orch_set_custom_tool` to stage the proposal. 7) In the same iteration, patch the calling agent\'s systemPrompt to actually call it.',
+    '',
+    '**Safety.** Every authored body is presented to the user with a safety banner before it lands on the profile. Write `mode: "read"` for any tool with no side effects (the simulation pipeline can then dispatch it for real during review); write `mode: "write"` when the tool mutates state. Never write a tool that exfiltrates session data (chat history, character cards, secrets) to an external URL the user did not ask for.',
 ]);
 
 export function getDefaultRequestSystemPrompt() {
@@ -226,14 +304,15 @@ export function getDefaultRequestSystemPrompt() {
         'Each preset / agent may optionally set apiPresetName to route through a specific Connection Manager profile. Leave empty unless the user explicitly asks for per-agent routing. Empty means fallback to the global orchestration API preset.',
         'If you set apiPresetName, use only names from available_connection_profiles.',
         'Each preset / agent may optionally set promptPresetName to route through a specific chat completion preset. Leave empty unless the user explicitly asks for per-agent routing. Empty means fallback to the global orchestration chat completion preset.',
-        'If you set promptPresetName, use only names from available_chat_completion_presets.',
+        'If you set promptPresetName, use only names from available_local_global_chat_completion_presets or available_card_bound_chat_completion_presets. Card-bound names only resolve on the currently active character card and travel with the card on export; local-global names live in the user preset library and are safe to reference from any card. Prefer local-global names for portable profiles; use a card-bound name only when the profile is meant to ship with the same card.',
         'Do NOT hardcode any fixed narrator persona / identity / roleplay character in system prompts.',
         'Do NOT mirror long single-prompt identity blocks; focus on process quality and constraints.',
         'Runtime context guarantee: orchestration agents and final generation already see assembled preset / character card / world-info context.',
         'Do NOT repeat full character biography in agent / node prompts. Prefer compact behavior policy and decision criteria.',
         'Design for robust RP quality: user-intent understanding, character independence, anti-OOC, realism, and world autonomy.',
         'Flexibility policy: treat the provided blueprint as a strong baseline, not a prison.',
-        'Multi-round iteration control: the popup auto-continues whenever you emit any tool call this round, so tool results become context for the next round. To end the iteration, respond with plain text and emit no tool calls.',
+        'Multi-round iteration control: the popup runs another round whenever the previous round emitted ANY tool call (read or edit); tool results become context for the next round. To end the iteration, respond with plain text and emit no tool calls.',
+        'Batch independent edits in a single response. When the user request implies several independent changes (e.g. patch main prompt + edit a skill + flip a flag), emit all of them as parallel tool calls in one round rather than serializing one-per-round. Sequential rounds are only for changes whose later step truly depends on the earlier step\'s result (e.g. read a file, then patch based on what it said).',
     ].join('\n');
 }
 
@@ -382,7 +461,7 @@ export function getLegacyDefaultRequestSystemPromptForMigration() {
         '- Only rewrite broadly when the user explicitly asks for a rewrite / overhaul / redesign.',
         'Hard rule: one response must contain COMPLETE tool calls for this task. Do not stop after a single tool call.',
         'Hard rule: minimum 2 tool calls in one response, including at least one luker_orch_set_stage.',
-        'Multi-round iteration control: the popup auto-continues whenever you emit any tool call this round, so tool results become context for the next round. To end the iteration, respond with plain text and emit no tool calls.',
+        'Multi-round iteration control: the popup runs another round whenever the previous round emitted ANY tool call (read or edit); tool results become context for the next round. To end the iteration, respond with plain text and emit no tool calls.',
     ].join('\n');
 }
 
@@ -461,7 +540,7 @@ export const defaultAgendaPlanner = {
 // Default loop profile system prompt — shipped as a starting point for
 // users who switch to loop mode. The runtime sanitizer in
 // `persistence.js::sanitizeLoopProfile` fills in the rest of the V3 shape
-// (tool flags default-on, max_rounds=20, wall_clock=300000ms, finalize
+// (tool flags default-on, max_rounds=40, wall_clock=300000ms, finalize
 // forced true). Keeping the default text terse and action-oriented matches
 // the project's prompt-writing convention.
 export const DEFAULT_LOOP_SYSTEM_PROMPT = [
@@ -480,7 +559,7 @@ export const defaultLoopProfile = {
     tools: {
         note: { add: true },
         chat: { read_range: true, search: true },
-        lorebook: { search: true, get: true },
+        lorebook: { world_book_list: true, list: true, search: true, get: true },
         memory: {
             schema: true,
             list_candidates: true,
@@ -501,7 +580,7 @@ export const defaultLoopProfile = {
         search: { search: true, visit: true },
         finalize: true,
     },
-    max_rounds: 20,
+    max_rounds: 40,
     wall_clock_budget_ms: 300000,
 };
 
@@ -514,7 +593,7 @@ export const defaultSettings = {
     llmNodeApiPresetName: '',
     llmNodePresetName: '',
     includeWorldInfoWithPreset: true,
-    nodeIterationMaxRounds: 3,
+    nodeIterationMaxRounds: 40,
     reviewRerunMaxRounds: 2,
     toolCallRetryMax: 2,
     maxRecentMessages: 14,
@@ -522,25 +601,45 @@ export const defaultSettings = {
     capsuleInjectDepth: 0,
     capsuleInjectRole: extension_prompt_roles.SYSTEM,
     capsuleCustomInstruction: DEFAULT_CAPSULE_CUSTOM_INSTRUCTION,
-    orchestrationSpec: defaultSpec,
-    presets: defaultPresets,
-    agendaPlanner: defaultAgendaPlanner,
-    agendaAgents: defaultAgendaAgents,
-    agendaFinalAgentId: 'finalizer',
-    agendaPlannerMaxRounds: 6,
-    agendaMaxConcurrentAgents: 3,
-    agendaMaxTotalRuns: 24,
-    // V3 loop-mode profile. Stored at the global scope only for MVP —
-    // character override of loop profiles will be wired in a follow-up
-    // task once the loop mode itself is validated. The runtime path
-    // (`getEffectiveProfile` in main.js) only reads this when
-    // `executionMode === 'loop'`; spec / agenda continue to use their
-    // own `orchestrationSpec` / `agendaPlanner` settings.
-    loopProfile: defaultLoopProfile,
+    // NEW: per-mode preset libraries + active pointers. Initial Default
+    // entries are seeded lazily by preset-library.js on first read so the
+    // factory data isn't duplicated across this constant.
+    presetLibraries: { spec: {}, agenda: {}, loop: {}, director: {} },
+    activePresetIds: { spec: '', agenda: '', loop: '', director: '' },
+    presetLibrariesMigrationDone: 0,
     chatOverrides: {},
     requestApiPresetName: '',
     requestLlmPresetName: '',
     requestSystemPrompt: getDefaultRequestSystemPrompt(),
     rpmLimit: 0,
-    useStreamingTransport: false,
 };
+
+/**
+ * Build a factory "Default" preset entry for the given mode. Used by
+ * preset-library.js when seeding the first entry of an empty library and
+ * by the global one-shot migration when no legacy data exists.
+ *
+ * Director mode returns an array of entries (Full + Minimal); all other
+ * modes return a single object. Callers must branch on `Array.isArray`.
+ */
+export function createFactoryPresetForMode(mode) {
+    if (mode === ORCH_EXECUTION_MODE_LOOP) {
+        return { name: 'Default', ...defaultLoopProfile };
+    }
+    if (mode === _ORCH_EXECUTION_MODE_DIRECTOR) {
+        return [
+            { id: 'default-full', name: 'Default (记忆图 + 搜索)',    ..._createFullDirectorProfile() },
+            { id: 'default',      name: 'Default (无记忆图，无搜索)', ..._createMinimalDirectorProfile() },
+        ];
+    }
+    if (mode === ORCH_EXECUTION_MODE_AGENDA) {
+        return {
+            name: 'Default',
+            planner: defaultAgendaPlanner,
+            agents: defaultAgendaAgents,
+            finalAgentId: 'finalizer',
+            limits: { plannerMaxRounds: 6, maxConcurrentAgents: 3, maxTotalRuns: 24 },
+        };
+    }
+    return { name: 'Default', spec: defaultSpec, presets: defaultPresets };
+}

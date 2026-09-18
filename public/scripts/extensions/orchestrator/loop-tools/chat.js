@@ -12,25 +12,22 @@
  *     blow up token budget; over-wide ranges raise a structured
  *     `ToolError(CHAT_RANGE_TOO_LARGE)` so the agent reads the failure
  *     and retries with a saner window.
- *   - chat_search({ query, limit }) is a case-insensitive substring scan
- *     over `mes` text. Results carry `content_preview` truncated to
- *     PREVIEW_LEN to keep the tool result small. Empty queries are
- *     rejected — without that guard `''.includes('')` matches every
- *     floor and wastes the round.
+ *   - chat_search({ pattern, flags }) is a regex scan over `mes` text.
+ *     Results are emitted in grep -n shape: one matched line per result
+ *     as `floor_{N} [{role}]:{lineno}: {line_content}`. Empty patterns
+ *     raise `ToolError(CHAT_PATTERN_EMPTY)`; invalid regex is returned
+ *     as `{ ok: false, error }` with an escape hint so the agent can
+ *     self-correct on the next round.
  *
  * Both tools are pure functions of `(args, context)` and never write back
  * to the chat array; they exist purely to shape input for the agent.
  */
 
 import { ToolError } from '../loop-runtime.js';
+import { gatherGrepMatches } from '../grep-tool.js';
+import { readPluginFloors } from '../../../lib/plugin-floors.js';
 
-const PREVIEW_LEN = 300;
 const MAX_RANGE = 50;
-
-function preview(text) {
-    const s = String(text || '');
-    return s.length <= PREVIEW_LEN ? s : s.slice(0, PREVIEW_LEN);
-}
 
 /**
  * Resolve a (potentially negative) chat index against `len` chat floors.
@@ -53,6 +50,22 @@ function roleFromMessage(message) {
     return 'assistant';
 }
 
+// All three roles: both tools surface system floors verbatim (grep
+// corpus / read slices), so they must come back from the floor walk.
+const FLOOR_ROLES = ['user', 'assistant', 'system'];
+
+/**
+ * Cooked text by chat index. Falls back to raw `mes` for entries
+ * readPluginFloors skips (non-object slots) so output shape stays
+ * identical to the pre-API walk.
+ */
+function cookedTextByIndex(context) {
+    return new Map(
+        readPluginFloors(context, { roles: FLOOR_ROLES })
+            .map(record => [record.sourceIndex, record.mesCooked]),
+    );
+}
+
 /**
  * Read a contiguous range of chat floors. Negative indices count from the
  * end. Range size is capped at MAX_RANGE; oversize requests raise
@@ -66,8 +79,8 @@ export async function execChatReadRange(args, context) {
     const chat = Array.isArray(context?.chat) ? context.chat : [];
     if (chat.length === 0) return [];
 
-    const start = resolveIndex(args?.start, chat.length);
-    const end = resolveIndex(args?.end, chat.length);
+    let start = resolveIndex(args?.start, chat.length);
+    let end = resolveIndex(args?.end, chat.length);
     if (start < 0 || end < 0) return [];
     if (end < start) {
         throw new ToolError(
@@ -85,48 +98,80 @@ export async function execChatReadRange(args, context) {
         );
     }
 
+    // Auto-align to whole user→assistant pairs. Walking backward at the
+    // start moves to a user message (or chat head). Walking forward at the
+    // end moves past any user/system messages until an assistant message
+    // (or chat tail). LLM consumers passing chat-floor coords sourced from
+    // memory-graph's `floorRange` translation always get well-formed pairs
+    // — and so do consumers that walk mid-pair manually.
+    let alignedStart = start;
+    while (alignedStart > 0 && !chat[alignedStart]?.is_user) {
+        alignedStart -= 1;
+    }
+    let alignedEnd = end;
+    while (alignedEnd < chat.length - 1) {
+        const m = chat[alignedEnd];
+        if (m?.is_user || m?.is_system) {
+            alignedEnd += 1;
+        } else {
+            break;  // assistant — stop here
+        }
+    }
+
+    const alignedSpan = alignedEnd - alignedStart + 1;
+    if (alignedSpan > MAX_RANGE) {
+        throw new ToolError(
+            `chat_read_range: range expanded to whole user→assistant pairs (${alignedStart}..${alignedEnd}, ${alignedSpan} floors) exceeds max ${MAX_RANGE}.`,
+            'CHAT_RANGE_TOO_LARGE',
+            `Reduce the requested range. The slice is auto-aligned outward to pair boundaries; aim for fewer than ${MAX_RANGE} floors after alignment.`,
+        );
+    }
+    start = alignedStart;
+    end = alignedEnd;
+
+    const cookedByIndex = cookedTextByIndex(context);
     const out = [];
     for (let i = start; i <= end; i += 1) {
         const message = chat[i];
         out.push({
             floor: i,
             role: roleFromMessage(message),
-            content: String(message?.mes || ''),
+            content: cookedByIndex.has(i) ? cookedByIndex.get(i) : String(message?.mes ?? ''),
         });
     }
     return out;
 }
 
 /**
- * Substring search across all chat floors. Case-insensitive. Returns up
- * to `limit` (default 10) results in floor-ascending order.
+ * Regex search across all chat floors. Emits grep -n style output with a
+ * "floor_{N} [{role}]" prefix on each match line.
  *
- * @param {{ query: string, limit?: number }} args
+ * @param {{ pattern: string, flags?: string }} args
  * @param {object} context — must expose `context.chat`
- * @returns {Promise<Array<{floor: number, role: string, content_preview: string}>>}
+ * @returns {Promise<{ok: true, output: string} | {ok: false, error: string}>}
  */
 export async function execChatSearch(args, context) {
-    const queryRaw = String(args?.query ?? '');
-    if (!queryRaw.trim()) {
+    const pattern = String(args?.pattern ?? '');
+    if (!pattern) {
         throw new ToolError(
-            'chat_search: query must be non-empty.',
-            'CHAT_QUERY_EMPTY',
-            'Provide a non-empty query string. Use whole words for best results.',
+            'chat_search: pattern must be non-empty.',
+            'CHAT_PATTERN_EMPTY',
+            'Provide a non-empty regex pattern. To match literal text, escape regex metacharacters.',
         );
     }
-    const limit = Math.max(1, Math.min(50, Math.floor(Number(args?.limit) || 10)));
-    const q = queryRaw.toLowerCase();
+    const flags = typeof args?.flags === 'string' && args.flags.length > 0 ? args.flags : 'gm';
     const chat = Array.isArray(context?.chat) ? context.chat : [];
-    const out = [];
-    for (let i = 0; i < chat.length; i += 1) {
-        const text = String(chat[i]?.mes || '');
-        if (!text.toLowerCase().includes(q)) continue;
-        out.push({
-            floor: i,
-            role: roleFromMessage(chat[i]),
-            content_preview: preview(text),
-        });
-        if (out.length >= limit) break;
+    const cookedByIndex = cookedTextByIndex(context);
+
+    function* corpus() {
+        for (let i = 0; i < chat.length; i++) {
+            const msg = chat[i];
+            yield {
+                prefix: `floor_${i} [${roleFromMessage(msg)}]`,
+                content: cookedByIndex.has(i) ? cookedByIndex.get(i) : String(msg?.mes ?? ''),
+            };
+        }
     }
-    return out;
+
+    return gatherGrepMatches(corpus(), pattern, flags);
 }

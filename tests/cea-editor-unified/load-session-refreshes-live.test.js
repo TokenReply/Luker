@@ -5,21 +5,34 @@
 // applied outside the popup (e.g. via a regular SillyTavern field edit)
 // would be silently clobbered when the user pressed Apply on a stale
 // session.
-//
-// Backfills spec §8.1 Gap 5: "loadSession reloads state.live".
 
 import { jest } from '@jest/globals';
 
-jest.unstable_mockModule('../../public/lib.js', async () => {
-    const { default: lodash } = await import('lodash');
-    return { lodash };
-});
+// public/lib.js is handled by the global moduleNameMapper (→ tests/util/lib-stub.js).
+
+// popup.js + popup-utils must be mocked BEFORE we touch lib/edits/index.js,
+// since conflict-ui.js → popup.js → power-user.js → textgen-models.js
+// touches `document` at module-load. Register popup mock first so the
+// dynamic `import('../../public/scripts/lib/edits/index.js')` below
+// (used to forward the real applyEdits into the iteration-library mock)
+// doesn't pull the SillyTavern DOM shell.
+jest.unstable_mockModule('../../public/scripts/popup.js', () => ({
+    Popup: class { constructor() {} show() { return Promise.resolve('ok'); } completeAffirmative() {} dlg = { close: () => {} }; },
+    POPUP_TYPE: { DISPLAY: 'display' },
+    POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 2, CANCELLED: 0 },
+}));
+
+// Forward the REAL edits engine through the iteration-library umbrella so
+// the studio's applyEdits/inverseEdit calls do real work. Other surfaces
+// stay stubbed (they need DOM and are out of scope for this test).
+const realEdits = await import('../../public/scripts/lib/edits/index.js');
 
 jest.unstable_mockModule('../../public/scripts/iteration-library/index.js', () => ({
-    applyEdits: (edits, live) => ({ newLive: live, clean: edits, conflicts: [], alreadyDone: [] }),
-    inverseEdit: (edit) => edit,
-    registerOp: () => {},
-    BUILT_IN_OPS: {},
+    proposalBus: {},
+    applyEdits: realEdits.applyEdits,
+    inverseEdit: realEdits.inverseEdit,
+    registerOp: realEdits.registerOp,
+    BUILT_IN_OPS: realEdits.BUILT_IN_OPS,
     showConflictResolution: async () => ({}),
     render: {
         ensureMarkdownDeps: jest.fn().mockResolvedValue(true),
@@ -37,6 +50,7 @@ jest.unstable_mockModule('../../public/scripts/iteration-library/index.js', () =
         ensureUiStylesheetInjected: () => {},
     },
     bindIterWorkspaceResizer: () => () => {},
+    createRenderScheduler: () => ({ schedule: () => {} }),
 }));
 
 jest.unstable_mockModule('../../public/scripts/extensions/character-editor-assistant/main.js', () => ({
@@ -47,11 +61,6 @@ jest.unstable_mockModule('../../public/scripts/extensions/character-editor-assis
     buildUnifiedCharacterEditorLiveSnapshot: async () => ({ character: {}, lorebooks: {} }),
     readLegacyCeaEditorSessions: async () => [],
     readLegacyCharIterPopupSessions: async () => [],
-}));
-
-jest.unstable_mockModule('../../public/scripts/popup.js', () => ({
-    Popup: class { constructor() {} show() { return Promise.resolve('ok'); } completeAffirmative() {} dlg = { close: () => {} }; },
-    POPUP_TYPE: { DISPLAY: 'display' },
 }));
 
 let _internalLoadSessionIntoState;
@@ -65,7 +74,7 @@ describe('unified CEA editor loadSession refreshes state.live', () => {
         expect(typeof _internalLoadSessionIntoState).toBe('function');
     });
 
-    test('replaces state.session + state.pendingEdits with the loaded bucket', async () => {
+    test('replaces state.session and clears state.pendingEdits (bus owns pending data via hydrateBus)', async () => {
         const sessionB = {
             id: 'B',
             avatar: 'alice.png',
@@ -76,6 +85,7 @@ describe('unified CEA editor loadSession refreshes state.live', () => {
         };
         const sessionStore = { load: jest.fn().mockResolvedValue(sessionB) };
         const buildLiveSnapshot = jest.fn().mockResolvedValue({ character: { name: 'live' }, lorebooks: {} });
+        const hydrateBus = jest.fn();
         const state = {
             session: { id: 'A', avatar: 'alice.png', messages: [], pendingEdits: [], surfaceState: {} },
             pendingEdits: [],
@@ -87,6 +97,7 @@ describe('unified CEA editor loadSession refreshes state.live', () => {
         const ok = await _internalLoadSessionIntoState(state, 'B', {
             sessionStore,
             buildLiveSnapshot,
+            hydrateBus,
             context: { _kind: 'ctx' },
             avatar: 'alice.png',
         });
@@ -94,8 +105,8 @@ describe('unified CEA editor loadSession refreshes state.live', () => {
         expect(ok).toBe(true);
         expect(sessionStore.load).toHaveBeenCalledWith('B');
         expect(state.session).toBe(sessionB);
-        expect(state.pendingEdits).toHaveLength(1);
-        expect(state.pendingEdits[0].path).toBe('card.name');
+        expect(state.pendingEdits).toEqual([]);
+        expect(hydrateBus).toHaveBeenCalledWith(sessionB);
     });
 
     test('refreshes state.live by calling buildUnifiedCharacterEditorLiveSnapshot, not by re-using session.live', async () => {

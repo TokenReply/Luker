@@ -6,8 +6,8 @@
  *
  * Each FloorState instance owns one chat-state namespace and its private
  * commit log. The instance layer (floor-state.js) wires these helpers to
- * the runtime: chat array, eventSource, getChatState/patchChatState/
- * updateChatState.
+ * the runtime: chat array, eventSource, getChatState/updateChatState/
+ * deleteChatState.
  *
  * Concepts:
  *  - floor: chat array index (0-based) where the commit was created.
@@ -222,4 +222,10 @@ export function resolveCommitTarget(chat, override) {
         swipeId = Number.isInteger(raw) && raw >= 0 ? raw : 0;
     }
     return { floor, swipeId };
+}
+
+const TRANSIENT_REASONS = new Set(['CONFLICT', 'HTTP_ERROR', 'TRANSPORT_ERROR']);
+
+export function isTransientReason(reason) {
+    return typeof reason === 'string' && TRANSIENT_REASONS.has(reason);
 }

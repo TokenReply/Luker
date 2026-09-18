@@ -88,23 +88,24 @@ loop.finalize -> out
 關鍵欄位：
 
 - **Loop 系統提示詞**:Agent 的角色與任務說明。要明確告訴它「何時該呼叫 `finalize`」——多數翻車都來自 agent 不知道何時收尾。
-- **Loop 最大輪次**（預設 20，上限 50）：一輪 = 一次 LLM 請求 + 處理它返回的 tool call。
+- **Loop 最大輪次**（預設 20）：一輪 = 一次 LLM 請求 + 處理它返回的 tool call。
 - **Loop 牆鐘預算**（預設 300 秒）：整個 loop 的牆鐘上限，無論已跑多少輪，到點 break。
 - **工具開關**：勾掉的命名空間不會出現在 agent 的工具 schema 裡。`finalize` 強制啟用、不可關閉。
 - **Loop API 預設 / Loop 提示詞預設**：留空 = 用全域編排預設。和 spec / agenda 的預設路由一致，能讓 loop 單獨走更便宜的模型。
 
 ## 內建工具
 
-工具走 OpenAI function-calling 協議，結果以 `role: tool` 訊息形式回到 Agent 的下一輪上下文。共 23 個可選工具 + 1 個強制 `finalize`:
+工具走 OpenAI function-calling 協議，結果以 `role: tool` 訊息形式回到 Agent 的下一輪上下文。共 24 個可選工具 + 1 個強制 `finalize`:
 
 | 工具 | 作用 | 簡單範例（RP 場景） |
 |---|---|---|
 | `note_open(text)` | 開啟一條**劇情作者線索**（伏筆、承諾、章節大綱）。便箋會在之後每次 loop 啟動時出現在 agent 的 "## Open Notes" 區塊，直到被關閉。單條上限 16KB。 | agent 發現自己剛埋了一個設定，呼叫 `note_open('林晚:外祖母在洛陽——下次見面兌現')`；之後幾輪 loop 都能看到這條線索。 |
 | `note_close(id, reason?)` | 按 id 關閉一條已開啟的便箋（已兌現、不再需要等）。便箋從 "## Open Notes" 區塊中消失，但仍歸檔保留。 | 章節節拍落地後，`note_close('o_a3f2', '林晚見到外祖母,floor 73')`。 |
 | `chat_read_range(start, end)` | 讀 chat 樓層範圍。負數從末尾倒數，單次最多 50 樓。 | `chat_read_range(-10, -1)` 讀最近 10 樓複習上下文。 |
-| `chat_search(query, limit)` | 全聊天 substring 搜尋（大小寫不敏感），返回樓層 + 內容預覽。 | `chat_search('青冥劍')` 找出之前所有提到「青冥劍」的樓層。 |
-| `lorebook_search(query, limit)` | 在所有啟用的世界書裡 substring 搜尋條目。**預設排除本回合已啟用的條目**（那些已經被注入主上下文，再返回會浪費 token）。返回 `entries` + `excluded_active_count`。 | `lorebook_search('落雁城')` 翻出未啟用的「落雁城」相關設定。 |
+| `chat_search(pattern, flags?)` | 對所有樓層做正規表達式搜尋。回傳 grep `-n` 風格的命中行，每行一條結果：`floor_N [role]:lineno: line`。`flags` 預設 `gm`，`g` 缺省時會自動補上。配合 `chat_read_range` 拉回完整樓層內容。 | `chat_search({ pattern: '宴會\|慶典', flags: 'gm' })` 翻出所有提到「宴會」或「慶典」的樓層。 |
+| `lorebook_search(pattern, flags?, book?)` | 在所有啟用的世界書條目裡做正規表達式搜尋。回傳 grep `-n` 風格的命中行：`[book] entry_name:lineno: line`。**預設排除本回合已啟用的條目**——那些已經被注入主上下文，再返回會浪費 token。傳入 `book` 可按世界書名收窄到單本。 | `lorebook_search({ pattern: '李府', book: 'main' })` 在 `main` 世界書裡找出所有提到「李府」的設定行。 |
 | `lorebook_get(entry_key)` | 按 key 拉取條目全文。**不去重**——允許 agent 精確引用某條已啟用條目以保持術語一致。 | `lorebook_get('落雁城-主城')` 把這一條全文調出來引用。 |
+| `lorebook_force_activate(book_name, uids)` | **寫工具，預設關閉。** 把一條或多條本回合未啟用的世界書條目強行塞進主模型的 `<world_info>` 通道；主模型分不出強行注入和自然啟用的差別。**繞過世界書 token 預算**——塞太多會悄悄擠掉聊天歷史，只塞這一輪真正需要的。也不會觸發遞迴 key 掃描。適合讓 agent 按場景動態決定主模型這一輪看到哪些設定（例如「聊到這個 NPC 時把對應人物檔案拉出來」）。Loop / Spec / Agenda 都能用；Director 用不了（時序——Director 主代理跑的時候 WI 已經焊死在 prompt 裡）。 | 聊到議會時 `lorebook_force_activate({ book_name: 'main', uids: [42, 87] })` 把長老會檔案 + 貿易路線註釋頂上去。 |
 | `memory_list_candidates(seq_window?, types?, exclude_recent_messages?)` | 列舉可見的記憶圖候選池——與記憶圖自身召回 LLM 看到的同一組。回傳 `{ candidates: [{ id, type, level, title, seqTo, semanticDepth }] }`，按時間倒序。**召回流水線的第一步**。 | `memory_list_candidates({ types: ['event'] })` 回傳召回 LLM 會考慮的最近事件節點。 |
 | `memory_keyword_search(query, types?, k?)` | 按 token 比對 title + 欄位值，無需 profile。回傳 `{ results: [{ id, type, title, seqTo, score, scoreMode: 'keyword' }] }`，按 score 降序。按關鍵字或短語查時用。 | `memory_keyword_search({ query: 'family secret', k: 8 })` |
 | `memory_vector_search(query, types?, k?)` | 按設定的 embedding profile 做語義相似度搜尋。未設定 embedding profile 時直接拋 `NO_EMBEDDING_PROFILE`，不靜默 fallback；需要時手動回落到 `memory_keyword_search`。 | `memory_vector_search({ query: 'the moment she chose forgiveness', k: 5 })` |
@@ -120,65 +121,36 @@ loop.finalize -> out
 | `memory_edge_summary(node_id, edge_types?, limit?)` | 只回傳邊摘要 `{ degree, relations, sample_neighbors }`。只想判斷「這是不是個 hub」而不要整個 brief 時用。 | `memory_edge_summary({ node_id: 'evt_42' })` 只取拓撲訊號。 |
 | `memory_expand_seeds(seed_ids, hops?, edge_types?, include_children?)` | 從種子 id 沿子節點 + 投影邊做 BFS 擴展。當某節點主題相關但具體細節大機率在子節點或相關 rollup 時用。 | `memory_expand_seeds({ seed_ids: ['evt_42'], hops: 1, include_children: true })` 浮現 `evt_42` 的子節點。 |
 | `memory_schema()` | 一輪一次：有哪些節點型別，哪些欄位是 key vs detail，哪些型別走 hierarchical compression。讓你能正確解讀其他 memory_* 工具的回傳。 | 召回開始前 `memory_schema()` 一次，瞭解可用的型別集。 |
-| `search_search(query)` | **聯網搜尋**，轉發給 [Search Tools](/zh-TW/features/search-tools) 外掛（DuckDuckGo / SearXNG / Brave）。預設開啟，但需要 search-tools 擴展已載入並設定好 provider——否則 Agent 會收到 `SEARCH_UNAVAILABLE` / `SEARCH_DISABLED` 並自行改用其他工具。 | `search_search('某某新聞最新進展')` 返回 provider 形態的結果（通常是 `{title, url, snippet}` 列表）。 |
+| `search_search(query)` | **聯網搜尋**，轉發給 [Search Tools](/zh-TW/features/search-tools) 外掛（DuckDuckGo / SearXNG / Brave）。需要 search-tools 擴展已載入並設定好 provider；否則 Agent 會收到 `SEARCH_UNAVAILABLE` 並自行改用其他工具。 | `search_search('某某新聞最新進展')` 返回 provider 形態的結果（通常是 `{title, url, snippet}` 列表）。 |
 | `search_visit(url)` | 抓取 `search_search` 命中的某個頁面，返回可讀正文。 | 拿到搜尋結果後，`search_visit('https://example.com/article')` 把整篇正文拉回來。 |
 | `finalize(capsule_text)` | **終止訊號**（強制啟用）。`capsule_text` 直接注入主模型 prompt。 | `finalize('林晚此刻心情焦慮:剛得知外祖母身世,可能在下一句對白中引出洛陽話題。')` |
 
 工具呼叫結束後，結果以淺黃色 `工具結果` 塊掛在對話流裡，agent 下一段 `助手` 塊的思考就能直接基於它繼續推進。這種「調工具 → 看結果 → 繼續 → 適時 finalize」的節奏正是 loop 與 spec / agenda 拉開差距的地方：整段上下文留在 messages 裡，沒有 stage 之間的斷流。
 
-![Loop 對話流：工具結果回到 agent 下一輪思考](/images/orchestrator/real-loop-conversation-tool.png)
+若你的 agent 需要內建之外的能力，參見[自訂工具](./custom-tools.md)。
 
 ## 失控保護（5 層，按觸發優先級）
 
 1. **abort signal**：使用者點「停止」 / 上層取消 → 立即中止；trace 記 `cancelled`，**不**注入半成品 capsule。
 2. **wall_clock_budget_ms**：到點立即 break。
-3. **max_rounds**：硬輪次上限（預設 20，最多 50）。
+3. **max_rounds**：輪次上限（預設 40）。
 4. **Agent 不呼叫工具**：連續 3 輪沒呼叫任何工具 → 提前 break（防止 agent「光說話不動手」耗光預算）。任意一輪呼叫到工具，streak 歸零。
 
 觸發任一兜底時，loop 會把最後一次 agent 的自然文字作為 capsule 兜底，保證至少有產出送給主模型。
 
-## Trace 面板
+## 看一次 loop 跑
 
-主回覆出來後在編排器面板點 **查看運行態軌跡** 就能開啟 loop run 的 trace 彈窗。它把整次 loop 拆成幾塊呈現——頂部元資訊、Agent 對話、流程事件時間線、原始資料——下面按面板順序逐塊看。
+[運行面板](/zh-TW/features/orchestrator/#step-4) 會即時顯示每次 loop 運行。Agent 每一輪推理是一張卡片，展開就能看 agent 當時怎麼想、調了哪些工具。Loop 模式可以重點關注：
 
-### 面板概覽
+- **每輪思考 + 工具呼叫** —— 該輪 agent 的思考，跟著是它派發的工具。工具參數就地展開，不用看 raw JSON。
+- **工具結果反哺下一輪** —— 每個工具的回傳也在這張卡片裡。對照 system prompt 找 agent 跑岔的位置。
+- **`finalize`** —— agent 呼叫 `finalize` 工具時 loop 結束。它的 `capsule_text` 參數就是注入主模型的那段文字。
+- **兜底** —— 任一兜底觸發（`max_rounds` / 牆鐘逾時 / 連續不呼叫工具）時，面板會直接顯示具體原因，loop 會用 agent 上一次的自然文字作為 capsule 兜底。
 
-最上面一行是狀態摘要：狀態（已完成 / 取消 / 預算耗盡）、模式（`loop`）、生成類型（`normal` / `continue` / `regenerate` / `swipe` / `impersonate`）、目標樓、節點執行次數、REVIEW 重跑次數、更新時間。
-
-![Loop trace 面板頂部元資訊](/images/orchestrator/real-loop-meta.png)
-
-### Agent 對話
-
-「Agent 對話」一欄按訊息順序鋪出整輪 loop 的 messages 陣列——`系統` 塊是 system prompt，`助手` 塊是 agent 那一輪的思考與工具呼叫（參數直接展開，不用看 raw json），後接 `工具結果` 塊。整次 loop 的所有上下文都在這裡看，對照 prompt 找 agent 跑岔的根因。
-
-![Agent 對話：system 提示詞 + 第一輪思考 + chat_read_range 工具呼叫](/images/orchestrator/real-loop-conversation-system.png)
-
-下一輪裡 agent 拿到上一次工具的返回，補一段思考，調 `finalize`。`finalize` 也走 tool_call 通道，`capsule_text` 直接展開成結構化文本——就是會注入主模型的那段。
-
-![Agent 對話：finalize 呼叫與 capsule_text 全文](/images/orchestrator/real-loop-conversation-assistant.png)
-
-### 流程事件
-
-「流程事件」一欄按時間序號排出每個 trace event，帶 ISO 時間戳。run 起止、每輪 llm_request / llm_response、每次 tool_call / tool_result / tool_error 都各佔一行；觸發兜底時會有 `budget_exhausted` 行，帶具體 reason。
-
-![Loop 流程事件：run_started → llm_request/response → tool_call/result → Run completed](/images/orchestrator/real-loop-events.png)
-
-事件類型速查：
-
-- `run_started` / `run_finished`:run 開始 / 結束（含狀態：`completed` / `budget_exhausted` / `cancelled`）
-- `llm_request` / `llm_response`：每輪的請求 / 回應（含 `message_count`、`tool_call_count`）
-- `tool_call` / `tool_result` / `tool_error`：每次工具呼叫的輸入和結果（`finalize` 也走這條；空 `capsule_text` 報 `code: FINALIZE_EMPTY`）
-- `agent_no_tool_call`:agent 這一輪沒呼叫工具（含連續計數）
-- `budget_exhausted`：觸發兜底時的具體 reason(`max_rounds` / `wall_clock` / `no_tool_call_streak`)
-
-### 原始軌跡 / 匯出
-
-面板最底下「最新注入文本」是 capsule 終態；接著的「原始運行態軌跡」是整次 run 的 JSON 形態——`runId`、`chatKey`、`generationType`、`capsuleText` 等頂層欄位都在這裡。報 bug 時點「匯出本次 run」會下載這份 JSON 的 jsonl 形式，直接附給開發者。
-
-![Loop 原始軌跡 JSON 與最新注入文本](/images/orchestrator/real-loop-rawtrace.png)
+面板頂部的**匯出**按鈕把整次 run 下載為 JSON（便於回報問題）。
 
 ::: warning persistTrace 是實驗性開關
-設定裡的 `persistTrace` 可以讓所有 run 自動落盤到擴展資料目錄。**目前是實驗性的**——沒有跨平台穩定的寫盤 helper，開關預設關。日常用按需匯出就夠；只有需要持續追蹤某個 chat 的 loop 行為時才打開。
+設定裡的 `persistTrace` 可以讓所有 run 自動落盤到擴展資料目錄。**目前是實驗性的**——沒有跨平台穩定的寫盤 helper，開關預設關。日常用運行面板的按需匯出就夠；只有需要持續追蹤某個 chat 的 loop 行為時才打開。
 :::
 
 ## AI 迭代工作台用法
@@ -214,7 +186,7 @@ Loop popup 當前沒有 **匯出 Profile** / **匯入 Profile** 按鈕，跨電�
 
 | 設定 | 說明 |
 |---|---|
-| `max_rounds` | loop 最多跑多少輪（預設 20，上限 50） |
+| `max_rounds` | loop 最多跑多少輪（預設 40） |
 | `wall_clock_budget_ms` | 整個 loop 的牆鐘預算（預設 300000 ms / 5 分鐘） |
 | `system_prompt` | loop agent 的 system 指令 |
 | `tools.<namespace>.<verb>` | 每個工具的啟用開關（`finalize` 強制 true） |
@@ -240,8 +212,8 @@ A：不會——便箋保存在當前 chat 的持久化狀態裡。floor-state �
 **Q：連續 3 輪不呼叫工具被打斷了怎麼辦？**
 A：檢查 system prompt 是否給了 agent 明確的「產出格式」。多數情況是 agent 在「思考」但不知道何時該 finalize；在 prompt 裡加一條「當你掌握的資訊足以寫出 capsule 時，立即呼叫 finalize」通常能解決。
 
-**Q：勾選了 `search_search`，Agent 卻收到 `SEARCH_UNAVAILABLE` / `SEARCH_DISABLED`?**
-A:web 工具是把請求轉發給 [Search Tools](/zh-TW/features/search-tools) 外掛的。`SEARCH_UNAVAILABLE` 表示外掛沒載入；`SEARCH_DISABLED` 表示外掛載入了但被關掉了。打開 search-tools 設定面板，選好 provider（DuckDuckGo / SearXNG / Brave）、把總開關打開，再重試即可。
+**Q：勾選了 `search_search`，Agent 卻收到 `SEARCH_UNAVAILABLE`?**
+A：web 工具是把請求轉發給 [Search Tools](/zh-TW/features/search-tools) 外掛的，而該外掛未載入。裝好並啟用 search-tools 擴展、設定好 provider（DuckDuckGo / SearXNG / Brave）後重試即可。
 
 ## 效能 trade-off
 
@@ -265,3 +237,9 @@ Loop 模式與 spec / agenda 在效能上有結構性差異：
 - [Function Call Runtime](/zh-TW/improvements/function-call-runtime) — loop 工具呼叫走的運行時
 - [記憶圖](/zh-TW/features/memory-graph) — `memory.*` 工具背後的資料源
 - [Notes](/zh-TW/features/orchestrator/notes) — open/close 便箋模型的面板使用與概念詳解
+- [自訂工具](./custom-tools.md) — 自己註冊工具或把 SillyTavern function tool 橋接進 loop
+
+## 預設
+
+本模式的設定可以儲存為命名預設，並在編輯面板中切換。完整工作流程請見
+[編排預設](./presets.md)。

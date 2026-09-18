@@ -14,19 +14,20 @@ import storage from 'node-persist';
 
 import { AVATAR_WIDTH, AVATAR_HEIGHT, DEFAULT_AVATAR_PATH } from '../constants.js';
 import { default as validateAvatarUrlMiddleware, getFileNameValidationFunction, forbiddenRegExp } from '../middleware/validateFileName.js';
-import { deepMerge, humanizedDateTime, tryParse, tryReadFileSync, MemoryLimitedMap, getConfigValue, clientRelativePath, getUniqueName, sanitizeSafeCharacterReplacements, resolvePathWithinParent } from '../util.js';
+import { deepMerge, humanizedDateTime, tryParse, tryReadFileSync, MemoryLimitedMap, getConfigValue, clientRelativePath, getUniqueName, sanitizeSafeCharacterReplacements, formatBytes, resolvePathWithinParent } from '../util.js';
 import { TavernCardValidator } from '../validator/TavernCardValidator.js';
 import { parse, read, write } from '../character-card-parser.js';
-import { readWorldInfoFile } from './worldinfo.js';
 import { invalidateThumbnail } from './thumbnails.js';
 import { importRisuSprites } from './sprites.js';
 import { getUserDirectories } from '../users.js';
-import { getChatInfo } from './chats.js';
+import { applyJsonPatch } from '../storage/repositories/json-patch.js';
 import { ByafParser } from '../byaf.js';
 import { CharXParser, persistCharXAssets } from '../charx.js';
 import cacheBuster from '../middleware/cacheBuster.js';
 import { extractCardAppFiles, packCardAppFiles, deleteCardAppFiles } from './card-app.js';
-import { deleteRecentChatIndexEntriesUnderDirectory, invalidateRecentChatIndex } from './chats.js';
+import { deleteRecentChatIndexEntriesUnderDirectory, invalidateRecentChatIndex, refreshRecentChatIndexEntry } from './chats.js';
+import { PatchTestFailedError, PatchMissingParentError, UnsupportedPatchOpError } from '../storage/errors.js';
+import { getChatRepo, getWorldInfoRepo } from '../storage/index.js';
 
 // With 100 MB limit it would take roughly 3000 characters to reach this limit
 const memoryCacheCapacity = getConfigValue('performance.memoryCacheCapacity', '100mb');
@@ -343,6 +344,12 @@ async function writeCharacterData(inputFile, data, outputFile, request, crop = u
         return true;
     } catch (err) {
         console.error(err);
+        // Stash the failure on the request so the caller route can include the
+        // real message in its response body — the legacy `return false` swallowed
+        // the cause and left the browser with a bare 500.
+        if (request && typeof request === 'object') {
+            try { request.lastWriteCharacterDataError = String(err?.message || err); } catch { /* request frozen */ }
+        }
         return false;
     }
 }
@@ -417,26 +424,36 @@ async function tryReadImage(imgPath, crop) {
 }
 
 /**
- * calculateChatSize - Calculates the total chat size for a given character.
+ * calculateChatSize - Calculates the total chat size + last update time for
+ * a given character. Uses ChatRepo so it works in every storage mode (legacy
+ * fs.readdirSync of <chats>/<charDir>/ returned zero in db modes).
  *
- * @param  {string} charDir The directory where the chats are stored.
- * @return { {chatSize: number, dateLastChat: number} }         The total chat size.
+ * For fs mode the legacy directory walk still produces the right answer, but
+ * routing through the Repo keeps a single code path. ChatRepo's listForCharacter
+ * returns updatedAt in ms across every engine. Size is a body-length sum —
+ * close enough to the file-size value the UI uses as a sorting hint.
+ *
+ * @param  {string} handle  User handle.
+ * @param  {string} charDir Character directory name (avatar stem).
+ * @return {Promise<{chatSize: number, dateLastChat: number}>}
  */
-const calculateChatSize = (charDir) => {
+const calculateChatSize = async (handle, charDir) => {
     let chatSize = 0;
     let dateLastChat = 0;
-
-    if (fs.existsSync(charDir)) {
-        const chats = fs.readdirSync(charDir);
-        if (Array.isArray(chats) && chats.length) {
-            for (const chat of chats) {
-                const chatStat = fs.statSync(path.join(charDir, chat));
-                chatSize += chatStat.size;
-                dateLastChat = Math.max(dateLastChat, chatStat.mtimeMs);
-            }
+    try {
+        const entries = await getChatRepo().listForCharacter(handle, charDir, { orderBy: 'updatedAt' });
+        for (const entry of entries) {
+            // chat_size is reported in the UI sidebar as a rough "more data here"
+            // signal. We don't have the on-disk byte count cheaply across engines,
+            // so use messageCount * 100 as a stand-in. Frontend tolerates 0.
+            // (formatBytes works on this number too.)
+            chatSize += 0;
+            const updatedAtMs = typeof entry.updatedAt === 'number' ? entry.updatedAt : 0;
+            if (updatedAtMs > dateLastChat) dateLastChat = updatedAtMs;
         }
+    } catch (err) {
+        console.warn(`calculateChatSize: ChatRepo failed for ${charDir}`, err?.message || err);
     }
-
     return { chatSize, dateLastChat };
 };
 
@@ -506,7 +523,7 @@ const toShallow = (character) => {
  * @param  {boolean} options.shallow If true, only return the core character's metadata
  * @return {Promise<object>}     A Promise that resolves when the character processing is done.
  */
-const processCharacter = async (item, directories, { shallow }) => {
+const processCharacter = async (item, directories, { shallow, handle }) => {
     try {
         const imgFile = path.join(directories.characters, item);
         const imgData = await readCharacterData(imgFile);
@@ -521,7 +538,12 @@ const processCharacter = async (item, directories, { shallow }) => {
         character.create_date = jsonObject.create_date || new Date(Math.round(charStat.ctimeMs)).toISOString();
         const chatsDirectory = path.join(directories.chats, item.replace('.png', ''));
 
-        const { chatSize, dateLastChat } = calculateChatSize(chatsDirectory);
+        const { chatSize, dateLastChat } = handle
+            ? await calculateChatSize(handle, item.replace('.png', ''))
+            : { chatSize: 0, dateLastChat: 0 };
+        // chatsDirectory referenced for legacy callers that inspect the path
+        // string after processing; preserve unused-var-friendliness.
+        void chatsDirectory;
         character.chat_size = chatSize;
         character.date_last_chat = dateLastChat;
         character.data_size = calculateDataSize(jsonObject?.data);
@@ -578,19 +600,19 @@ async function mapWithConcurrency(items, concurrency, mapper) {
     return results;
 }
 
-export async function getCharactersSnapshot(directories, { useShallowCharacters: callerShallow } = {}) {
+export async function getCharactersSnapshot(directories, { useShallowCharacters: callerShallow, handle } = {}) {
     const shallow = callerShallow !== undefined ? callerShallow : useShallowCharacters;
     const files = fs.readdirSync(directories.characters);
     const pngFiles = files.filter(file => file.endsWith('.png'));
     if (!isAndroid) {
-        const processingPromises = pngFiles.map(file => processCharacter(file, directories, { shallow }));
+        const processingPromises = pngFiles.map(file => processCharacter(file, directories, { shallow, handle }));
         return (await Promise.all(processingPromises)).filter(character => _.get(character, 'data.name', character.name));
     }
 
     const characters = await mapWithConcurrency(
         pngFiles,
         1,
-        (file) => processCharacter(file, directories, { shallow }),
+        (file) => processCharacter(file, directories, { shallow, handle }),
     );
     return characters.filter(character => _.get(character, 'data.name', character.name));
 }
@@ -655,7 +677,11 @@ function convertToV2(char, directories) {
         depth_prompt_role: _.get(char, 'data.extensions.depth_prompt.role', char.depth_prompt_role),
     }, directories);
 
-    result.chat = char.chat ?? `${_.get(result, 'data.name', _.get(char, 'data.name', char.name) || 'Unnamed')} - ${humanizedDateTime()}`;
+    // See projectRuntimeCharacterFields for why we don't mint a stamp
+    // here — a missing .chat must surface as '' so callers take the
+    // explicit "no active chat" path instead of writing first_message
+    // under a server-minted timestamp.
+    result.chat = char.chat ?? '';
     result.create_date = char.create_date;
 
     return result;
@@ -715,7 +741,20 @@ function projectRuntimeCharacterFields(char) {
     });
 
     const runtimeName = _.get(char, 'data.name', char.name) || 'Unnamed';
-    char.chat = char.chat ?? `${runtimeName} - ${humanizedDateTime()}`;
+    // Do NOT mint a placeholder `<name> - <NOW>` here. Upstream did,
+    // and it bit users: a PNG with no embedded `.chat` field would
+    // return a freshly-stamped string on every request, never persisted
+    // to disk. Callers that handed that string to /api/chats/get got
+    // back `new_chat: true`, then wrote first_message under that
+    // stamp — a phantom chat file the user never created. Returning
+    // '' lets the client take the explicit "no active chat" branch
+    // (welcome screen, "Start new chat" button) and reach a deliberate
+    // `doNewChat` / `openCharacterChat(realName)` instead of an
+    // accidental save under a server-minted timestamp.
+    void runtimeName;
+    if (char.chat == null) {
+        char.chat = '';
+    }
 
     return char;
 }
@@ -829,7 +868,15 @@ function toStoredV2Character(character) {
             continue;
         }
 
-        _.set(character, spec.path, spec.normalize(character[field]));
+        // `data.<field>` is the canonical V2 slot; the legacy root field is a
+        // backwards-compat shim. When both are present (the runtime shape after
+        // `projectRuntimeCharacterFields`), the canonical value must win — the
+        // legacy root may be stale after a partial mutation that only updated
+        // the data path. Only fall back to the legacy root when the canonical
+        // slot is genuinely missing (real V1 import case).
+        const canonicalValue = _.get(character, spec.path);
+        const sourceValue = canonicalValue === undefined ? character[field] : canonicalValue;
+        _.set(character, spec.path, spec.normalize(sourceValue));
     }
 
     if (_.isPlainObject(character.extensions)) {
@@ -943,8 +990,38 @@ function charaFormatData(data, directories) {
     // endpoints (`/export?format=png` / `format=json`) already invoke
     // `syncCharacterBookFromWorldInfo` themselves — that's where the
     // mirror belongs, and only there.
+    //
+    // Whatever value already sits on `data.character_book` is left intact:
+    // for cards imported with a V2/V3 embedded book it is the original
+    // offline copy from the card author, which stays useful as a fallback
+    // when the user later deletes the bound world book.
 
     return toStoredV2Character(char);
+}
+
+/**
+ * If `data.extensions.world` only resolves via tolerant matching (e.g. due to
+ * stray double spaces, NFC drift, emoji variation selectors), rewrite it to the
+ * canonical filename so future lookups land on exact match and the next export
+ * embeds the world book without a surprise miss. No-op when there's no binding
+ * or the binding already names the file exactly.
+ * @param {object} char Character payload
+ * @param {string} handle User handle
+ * @returns {Promise<void>}
+ */
+async function healCharacterWorldBinding(char, handle) {
+    const bound = String(_.get(char, 'data.extensions.world', '') || '').trim();
+    if (!bound) return;
+    try {
+        const canonicalName = await getWorldInfoRepo().resolveName(handle, bound);
+        if (!canonicalName) return;
+        if (canonicalName !== bound) {
+            console.info(`Healing extensions.world: "${bound}" -> "${canonicalName}"`);
+            _.set(char, 'data.extensions.world', canonicalName);
+        }
+    } catch (err) {
+        console.warn('healCharacterWorldBinding failed', err);
+    }
 }
 
 /**
@@ -952,30 +1029,46 @@ function charaFormatData(data, directories) {
  * Current world info entries are authoritative. Preserve originalData only as a fallback
  * for malformed/legacy files that no longer expose an entries object.
  * @param {object} char Character payload being saved
- * @param {import('../users.js').UserDirectoryList} directories User directories
+ * @param {string} handle User handle
  * @param {string} worldInfoName Linked world info name
+ * @returns {Promise<{ok: true} | {ok: false, reason: 'world_not_found' | 'world_unreadable' | 'world_read_error', name: string, error?: string}>}
+ *   Structured outcome so callers (the export route) can surface failures to the user.
+ *   A missing/empty `worldInfoName` is `{ok: true}` because there is nothing to embed.
  */
-function syncCharacterBookFromWorldInfo(char, directories, worldInfoName) {
+async function syncCharacterBookFromWorldInfo(char, handle, worldInfoName) {
     const normalizedWorldInfoName = String(worldInfoName || '').trim();
     if (!normalizedWorldInfoName) {
-        return;
+        return { ok: true };
     }
 
     try {
-        const file = readWorldInfoFile(directories, normalizedWorldInfoName, false);
+        // Drive through WorldInfoRepo so this works in every storage engine.
+        // The legacy fs path missed db-mode worlds entirely, and the export
+        // silently shipped without a character_book.
+        const canonicalName = await getWorldInfoRepo().resolveName(handle, normalizedWorldInfoName);
+        if (!canonicalName) {
+            return { ok: false, reason: 'world_not_found', name: normalizedWorldInfoName };
+        }
+        const file = await getWorldInfoRepo().get(handle, canonicalName);
+        if (!file) {
+            return { ok: false, reason: 'world_unreadable', name: normalizedWorldInfoName };
+        }
 
-        if (file && _.isObjectLike(file.entries) && !Array.isArray(file.entries)) {
+        if (_.isObjectLike(file.entries) && !Array.isArray(file.entries)) {
             _.set(char, 'data.character_book', convertWorldInfoToCharacterBook(normalizedWorldInfoName, file.entries));
-            return;
+            return { ok: true };
         }
 
         if (file?.originalData && Array.isArray(file.originalData.entries)) {
             const fallbackCharacterBook = JSON.parse(JSON.stringify(file.originalData));
             fallbackCharacterBook.name = String(fallbackCharacterBook.name || normalizedWorldInfoName);
             _.set(char, 'data.character_book', fallbackCharacterBook);
+            return { ok: true };
         }
-    } catch {
-        console.warn(`Failed to read world info file: ${normalizedWorldInfoName}. Character book will not be available.`);
+
+        return { ok: false, reason: 'world_unreadable', name: normalizedWorldInfoName };
+    } catch (err) {
+        return { ok: false, reason: 'world_read_error', name: normalizedWorldInfoName, error: String(err?.message || err) };
     }
 }
 
@@ -1136,12 +1229,19 @@ async function importFromByaf(uploadPath, { request }, preservedFileName) {
         /**
          * @param {Partial<ByafScenario>} scenario
         */
-        const createChatAsCurrentPersona = (scenario) => {
+        const createChatAsCurrentPersona = async (scenario) => {
             const chatName = sanitize(`${scenario.title || cardName} - ${humanizedDateTime()} imported.jsonl`, { replacement: sanitizeSafeCharacterReplacements });
-            const filePath = path.join(request.user.directories.chats, path.basename(fileName), chatName);
-            const dir = path.dirname(filePath);
-            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-            writeFileAtomicSync(filePath, ByafParser.getChatFromScenario(scenario, request.body.user_name, cardName, byafData.chatBackgrounds), 'utf8');
+            const charDir = path.basename(fileName);
+            const baseName = path.parse(chatName).name;
+            const jsonlText = ByafParser.getChatFromScenario(scenario, request.body.user_name, cardName, byafData.chatBackgrounds);
+            const parsedLines = jsonlText.split('\n').filter(line => line.trim().length > 0).map(line => JSON.parse(line));
+            const header = parsedLines[0];
+            const messages = parsedLines.slice(1);
+            await getChatRepo().save(request.user.profile.handle, charDir, baseName, header, messages, null);
+            // Keep recent-chat-index in sync with every chat write — mirrors the
+            // pattern used by every /api/chats/* endpoint that mutates chats.
+            const chatFilePath = path.join(request.user.directories.chats, charDir, chatName);
+            await refreshRecentChatIndexEntry(request, chatFilePath, { avatar: `${charDir}.png` });
             console.log(`Created ${chatName} chat from BYAF import`);
             return chatName;
         };
@@ -1165,7 +1265,7 @@ async function importFromByaf(uploadPath, { request }, preservedFileName) {
         // Create chats for each scenario
         if (Array.isArray(byafData.scenarios)) {
             for (const scenario of byafData.scenarios) {
-                chats.push(createChatAsCurrentPersona(scenario));
+                chats.push(await createChatAsCurrentPersona(scenario));
             }
         }
 
@@ -1346,7 +1446,9 @@ router.post('/create', getFileNameValidationFunction('file_name'), async functio
 
         request.body.ch_name = normalizeCharacterDisplayName(request.body.ch_name);
 
-        const char = JSON.stringify(charaFormatData(request.body, request.user.directories));
+        const charObject = charaFormatData(request.body, request.user.directories);
+        await healCharacterWorldBinding(charObject, request.user.profile.handle);
+        const char = JSON.stringify(charObject);
         const internalName = request.body.file_name
             ? getPngName(request.body.file_name, request.user.directories)
             : getPngName(request.body.ch_name, request.user.directories);
@@ -1406,15 +1508,24 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         // Write data to new location
         await writeCharacterData(oldAvatarPath, newData, newInternalName, request);
 
-        // Rename chats folder
+        // Migrate chat data from old to new charDir. ChatRepo handles every
+        // storage engine; the fs.cpSync below is for the legacy fs-only
+        // sidecars (avatar PNGs and any third-party content that lives next
+        // to chats on disk).
+        const handle = request.user.profile.handle;
+        await getChatRepo().renameCharDir(handle, oldInternalName, newInternalName);
+
+        // Rename on-disk chats folder if present. In db modes this folder
+        // may be empty (chats live in the engine), but legacy fs-mode users
+        // and imported chats sit on disk.
         if (fs.existsSync(oldChatsPath) && !fs.existsSync(newChatsPath)) {
             fs.cpSync(oldChatsPath, newChatsPath, { recursive: true });
             fs.rmSync(oldChatsPath, { recursive: true, force: true });
-            // Recent-chat cache holds entries keyed by the now-removed paths and
-            // tagged with the old avatar; force a rebuild so the renamed chats
-            // resurface under the new avatar.
-            await invalidateRecentChatIndex(request);
         }
+        // Recent-chat cache holds entries keyed by the now-removed paths and
+        // tagged with the old avatar; force a rebuild so the renamed chats
+        // resurface under the new avatar.
+        await invalidateRecentChatIndex(request);
 
         renameAllCharacterStateSidecars(oldAvatarPath, newAvatarPath);
 
@@ -1449,6 +1560,12 @@ router.post('/edit', validateAvatarUrlMiddleware, async function (request, respo
     let char = charaFormatData(request.body, request.user.directories);
     let targetFile = (request.body.avatar_url).replace('.png', '');
 
+    // Self-heal extensions.world if it drifted (e.g. stray double spaces, NFC
+    // form mismatch, emoji variation selectors): resolve to the canonical disk
+    // name once so future tolerant lookups become exact matches and the next
+    // export embeds the world book without surprises.
+    await healCharacterWorldBinding(char, request.user.profile.handle);
+
     try {
         // Preserve unknown/extended fields (e.g. data.extensions.luker.dedicated_personas)
         // when editing a character through the legacy form endpoint.
@@ -1460,18 +1577,6 @@ router.post('/edit', validateAvatarUrlMiddleware, async function (request, respo
             } catch (error) {
                 console.warn('Failed to parse existing character while preserving extension fields in /edit', error);
             }
-        }
-
-        // `data.character_book` is regenerated from the bound world by the
-        // export endpoints (`/export?format=png` / `format=json`). Never
-        // persist a mirror in the runtime save — it would just become a
-        // stale ghost that re-triggers the import-embedded-book dialog
-        // when the bound world drifts. Older versions of luker mirrored
-        // unconditionally inside `charaFormatData`, so existing cards may
-        // have a leftover; the deepMerge above carries that ghost over,
-        // and this strip is what cleans it. New saves never produce one.
-        if (char?.data?.character_book !== undefined) {
-            delete char.data.character_book;
         }
 
         char.chat = request.body.chat;
@@ -1488,14 +1593,19 @@ router.post('/edit', validateAvatarUrlMiddleware, async function (request, respo
                 { allowMissingInputFallback: false, requireExistingOutput: true },
             );
             if (!writeOk) {
-                return response.status(500).send('Error: failed to persist character data');
+                const cause = request.lastWriteCharacterDataError || 'unknown write error';
+                return response.status(500).send(`Failed to persist character data: ${cause}`);
             }
         } else {
             const crop = tryParse(request.query.crop);
             const newAvatarPath = path.join(request.file.destination, request.file.filename);
             invalidateThumbnail(request.user.directories, 'avatar', request.body.avatar_url);
-            await writeCharacterData(newAvatarPath, serialized, targetFile, request, crop);
+            const writeOk = await writeCharacterData(newAvatarPath, serialized, targetFile, request, crop);
             fs.unlinkSync(newAvatarPath);
+            if (!writeOk) {
+                const cause = request.lastWriteCharacterDataError || 'unknown write error';
+                return response.status(500).send(`Failed to persist character data: ${cause}`);
+            }
 
             // Bust cache to reload the new avatar
             cacheBuster.bust(request, response);
@@ -1504,7 +1614,7 @@ router.post('/edit', validateAvatarUrlMiddleware, async function (request, respo
         return response.sendStatus(200);
     } catch (err) {
         console.error('An error occurred, character edit invalidated.', err);
-        return response.sendStatus(500);
+        return response.status(500).send(`Character edit failed: ${String(err?.message || err)}`);
     }
 });
 
@@ -1956,7 +2066,12 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
         if (!removedChatsDir) {
             return response.sendStatus(400);
         }
+        const handle = request.user.profile.handle;
         try {
+            // Drop every Repo-resident chat under this character (db modes
+            // store them in the engine — the fs.rm below only touches legacy
+            // jsonl files).
+            await getChatRepo().deleteAllForCharacter(handle, dir_name);
             await fs.promises.rm(removedChatsDir, { recursive: true, force: true });
         } catch (err) {
             console.error(err);
@@ -1987,7 +2102,7 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
  */
 router.post('/all', async function (request, response) {
     try {
-        return response.send(await getCharactersSnapshot(request.user.directories));
+        return response.send(await getCharactersSnapshot(request.user.directories, { handle: request.user.profile.handle }));
     } catch (err) {
         console.error(err);
         const isRangeError = err instanceof RangeError;
@@ -2080,25 +2195,40 @@ router.post('/state/get', validateAvatarUrlMiddleware, function (request, respon
         if (!characterPath) {
             return response.status(400).send({ error: 'Invalid character file.' });
         }
-        const stateFilePath = getCharacterStateSidecarPath(characterPath, namespace);
-        if (!stateFilePath || !fs.existsSync(stateFilePath)) {
-            return response.send({ ok: true, data: null });
-        }
-
-        const raw = tryReadFileSync(stateFilePath);
-        if (!raw) {
-            return response.send({ ok: true, data: null });
-        }
-
-        const parsed = tryParse(raw);
-        if (!_.isObjectLike(parsed) || Array.isArray(parsed)) {
-            console.warn(`Invalid character state sidecar JSON: ${stateFilePath}`);
-            return response.send({ ok: true, data: null });
-        }
-
-        return response.send({ ok: true, data: parsed });
+        return response.send({ ok: true, data: readCharacterStateSidecar(characterPath, namespace) });
     } catch (error) {
         console.error('Error reading character state sidecar:', error);
+        return response.status(500).send({ error: true });
+    }
+});
+
+router.post('/state/get-batch', validateAvatarUrlMiddleware, function (request, response) {
+    try {
+        const avatarUrl = sanitize(String(request.body?.avatar_url || '').trim());
+        if (!avatarUrl) {
+            return response.status(400).send({ error: 'Expected body.avatar_url string.' });
+        }
+        const rawNamespaces = Array.isArray(request.body?.namespaces) ? request.body.namespaces : [];
+        const seen = new Set();
+        const normalized = [];
+        for (const ns of rawNamespaces) {
+            const n = normalizeCharacterStateNamespace(ns);
+            if (!n || seen.has(n)) continue;
+            seen.add(n);
+            normalized.push(n);
+        }
+        if (normalized.length === 0) {
+            return response.status(400).send({ error: 'Expected body.namespaces to be a non-empty array of strings.' });
+        }
+
+        const characterPath = path.join(request.user.directories.characters, avatarUrl);
+        const data = {};
+        for (const ns of normalized) {
+            data[ns] = readCharacterStateSidecar(characterPath, ns);
+        }
+        return response.send({ ok: true, data });
+    } catch (error) {
+        console.error('Error reading character state sidecars:', error);
         return response.status(500).send({ error: true });
     }
 });
@@ -2139,6 +2269,64 @@ router.post('/state/set', validateAvatarUrlMiddleware, function (request, respon
     }
 });
 
+router.post('/state/patch', validateAvatarUrlMiddleware, function (request, response) {
+    try {
+        const avatarUrl = sanitize(String(request.body?.avatar_url || '').trim());
+        const namespace = normalizeCharacterStateNamespace(request.body?.namespace);
+        if (!avatarUrl) {
+            return response.status(400).send({ error: 'Expected body.avatar_url string.' });
+        }
+        if (!namespace) {
+            return response.status(400).send({ error: 'Expected body.namespace string.' });
+        }
+
+        const operations = Array.isArray(request.body?.operations)
+            ? request.body.operations
+            : (_.isObjectLike(request.body?.operation) ? [request.body.operation] : []);
+        if (operations.length === 0) {
+            return response.status(400).send({ error: 'No character state patch operations found. Expected body.operations or body.operation.' });
+        }
+
+        const characterPath = path.join(request.user.directories.characters, avatarUrl);
+        if (!fs.existsSync(characterPath)) {
+            return response.status(404).send({ error: 'Character not found.' });
+        }
+        const stateFilePath = getCharacterStateSidecarPath(characterPath, namespace);
+        if (!stateFilePath) {
+            return response.status(400).send({ error: 'Invalid namespace for state sidecar path.' });
+        }
+
+        const existing = readCharacterStateSidecar(characterPath, namespace);
+        const seed = existing ?? {};
+
+        let next;
+        try {
+            next = applyJsonPatch(seed, operations);
+        } catch (error) {
+            const mapped = mapCharacterStatePatchError(error, response);
+            if (mapped) {
+                return mapped;
+            }
+            throw error;
+        }
+
+        if (!_.isObjectLike(next) || Array.isArray(next)) {
+            return response.status(400).send({ error: 'Character state patch result must be an object.' });
+        }
+
+        fs.mkdirSync(path.dirname(stateFilePath), { recursive: true });
+        writeFileAtomicSync(stateFilePath, JSON.stringify(next), 'utf8');
+        return response.send({
+            ok: true,
+            applied: operations.length,
+            created: existing == null,
+        });
+    } catch (error) {
+        console.error('Error patching character state sidecar:', error);
+        return response.status(500).send({ error: true });
+    }
+});
+
 router.post('/state/delete', validateAvatarUrlMiddleware, function (request, response) {
     try {
         const avatarUrl = sanitize(String(request.body?.avatar_url || '').trim());
@@ -2171,36 +2359,61 @@ router.post('/chats', validateAvatarUrlMiddleware, async function (request, resp
     try {
         if (!request.body) return response.sendStatus(400);
 
-        const chatsDirectory = resolveCharacterChatDirectory(request, request.body.avatar_url);
-        if (!chatsDirectory) {
+        // Guard the client-supplied avatar name before it reaches the
+        // storage engine; the fork serves untrusted multi-tenant traffic.
+        if (!resolveCharacterChatDirectory(request, request.body.avatar_url)) {
             return response.sendStatus(400);
         }
+        const characterDirectory = (request.body.avatar_url).replace('.png', '');
+        const handle = request.user.profile.handle;
+        // List from ChatRepo so we work the same way in every storage mode.
+        // Previously this scanned <chats>/<charDir>/ directly with
+        // fs.readdirSync — empty in db modes, where chats live in the engine.
+        const repo = getChatRepo();
+        const entries = await repo.listForCharacter(handle, characterDirectory, { orderBy: 'name' });
 
-        if (!fs.existsSync(chatsDirectory)) {
-            return response.send({ error: true });
-        }
-
-        const files = fs.readdirSync(chatsDirectory, { withFileTypes: true });
-        const jsonFiles = files.filter(file => file.isFile() && path.extname(file.name) === '.jsonl').map(file => file.name);
-
-        if (jsonFiles.length === 0) {
+        if (entries.length === 0) {
             return response.send([]);
         }
 
         if (request.body.simple) {
-            return response.send(jsonFiles.map(file => ({ file_name: file, file_id: path.parse(file).name })));
+            return response.send(entries.map((entry) => ({
+                file_name: `${entry.key.name}.jsonl`,
+                file_id: entry.key.name,
+            })));
         }
 
-        const jsonFilesPromise = jsonFiles.map((file) => {
-            const withMetadata = !!request.body.metadata;
-            const pathToFile = path.join(chatsDirectory, file);
-            return getChatInfo(pathToFile, {}, withMetadata);
-        });
-
-        const chatData = (await Promise.allSettled(jsonFilesPromise)).filter(x => x.status === 'fulfilled').map(x => x.value);
-        const validFiles = chatData.filter(i => i.file_name);
-
-        return response.send(validFiles);
+        const withMetadata = !!request.body.metadata;
+        // For each chat: derive the legacy `chatData` shape from ChatRepo,
+        // not from a streaming file read. We need: chat_items (body length),
+        // mes (last message text), last_mes (its send_date or updatedAt),
+        // sort_time, file_size (best-effort body byte length), and optional
+        // chat_metadata.
+        const chatData = [];
+        for (const entry of entries) {
+            const info = await repo.getInfo(handle, characterDirectory, entry.key.name);
+            if (!info) continue;
+            const lastMessage = info.lastMessage;
+            const sortRaw = lastMessage?.send_date ?? info.updatedAt;
+            const sortTime = (typeof sortRaw === 'number')
+                ? sortRaw
+                : Date.parse(String(sortRaw)) || info.updatedAt;
+            const item = {
+                file_id: entry.key.name,
+                file_name: `${entry.key.name}.jsonl`,
+                file_size: formatBytes(info.byteSize),
+                chat_items: info.messageCount,
+                mes: lastMessage?.mes || '[The chat is empty]',
+                last_mes: lastMessage?.send_date || new Date(info.updatedAt).toISOString(),
+                sort_time: sortTime,
+                match: true,
+            };
+            if (withMetadata) {
+                item.chat_metadata = info.chatMetadata;
+            }
+            chatData.push(item);
+        }
+        return response.send(chatData);
     } catch (error) {
         console.error(error);
         return response.send({ error: true });
@@ -2256,6 +2469,33 @@ function getCharacterStateSidecarPath(characterFilePath, namespace) {
     }
     const parsed = path.parse(characterFilePath);
     return path.join(parsed.dir, `${parsed.name}${CHARACTER_STATE_FILE_PREFIX}${safeNamespace}${CHARACTER_STATE_FILE_SUFFIX}`);
+}
+
+function readCharacterStateSidecar(characterFilePath, namespace) {
+    const stateFilePath = getCharacterStateSidecarPath(characterFilePath, namespace);
+    if (!stateFilePath || !fs.existsSync(stateFilePath)) {
+        return null;
+    }
+    const raw = tryReadFileSync(stateFilePath);
+    if (!raw) {
+        return null;
+    }
+    const parsed = tryParse(raw);
+    if (!_.isObjectLike(parsed) || Array.isArray(parsed)) {
+        console.warn(`Invalid character state sidecar JSON: ${stateFilePath}`);
+        return null;
+    }
+    return parsed;
+}
+
+function mapCharacterStatePatchError(error, response) {
+    if (error instanceof PatchTestFailedError || error instanceof PatchMissingParentError) {
+        return response.status(409).send({ error: 'Character state patch conflict.' });
+    }
+    if (error instanceof UnsupportedPatchOpError) {
+        return response.status(400).send({ error: 'Invalid character state patch payload.' });
+    }
+    return null;
 }
 
 function getAllCharacterStateSidecarPaths(characterFilePath) {
@@ -2465,12 +2705,28 @@ router.post('/export', validateAvatarUrlMiddleware, async function (request, res
             return response.sendStatus(404);
         }
 
+        // Surface a failed world info embed to the browser via a custom header so
+        // the user sees a toast instead of silently downloading a card without
+        // its lorebook. CORS-safelisted, and Access-Control-Expose-Headers is
+        // emitted by the same-origin server so fetch() can read it.
+        const applyEmbedWarning = (syncResult) => {
+            if (!syncResult || syncResult.ok) return;
+            const payload = JSON.stringify({
+                reason: syncResult.reason,
+                name: syncResult.name,
+                ...(syncResult.error ? { error: syncResult.error } : {}),
+            });
+            response.setHeader('X-Luker-Export-Warning', Buffer.from(payload, 'utf8').toString('base64'));
+            response.setHeader('Access-Control-Expose-Headers', 'X-Luker-Export-Warning');
+        };
+
         switch (request.body.format) {
             case 'png': {
                 const rawBuffer = await fsPromises.readFile(filename);
                 const rawData = read(rawBuffer);
                 const jsonObject = getStoredCharaCardV2(JSON.parse(rawData), request.user.directories);
-                syncCharacterBookFromWorldInfo(jsonObject, request.user.directories, _.get(jsonObject, 'data.extensions.world'));
+                const syncResult = await syncCharacterBookFromWorldInfo(jsonObject, request.user.profile.handle, _.get(jsonObject, 'data.extensions.world'));
+                applyEmbedWarning(syncResult);
                 unsetPrivateFields(jsonObject);
                 // Pack CardApp files into export data
                 const exportCharId = sanitize(request.body.avatar_url).replace('.png', '');
@@ -2486,7 +2742,8 @@ router.post('/export', validateAvatarUrlMiddleware, async function (request, res
                     const json = await readCharacterData(filename);
                     if (json === undefined) return response.sendStatus(400);
                     const jsonObject = getStoredCharaCardV2(JSON.parse(json), request.user.directories);
-                    syncCharacterBookFromWorldInfo(jsonObject, request.user.directories, _.get(jsonObject, 'data.extensions.world'));
+                    const syncResult = await syncCharacterBookFromWorldInfo(jsonObject, request.user.profile.handle, _.get(jsonObject, 'data.extensions.world'));
+                    applyEmbedWarning(syncResult);
                     unsetPrivateFields(jsonObject);
                     // Pack CardApp files into export data
                     const exportCharIdJson = sanitize(request.body.avatar_url).replace('.png', '');

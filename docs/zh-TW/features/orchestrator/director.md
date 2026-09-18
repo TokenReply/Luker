@@ -53,6 +53,26 @@ Director 是編排器裡唯一一種**接管（takeover）模式** —— 這一
 
 整個回合使用者只在主對話裡看到最終那一段敘事，所有過程性產出停留在摺疊裡，展開可讀。
 
+## 預設 Skill
+
+預設 director profile 出廠時配套 **24 個出廠 Skill**，agent 按需讀取。Skill 是相容 Anthropic 的緊湊知識包 —— 每一份裝載一條寫作規則、一份評審方法、或一份工作流契約，過去這些都內聯在系統提示詞裡。把它們移出 prompt、放進 `skill_read` 可存取的檔案裡，帶來三個效果：prompt 短而可編輯；同一條規則可被多個 agent 共用而不必拷貝；卡作者或預設作者可以自己分發變體。
+
+24 個出廠 Skill 分三類：
+
+| 家族 | 數量 | 誰能看到 | 例子 |
+|---|---|---|---|
+| 共享（模式級） | 5 | 每個預設子代理 | `director-anti-cliche-zh`、`director-character-voice-zh`、`director-no-meta-zh`、`director-output-discipline-zh`、`director-zh-style-baseline` |
+| 主代理 | 2 | 僅主代理 | `director-turn-workflow-zh`、`director-dispatch-protocol-zh` |
+| 每子代理一份方法 | 17 | 對應那個子代理 | `voice-critic-method-zh`（→ `voice_critic`）、`event-summary-rules-zh`（→ `memory_curator`）、`chat-scout-method-zh`（→ `chat_scout`）…… |
+
+模式級的幾條是每個預設 agent 共享的通用寫作規則。兩條主代理 Skill 裝著 7 步回合工作流和派遣協議。每條 per-sub-agent 方法 Skill 裝著該子代理的專屬契約 —— 例如 `event-summary-rules-zh` 是 `memory_curator` 完整的 V10 事件摘要寫作紀律。
+
+預設 profile 相應預填了 `skills.visible`：模式級 visible 覆蓋那 5 條共享 Skill，主代理用 `["+", "director-turn-workflow-zh", "director-dispatch-protocol-zh"]`（繼承模式 + 追加兩條），每個子代理用 `["+", "<對應方法 Skill>"]`。所以開箱即用每個 agent 都拿到對的那摞疊，不需要手動繫結。
+
+伺服器首次啟動時把 `data/<user>/skills/global/` 從 `default/skills/global/` 填充。之後，編排器面板的 **管理 Skills** 按鈕（以及 `import-bundled` API）是唯一覆蓋入口 —— 後續啟動不會有隱式自動更新。
+
+Skill 如何掛到 agent 的完整圖景，見 [Skills 概覽](/zh-TW/features/skills/) 與 [編排器整合](/zh-TW/features/skills/orchestrator-integration)。創作約定見 [創作 Skill](/zh-TW/features/skills/authoring)。
+
 ## 怎麼切到 Director
 
 在擴充套件抽屜的「多智慧體編排」面板裡，把**執行模式**設為 **Director（多代理）**。切到 Director 後，spec / agenda / loop 的設定卡片會自動收起，Director 自己的設定卡片出現。
@@ -134,9 +154,10 @@ loop.finalize -> out
 2. **主代理能用的工具組**:
    - **迴圈工具**（在 profile 裡勾選啟用）—— 跟 loop 模式同源：`chat_*` / `lorebook_*` / `memory_*` / `note_*`（開啟/關閉） / `search_*`，用來收集上下文。
    - **協作工具** —— `dispatch_subagent(subagentId, task)` 按 id 啟動 profile 預定義的子代理；`dispatch_inline_subagent(systemPrompt, task, ...)` 啟動一次性 ad-hoc 子代理；`await_subagents(handles)` 阻塞等子代理完工；`cancel_subagent(handle)` 中止跑到一半的子代理。
-   - **訊息產出工具** —— `write_message(text, mode?)` 寫正文（`mode='replace'` 覆寫、`mode='append'` 追加）;`apply_message_patches(patches)` 做定點的 context-replace 補丁；`get_draft()` 回讀當前草稿；`finalize()` 提交併收尾。
+   - **訊息產出工具** —— `write_message(text, mode?)` 寫正文（`mode='replace'` 覆寫、`mode='append'` 追加）;`apply_message_patches(patches)` 做定點的 context-replace 補丁；`get_draft()` 回讀當前草稿；`draft_search({ pattern, flags? })` 對當前草稿做正規表達式掃描，回傳 grep `-n` 風格的命中行（`lineno: line`）——做術語 / 用詞的系統化排查時比眼看 `get_draft` 輸出更可靠，所有子代理（特別是各類 critic）都可呼叫；`finalize()` 提交併收尾。
+   - **[自訂工具](./custom-tools.md)** —— 其他 Luker 擴充註冊的工具、從 SillyTavern function tool 橋接進來的工具、本編排裡手寫的工具。子代理看到的是同一組自訂工具面（在子代理粒度有覆寫時按覆寫過濾）。
 
-3. **子代理是「一次性顧問」**：派遣時拿到當前聊天快照 + 主代理寫的任務簡報 + 自己的系統提示詞 + 啟用的迴圈工具 + `get_draft()`。子代理彼此看不到對方的存在，看不到主代理的推理，**不能再向下派遣**，也**不能直接寫正文**——它們只產出文本，主代理決定怎麼用。
+3. **子代理是「一次性顧問」**：派遣時拿到當前聊天快照 + 主代理寫的任務簡報 + 自己的系統提示詞 + 啟用的迴圈工具，外加 `get_draft()` 與 `draft_search()` 讓子代理可檢視主代理目前寫到哪裡。子代理彼此看不到對方的存在，看不到主代理的推理，**不能再向下派遣**，也**不能提交收尾**——它們只產出文本，主代理決定怎麼用。直接改草稿的工具（`write_message` / `apply_message_patches`）由 `tools.message.<verb>` 開關控制，主代理和子代理走同一套開關：預設 profile 裡主代理有顯式覆寫把兩個開關打開、子代理繼承 profile 預設（兩個都關）。想讓某個子代理跟主代理並排動稿，去它的 Tools 覆寫面板勾上 **message** 那一組（多數情況下不需要——絕大多數子代理更適合當純顧問）；想剝奪主代理寫正文的權限、讓它做純編排（正文由子代理產出），去主代理 Tools 覆寫面板把 **message** 組裡的兩個勾都取消掉。
 
 4. **預設 profile 自帶 12 個為 RP 最佳化過的子代理**:
 
@@ -225,8 +246,8 @@ Director 預設是「主代理 + 多子代理」的工作流，但有一種 powe
 
 1. 在主代理系統提示詞裡，刪掉所有「派遣子代理」相關的紀律，改寫成「你自己起草、自己回讀、自己改，認為可以了就 `finalize`」。
 2. 在 profile 裡把所有子代理刪掉（或者把它們的 ID 全部從主代理 prompt 裡摘乾淨）——這樣 `dispatch_subagent` 工具不會出現在主代理的工具列表裡，只剩 `dispatch_inline_subagent`（可以保留或不保留，看你想不想讓主代理在特殊場景臨時拉 ad-hoc 子代理）。
-3. 主代理的工具組裡至少保留：`write_message` / `apply_message_patches` / `get_draft` / `finalize`，以及你想讓它用的幾個迴圈工具（典型組合是 `chat_*` + `memory_*` + `lorebook_*`）。
-4. 視情況把「工具呼叫最大輪數」往下調一些（預設 20 對單 agent 來說偏多）。
+3. 主代理的工具組裡至少保留：`write_message` / `apply_message_patches` / `get_draft` / `draft_search` / `finalize`，以及你想讓它用的幾個迴圈工具（典型組合是 `chat_*` + `memory_*` + `lorebook_*`）。
+4. 視情況把「工具呼叫最大輪數」往下調一些（預設 40 對單 agent 來說偏多）。
 
 :::
 
@@ -254,9 +275,17 @@ Director 跟其他模式一樣支援 **匯出 profile** / **匯入 profile** 按
 ## 相關頁面
 
 - [編排器概覽](/zh-TW/features/orchestrator/) — 通用配置 / 觸發時機 / 角色卡繫結
+- [Skills 概覽](/zh-TW/features/skills/) — director 預設值依賴的知識包底層素材
+- [編排器整合](/zh-TW/features/skills/orchestrator-integration) — `skills.visible` 如何按 agent 解析
 - [AI 迭代工作台](/zh-TW/features/orchestrator/iteration-studio) — AI 幫你寫主代理 / 子代理 system prompt（強烈推薦）
 - [便箋子系統](/zh-TW/features/orchestrator/notes) — `notes_pickup_scout` 讀取、`notes_curator` 寫入的開/關狀態線索倉庫
 - [Loop 模式](/zh-TW/features/orchestrator/loop) — 單 Agent 跑工具迴圈、產出 capsule
 - [Spec 模式](/zh-TW/features/orchestrator/spec) — 預設 DAG，多 Agent 各 stage 產出 capsule
 - [Agenda 模式](/zh-TW/features/orchestrator/agenda) — Planner 動態排程 Worker，產出 capsule
+- [自訂工具](/zh-TW/features/orchestrator/custom-tools) — 用擴充、SillyTavern 橋接或手寫程式碼給主代理和子代理加新工具
+
+## 預設
+
+本模式的設定可以儲存為命名預設，並在編輯面板中切換。完整工作流程請見
+[編排預設](./presets.md)。
 

@@ -2,22 +2,6 @@
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 // Implementation source: Toolify: Empower any LLM with function calling capabilities. (https://github.com/funnycups/Toolify)
 
-import {
-    converter,
-    getCharacterDescription,
-    getCharacterFirstMessage,
-    getCharacterMesExample,
-    getCharacterName,
-    getCharacterPersonality,
-    getCharacterScenario,
-    saveSettingsDebounced,
-} from '../../../script.js';
-import { DOMPurify, lodash } from '../../../lib.js';
-import { extension_settings, getContext, getCharacterState, setCharacterState } from '../../extensions.js';
-import { addLocaleData, translate } from '../../i18n.js';
-import { POPUP_TYPE, Popup } from '../../popup.js';
-import { newWorldInfoEntryTemplate, setWorldInfoButtonClass, updateWorldInfoList, getCharaAuxWorlds, getChatWorldInfoNames, selected_world_info } from '../../world-info.js';
-import { getCharaFilename } from '../../utils.js';
 import { getChatCompletionConnectionProfiles } from '../connection-manager/profile-resolver.js';
 import {
     TOOL_PROTOCOL_STYLE,
@@ -29,6 +13,44 @@ import { openUnifiedCharacterEditorPopup } from './editor-iteration/studio.js';
 import { DEFAULT_SYSTEM_PROMPT as DEFAULT_EDITOR_ITERATION_SYSTEM_PROMPT } from './editor-iteration/studio.js';
 import { DEFAULT_SYSTEM_PROMPT as DEFAULT_CARDAPP_STUDIO_SYSTEM_PROMPT } from './studio/ai-chat.js';
 import { applyEdits } from '../../iteration-library/index.js';
+import { mdLiteral } from '../../iteration-library/markdown-escape.js';
+import { openSimulationReview } from '../../iteration-library/simulation-review/index.js';
+import { ensureSimulationReviewLocaleData } from '../../iteration-library/simulation-review/i18n/index.js';
+import { extractWorldInfoHitsFromRuntime } from '../../iteration-library/simulation-review/wi-hits.js';
+import {
+    extractSystemFromCapturedPrompt,
+    extractNonSystemFromCapturedPrompt,
+} from '../../iteration-library/simulation-review/dry-run-capture.js';
+// Shared card-bound-preset read tool (`inspect_bound_preset`) — exposed
+// to the unified CEA editor's AI via a helper-tool API below so
+// buildCharacterEditorHelperApis returns it alongside the lorebook /
+// simulate / world-book APIs.
+import {
+    CHARACTER_PRESET_READ_TOOL_DEFS,
+    isCharacterPresetReadTool,
+    runCharacterPresetReadTool,
+} from '../../iteration-library/tools/character-presets-reads.js';
+import { floorRecordToTaskMessage, readPluginFloors } from '../../lib/plugin-floors.js';
+
+const __ctx = Luker.getContext();
+const generateQuietPrompt = __ctx.generateQuietPrompt;
+const saveSettingsDebounced = __ctx.saveSettingsDebounced;
+const DOMPurify = __ctx.lib.DOMPurify;
+const lodash = __ctx.lib.lodash;
+const extension_settings = __ctx.extensionSettings;
+const getContext = Luker.getContext;
+const getCharacterState = __ctx.getCharacterState;
+const updateCharacterState = __ctx.updateCharacterState;
+const addLocaleData = __ctx.addLocaleData;
+const translate = __ctx.translate;
+const POPUP_TYPE = __ctx.POPUP_TYPE;
+const Popup = __ctx.Popup;
+const newWorldInfoEntryTemplate = __ctx.worldInfoEntry.template;
+const setWorldInfoButtonClass = __ctx.worldInfoEntry.setButtonClass;
+const updateWorldInfoList = __ctx.updateWorldInfoList;
+const getCharaAuxWorlds = __ctx.getCharaAuxWorlds;
+const getChatWorldInfoNames = __ctx.chatWorldInfo.getNames;
+const getCharaFilename = __ctx.getCharaFilename;
 
 
 const MODULE_NAME = 'character_editor_assistant';
@@ -45,6 +67,8 @@ const TOOL_NAMES = Object.freeze({
     GET_ENTRIES: 'luker_card_get_lorebook_entries',
     SIMULATE_PROMPT: 'luker_card_simulate_prompt',
     LIST_WORLD_BOOKS: 'luker_card_list_world_books',
+    UPDATE_ENTRY: 'luker_card_update_lorebook_entry',
+    STR_REPLACE_IN_ENTRY: 'luker_card_str_replace_in_lorebook_entry',
 });
 const CHARACTER_EDITOR_QUERY_LIMIT_DEFAULT = 10;
 const CHARACTER_EDITOR_QUERY_LIMIT_MAX = 20;
@@ -67,7 +91,6 @@ const defaultSettings = {
     requestApiPresetName: '',
     toolCallRetryMax: 2,
     maxJournalEntries: 120,
-    useStreamingTransport: false,
     editorIterationSystemPrompt: DEFAULT_EDITOR_ITERATION_SYSTEM_PROMPT,
     cardAppStudioSystemPrompt: DEFAULT_CARDAPP_STUDIO_SYSTEM_PROMPT,
 };
@@ -87,14 +110,136 @@ function i18nFormat(text, ...values) {
     return i18n(text).replace(/\$\{(\d+)\}/g, (_, idx) => String(values[Number(idx)] ?? ''));
 }
 
+/**
+ * Map a state-error envelope reason to a localized message describing why a
+ * character-bound sidecar write failed. Used by `setOperationStateSidecar` /
+ * `persistCharacterEditorSessionStore` to surface reason-aware toasts when a
+ * user-initiated save cannot land.
+ *
+ * Covers all 9 closed-enum reasons from `state-errors.js` (VALIDATION_ARGS,
+ * VALIDATION_TARGET, VALIDATION_COMMIT, INSTANCE_DESTROYED, CONFLICT,
+ * HTTP_ERROR, TRANSPORT_ERROR, REPLAY_BROKEN, LOG_WRITE_FAILED). Unknown or
+ * missing reason falls back to a generic message.
+ *
+ * @param {string} reason — envelope reason; may be undefined when the result
+ *                          itself is null (defensive against non-conforming stubs).
+ * @returns {string} Localized error message ready for `toastr.error` or `throw`.
+ */
+function formatCharacterStateWriteError(reason) {
+    switch (reason) {
+        case 'VALIDATION_ARGS':
+            return i18n('Failed to save character editor changes (invalid request).');
+        case 'VALIDATION_TARGET':
+            return i18n('Failed to save character editor changes (no active character).');
+        case 'VALIDATION_COMMIT':
+            return i18n('Failed to save character editor changes (invalid commit).');
+        case 'INSTANCE_DESTROYED':
+            return i18n('Character editor storage destroyed, reload the page.');
+        case 'CONFLICT':
+            return i18n('Failed to save character editor changes (storage conflict, try again).');
+        case 'HTTP_ERROR':
+            return i18n('Failed to save character editor changes (server error).');
+        case 'TRANSPORT_ERROR':
+            return i18n('Failed to save character editor changes (network error).');
+        case 'REPLAY_BROKEN':
+            return i18n('Failed to save character editor changes (storage corrupted, reload chat).');
+        case 'LOG_WRITE_FAILED':
+            return i18n('Failed to save character editor changes (disk write failed).');
+        default:
+            return i18n('Failed to save character editor changes.');
+    }
+}
+
 function registerLocaleData() {
     addLocaleData('zh-cn', {
         'Character Editor Assistant': '角色卡编辑助手',
         'Open Editor': '打开编辑器',
         'Character Editor': '角色编辑器',
-        'Enable lorebook sync popup after Replace/Update': '替换/更新角色卡后启用世界书同步弹窗',
-        'Iteration AI prompt preset (params + prompt)': '迭代 AI 的提示词预设（参数+提示词）',
-        'Iteration AI API preset (Connection profile)': '迭代 AI 的 API 预设（连接配置）',
+        'Regenerate aborted': '重新生成已中止',
+        'Regenerate aborted — could not roll back commit on ${0}: ${1}': '重新生成已中止——无法回退 ${0} 上的提交：${1}',
+        'Edit': '编辑',
+        'Edit and regenerate from here': '编辑并从此处重新生成',
+        'Edit message — saving will regenerate from this turn:': '编辑消息——保存将从此轮开始重新生成：',
+        'Enable lorebook sync popup after Replace/Update': '替换／更新角色卡后弹出世界书处理选项',
+        'Replace: what should happen to the world book?': '替换角色卡：要如何处理世界书？',
+        'You just replaced or updated this character card. Choose what to do with its world book:': '你刚替换或更新了这张角色卡。请选择如何处理它的世界书：',
+        'Import new book': '导入新世界书',
+        'Keep old book': '保留旧世界书',
+        'Merge in editor': '在编辑器中合并',
+        'Cancel': '取消',
+        'Save the new card\'s embedded world book as a standalone file and bind it to this character. Use when you want the new card\'s shipped lore verbatim.': '把新卡自带的内置世界书另存为独立文件并绑定给这个角色。当你想原样使用新卡自带的设定时选它。',
+        'Re-bind the previously bound book (${0}) and ignore the new card\'s embedded book. Use when you only wanted to refresh the character fields.': '把原本绑定的世界书（${0}）重新绑回来，忽略新卡自带的内置世界书。当你只想更新角色卡字段、不动世界书时选它。',
+        'Open the iteration studio with a prev vs next diff so an AI can carry your earlier edits forward into the new book. Use when you have hand-curated additions to preserve.': '在迭代工作台里打开新旧对比，让 AI 把你先前的手工修改迁移到新世界书。当你有想保留的手动修改时选它。',
+        'Kept the previous primary world book bound: ${0}': '已保留原主世界书的绑定：${0}',
+        'Just imported this card — review the baseline and suggest tweaks.': '刚导入了这张角色卡。请先审视卡片当前的基础设定与世界书条目，然后与我多轮对话、逐步给出改进建议或直接动手编辑。',
+        'Just updated this card. Diff vs the previous version is below — review what changed and suggest follow-up tweaks, or apply edits directly.': '刚更新了这张角色卡。下方是与上一版的差异——请审阅这些变化，然后给出后续调整建议或直接动手编辑。',
+        'Character card diff (previous → current):': '角色卡差异（旧 → 新）：',
+        'World book diff (previous → current):': '世界书差异（旧 → 新）：',
+        'Primary world book: ${0} → ${1}': '主世界书：${0} → ${1}',
+        'Field changed: ${0}': '字段变更：${0}',
+        'Field added: ${0}': '新增字段：${0}',
+        'Field removed: ${0}': '移除字段：${0}',
+        // Per-entry seed-diff headings. The short forms
+        // ('Entry removed' / 'Entry added' / 'prev entry' / 'next entry')
+        // are composed into the '${0} (uid ${1}): ${2}' template by
+        // renderLorebookEntryFullDump so both bookName-preserved and
+        // bookName-changed paths render with the same visual shape.
+        'Entry removed': '移除条目',
+        'Entry added': '新增条目',
+        'prev entry': '旧条目',
+        'next entry': '新条目',
+        '${0} (uid ${1}): ${2}': '${0}（uid ${1}）：${2}',
+        'Entry changed (uid ${0}): ${1}': '条目变更（uid ${0}）：${1}',
+        'Previous world book ${0} (${1} entries):': '旧世界书 ${0}（共 ${1} 条）：',
+        'Next world book ${0} (${1} entries):': '新世界书 ${0}（共 ${1} 条）：',
+        'Cancelled — restored previous world book: ${0}': '已取消 —— 已恢复原世界书：${0}',
+        // Replace-diff overview popup (topbar button + full-screen popup)
+        'View full replace diff': '查看完整替换差异',
+        'Replace diff — previous vs current': '替换差异 —— 旧版本 vs 新版本',
+        'This is the full structural diff between the version you were using and the version you just imported. Use it to decide what to migrate; the chat below carries the same information for the AI.': '这里展示的是你之前在用的版本和你刚刚导入的新版本之间的完整结构化差异。用它来判断哪些内容要迁移过去；下方聊天中的 AI 也拿到了同一份信息。',
+        'Close': '关闭',
+        'No structural changes detected between the previous version and the new one.': '未检测到旧版本与新版本之间的结构性差异。',
+        'Character card: ${0} → ${1}': '角色卡：${0} → ${1}',
+        'Character card': '角色卡',
+        'No character-card fields changed.': '角色卡字段未发生变化。',
+        'previous': '旧',
+        'current': '新',
+        '(unnamed)': '（未命名）',
+        'World book: ${0} → ${1}': '世界书：${0} → ${1}',
+        'World book: ${0}': '世界书：${0}',
+        'World book': '世界书',
+        'added': '新增',
+        'removed': '删除',
+        'changed': '修改',
+        'unchanged': '未变',
+        'Removed entries (${0})': '被删除的条目（${0}）',
+        'Added entries (${0})': '新增的条目（${0}）',
+        'Changed entries (${0})': '发生修改的条目（${0}）',
+        'Only in previous': '仅在旧版本',
+        'Only in current': '仅在新版本',
+        'Changed': '已修改',
+        'Fields changed: ${0}': '发生变化的字段：${0}',
+        '(untitled entry)': '（未命名条目）',
+        '(no entry data)': '（无条目数据）',
+        'keys: ${0}': '关键词：${0}',
+        'No world-book entries added, removed, or changed.': '世界书条目没有新增、删除或修改。',
+        '(no human-readable changes detected)': '（未检测到可读差异）',
+        'You are running a post-replace iteration. The user replaced their character card with a new version. Your job is to help the user reconcile the previous version (prev, the one they were actually using) with the new version (next, the one they just imported) — but DO NOT touch the card or world book on this first turn.': '你现在处于"替换角色卡之后"的迭代流程。用户刚刚把角色卡更新为新版本。你的工作是帮用户把旧版本（prev，用户之前一直在用的）和新版本（next，刚导入的）做调和。但本轮不要动角色卡或世界书。',
+        'Direction convention used throughout this seed message and the diffs below:': '本条消息及下方差异中使用的方向约定：',
+        '- `prev` / "previous" / 旧 = the version the user was actually using until just now. May contain edits, additions, and refinements the user made by hand.': '- `prev` / "previous" / 旧 = 用户在替换之前一直在使用的版本，可能包含用户手工添加、修改、打磨过的内容。',
+        '- `next` / "current" / 新 = the version that was just imported. Treat this as the new baseline.': '- `next` / "current" / 新 = 刚刚导入的新版本，作为新的基线。',
+        'This first turn — REVIEW ONLY, no tool calls:': '本轮——只做审阅，不调任何工具：',
+        '1. Read the diff below and summarize for the user what actually changed between prev and next (card fields + world book entries).': '1. 阅读下方差异，向用户总结 prev 和 next 之间到底发生了什么变化（角色卡字段 + 世界书条目）。',
+        '2. Flag specific entries / fields where prev contains user-curated content that next does not have, or has in a regressed form — those are migration candidates.': '2. 标出 prev 中有、next 中缺失或退化的、用户手工 curate 过的字段／条目——这些是迁移候选。',
+        '3. Propose a concrete reconciliation plan in plain text: which prev-only items would you migrate into next, which prev-vs-next conflicts you would keep as next, and anything you would leave to the user to decide.': '3. 用纯文本给出具体的调和方案：哪些 prev-only 条目你会迁移到 next，哪些 prev-vs-next 冲突你会保留 next，哪些留给用户决定。',
+        '4. End the turn with a plain text message and NO tool calls. The user will read your summary and either approve the plan, refine it, or ask for specific changes.': '4. 本轮以纯文本消息结束，不调任何工具。用户会读你的总结，然后批准方案、调整方案、或要求具体修改。',
+        'Only on subsequent turns — after the user replies — apply the agreed changes with `cea_*` / `worldinfo_*` tools. When you do apply changes, follow the migration policy:': '只在后续轮次——用户回复之后——用 `cea_*` / `worldinfo_*` 工具落地已同意的修改。落地时遵守迁移原则：',
+        '- Migrate prev-only curated content into next.': '- 把 prev-only 的 curate 内容迁移到 next。',
+        '- Keep next\'s genuine improvements.': '- 保留 next 带来的实际改进。',
+        '- On conflicts, prefer next unless prev is obviously hand-curated and richer.': '- 冲突时优先采用 next，除非 prev 明显是手工打磨过且更丰富的版本。',
+        '- Never dump prev wholesale into next — that defeats the point of accepting a new version.': '- 不要把 prev 整体灌入 next ——那会让"接受新版本"这件事失去意义。',
+        'Iteration AI prompt preset (params + prompt)': '迭代 AI 的提示词预设',
+        'Iteration AI API preset (Connection profile)': '迭代 AI 的 API 预设',
         'Plain-text function-call mode': '纯文本函数调用模式',
         'Tool-call retries on invalid/missing tool call (N)': '工具调用重试次数（无效/缺失时）',
         'Custom System Prompts (advanced)': '自定义系统提示词（高级）',
@@ -132,6 +277,18 @@ function registerLocaleData() {
         'After': '修改后',
         'Line diff': '逐行差异',
         'Line diff (+${0} -${1})': '逐行差异（+${0} -${1}）',
+        'Reorder ${0}': '重排 ${0}',
+        '"${0}": [${1}] → [${2}]': '「${0}」：[${1}] → [${2}]',
+        '[${0}] → [${1}]': '[${0}] → [${1}]',
+        'Insert into ${0}': '向 ${0} 插入',
+        '+ "${0}" (${1})': '+ 「${0}」（${1}）',
+        '+ (${0})': '+ （${0}）',
+        'Remove from ${0}': '从 ${0} 移除',
+        '− "${0}" (at [${1}])': '− 「${0}」（位于 [${1}]）',
+        '− at [${0}]': '− 位于 [${0}]',
+        'after ${0}': '在 ${0} 之后',
+        'before ${0}': '在 ${0} 之前',
+        'at end': '在末尾',
         'Expand diff': '放大查看',
         'Close expanded diff': '关闭放大视图',
         '...(${0} more lines)': '...（还有 ${0} 行）',
@@ -282,14 +439,138 @@ function registerLocaleData() {
         'Lorebook': '世界书',
         'Diff vs reference': '与参考对比',
         'Pick a reference from the toolbar to compare.': '从工具栏选择参考以进行对比。',
+        // Patch-storage conflict UI (shared keys; each extension owns its locale table).
+        'Cannot undo this change: the preset has been modified elsewhere.':
+            '无法回退此次修改：预设的相关内容已经发生改变。',
+        'Cannot undo this change: the memory graph schema has been modified elsewhere.':
+            '无法回退此次修改：记忆图谱的相关内容已经发生改变。',
+        'Cannot undo this change: the character card has been modified elsewhere.':
+            '无法回退此次修改：角色卡的相关内容已经发生改变。',
+        'Cannot undo this change: the world book has been modified elsewhere.':
+            '无法回退此次修改：世界书的相关内容已经发生改变。',
+        'Cannot undo this change: the profile has been modified elsewhere.':
+            '无法回退此次修改：配置文件的相关内容已经发生改变。',
+        'Cannot undo this change: the skills have been modified elsewhere.':
+            '无法回退此次修改：技能的相关内容已经发生改变。',
+        'Cannot show details for this change: related content has been modified.':
+            '无法显示此步的修改详情：相关内容已经发生改变。',
+        'Cannot continue editing in this session: the underlying content has changed. Please start a new session.':
+            '无法继续在此次会话中修改：基础内容已变化，请新建会话。',
+        'Discard this step anyway': '仍然丢弃此步',
+        'Export change details': '导出修改详情',
+        'View raw record': '查看原始记录',
+        'Session "${0}" cannot be migrated to the new format. It has been skipped and is unavailable.':
+            '会话「${0}」无法迁移到新格式，已跳过，该会话不可用。',
+        // Character editor sidecar write-failure toasts — reason-aware
+        // surfaces from formatCharacterStateWriteError.
+        'Failed to save character editor changes (invalid request).': '保存角色编辑器更改失败（请求无效）。',
+        'Failed to save character editor changes (no active character).': '保存角色编辑器更改失败（没有活动角色）。',
+        'Failed to save character editor changes (invalid commit).': '保存角色编辑器更改失败（提交无效）。',
+        'Character editor storage destroyed, reload the page.': '角色编辑器存储已销毁，请刷新页面。',
+        'Failed to save character editor changes (storage conflict, try again).': '保存角色编辑器更改失败（存储冲突，请重试）。',
+        'Failed to save character editor changes (server error).': '保存角色编辑器更改失败（服务器错误）。',
+        'Failed to save character editor changes (network error).': '保存角色编辑器更改失败（网络错误）。',
+        'Failed to save character editor changes (storage corrupted, reload chat).': '保存角色编辑器更改失败（存储已损坏，请重新加载聊天）。',
+        'Failed to save character editor changes (disk write failed).': '保存角色编辑器更改失败（磁盘写入失败）。',
+        'Failed to save character editor changes.': '保存角色编辑器更改失败。',
+        // CardApp Studio session-write toasts — reason-aware surfaces from
+        // formatSaveSessionsError (studio.js).
+        'Failed to save CardApp Studio session (invalid request).': '保存 CardApp Studio 会话失败（请求无效）。',
+        'Failed to save CardApp Studio session (no active character).': '保存 CardApp Studio 会话失败（没有活动角色）。',
+        'Failed to save CardApp Studio session (invalid commit).': '保存 CardApp Studio 会话失败（提交无效）。',
+        'CardApp Studio storage destroyed, reload the page.': 'CardApp Studio 存储已销毁，请刷新页面。',
+        'Failed to save CardApp Studio session (storage conflict, try again).': '保存 CardApp Studio 会话失败（存储冲突，请重试）。',
+        'Failed to save CardApp Studio session (server error).': '保存 CardApp Studio 会话失败（服务器错误）。',
+        'Failed to save CardApp Studio session (network error).': '保存 CardApp Studio 会话失败（网络错误）。',
+        'Failed to save CardApp Studio session (storage corrupted, reload chat).': '保存 CardApp Studio 会话失败（存储已损坏，请重新加载聊天）。',
+        'Failed to save CardApp Studio session (disk write failed).': '保存 CardApp Studio 会话失败（磁盘写入失败）。',
+        'Failed to save CardApp Studio session.': '保存 CardApp Studio 会话失败。',
+        'CardApp Studio reverted to its standalone UI. Brief iteration-studio sessions cleared — files on disk unchanged.': 'CardApp Studio 已恢复为独立界面。已清空过渡迭代版的会话——磁盘上的文件保持不变。',
  });
  addLocaleData('zh-tw', {
  'Character Editor Assistant': '角色卡編輯助手',
         'Open Editor': '開啟編輯器',
         'Character Editor': '角色編輯器',
-        'Enable lorebook sync popup after Replace/Update': '替換/更新角色卡後啟用世界書同步彈窗',
-        'Iteration AI prompt preset (params + prompt)': '迭代 AI 的提示詞預設（參數+提示詞）',
-        'Iteration AI API preset (Connection profile)': '迭代 AI 的 API 預設（連線設定）',
+        'Regenerate aborted': '重新產生已中止',
+        'Regenerate aborted — could not roll back commit on ${0}: ${1}': '重新產生已中止——無法回退 ${0} 上的提交：${1}',
+        'Edit': '編輯',
+        'Edit and regenerate from here': '編輯並從此處重新產生',
+        'Edit message — saving will regenerate from this turn:': '編輯訊息——儲存將從此輪開始重新產生：',
+        'Enable lorebook sync popup after Replace/Update': '替換／更新角色卡後彈出世界書處理選項',
+        'Replace: what should happen to the world book?': '替換角色卡：要如何處理世界書？',
+        'You just replaced or updated this character card. Choose what to do with its world book:': '你剛替換或更新了這張角色卡。請選擇如何處理它的世界書：',
+        'Import new book': '匯入新世界書',
+        'Keep old book': '保留舊世界書',
+        'Merge in editor': '在編輯器中合併',
+        'Cancel': '取消',
+        'Save the new card\'s embedded world book as a standalone file and bind it to this character. Use when you want the new card\'s shipped lore verbatim.': '把新卡自帶的內建世界書另存為獨立檔案並綁定給這個角色。當你想原樣使用新卡自帶的設定時選它。',
+        'Re-bind the previously bound book (${0}) and ignore the new card\'s embedded book. Use when you only wanted to refresh the character fields.': '把原本綁定的世界書（${0}）重新綁回來，忽略新卡自帶的內建世界書。當你只想更新角色卡欄位、不動世界書時選它。',
+        'Open the iteration studio with a prev vs next diff so an AI can carry your earlier edits forward into the new book. Use when you have hand-curated additions to preserve.': '在迭代工作台裡開啟新舊對比，讓 AI 把你先前的手工修改遷移到新世界書。當你有想保留的手動修改時選它。',
+        'Kept the previous primary world book bound: ${0}': '已保留原主世界書的綁定：${0}',
+        'Just imported this card — review the baseline and suggest tweaks.': '剛匯入了這張角色卡。請先審視卡片目前的基礎設定與世界書條目，然後與我多輪對話、逐步給出改進建議或直接動手編輯。',
+        'Just updated this card. Diff vs the previous version is below — review what changed and suggest follow-up tweaks, or apply edits directly.': '剛更新了這張角色卡。下方是與上一版的差異——請審閱這些變化，然後給出後續調整建議或直接動手編輯。',
+        'Character card diff (previous → current):': '角色卡差異（舊 → 新）：',
+        'World book diff (previous → current):': '世界書差異（舊 → 新）：',
+        'Primary world book: ${0} → ${1}': '主世界書：${0} → ${1}',
+        'Field changed: ${0}': '欄位變更：${0}',
+        'Field added: ${0}': '新增欄位：${0}',
+        'Field removed: ${0}': '移除欄位：${0}',
+        'Entry removed': '移除條目',
+        'Entry added': '新增條目',
+        'prev entry': '舊條目',
+        'next entry': '新條目',
+        '${0} (uid ${1}): ${2}': '${0}（uid ${1}）：${2}',
+        'Entry changed (uid ${0}): ${1}': '條目變更（uid ${0}）：${1}',
+        'Previous world book ${0} (${1} entries):': '舊世界書 ${0}（共 ${1} 條）：',
+        'Next world book ${0} (${1} entries):': '新世界書 ${0}（共 ${1} 條）：',
+        'Cancelled — restored previous world book: ${0}': '已取消 —— 已恢復原世界書：${0}',
+        // Replace-diff overview popup (topbar button + full-screen popup)
+        'View full replace diff': '檢視完整替換差異',
+        'Replace diff — previous vs current': '替換差異 —— 舊版本 vs 新版本',
+        'This is the full structural diff between the version you were using and the version you just imported. Use it to decide what to migrate; the chat below carries the same information for the AI.': '這裡呈現的是你先前使用的版本與你剛剛匯入的新版本之間的完整結構化差異。用它來判斷哪些內容需要遷移；下方對話中的 AI 也拿到了同一份資訊。',
+        'Close': '關閉',
+        'No structural changes detected between the previous version and the new one.': '未偵測到舊版本與新版本之間的結構性差異。',
+        'Character card: ${0} → ${1}': '角色卡：${0} → ${1}',
+        'Character card': '角色卡',
+        'No character-card fields changed.': '角色卡欄位未發生變化。',
+        'previous': '舊',
+        'current': '新',
+        '(unnamed)': '（未命名）',
+        'World book: ${0} → ${1}': '世界書：${0} → ${1}',
+        'World book: ${0}': '世界書：${0}',
+        'World book': '世界書',
+        'added': '新增',
+        'removed': '刪除',
+        'changed': '修改',
+        'unchanged': '未變',
+        'Removed entries (${0})': '被刪除的條目（${0}）',
+        'Added entries (${0})': '新增的條目（${0}）',
+        'Changed entries (${0})': '發生修改的條目（${0}）',
+        'Only in previous': '僅在舊版本',
+        'Only in current': '僅在新版本',
+        'Changed': '已修改',
+        'Fields changed: ${0}': '發生變化的欄位：${0}',
+        '(untitled entry)': '（未命名條目）',
+        '(no entry data)': '（無條目資料）',
+        'keys: ${0}': '關鍵詞：${0}',
+        'No world-book entries added, removed, or changed.': '世界書條目沒有新增、刪除或修改。',
+        '(no human-readable changes detected)': '（未偵測到可讀差異）',
+        'You are running a post-replace iteration. The user replaced their character card with a new version. Your job is to help the user reconcile the previous version (prev, the one they were actually using) with the new version (next, the one they just imported) — but DO NOT touch the card or world book on this first turn.': '你現在處於「替換角色卡之後」的迭代流程。使用者剛剛把角色卡更新為新版本。你的工作是幫使用者把舊版本（prev，使用者之前一直在用的）和新版本（next，剛匯入的）做調和。但本輪不要動角色卡或世界書。',
+        'Direction convention used throughout this seed message and the diffs below:': '本條訊息及下方差異中使用的方向約定：',
+        '- `prev` / "previous" / 旧 = the version the user was actually using until just now. May contain edits, additions, and refinements the user made by hand.': '- `prev` / "previous" / 舊 = 使用者在替換之前一直在使用的版本，可能包含使用者手工新增、修改、打磨過的內容。',
+        '- `next` / "current" / 新 = the version that was just imported. Treat this as the new baseline.': '- `next` / "current" / 新 = 剛剛匯入的新版本，作為新的基線。',
+        'This first turn — REVIEW ONLY, no tool calls:': '本輪——只做審閱，不呼叫任何工具：',
+        '1. Read the diff below and summarize for the user what actually changed between prev and next (card fields + world book entries).': '1. 閱讀下方差異，向使用者總結 prev 和 next 之間到底發生了什麼變化（角色卡欄位 + 世界書條目）。',
+        '2. Flag specific entries / fields where prev contains user-curated content that next does not have, or has in a regressed form — those are migration candidates.': '2. 標出 prev 中有、next 中缺失或退化的、使用者手工 curate 過的欄位／條目——這些是遷移候選。',
+        '3. Propose a concrete reconciliation plan in plain text: which prev-only items would you migrate into next, which prev-vs-next conflicts you would keep as next, and anything you would leave to the user to decide.': '3. 用純文字給出具體的調和方案：哪些 prev-only 條目你會遷移到 next，哪些 prev-vs-next 衝突你會保留 next，哪些留給使用者決定。',
+        '4. End the turn with a plain text message and NO tool calls. The user will read your summary and either approve the plan, refine it, or ask for specific changes.': '4. 本輪以純文字訊息結束，不呼叫任何工具。使用者會讀你的總結，然後核准方案、調整方案、或要求具體修改。',
+        'Only on subsequent turns — after the user replies — apply the agreed changes with `cea_*` / `worldinfo_*` tools. When you do apply changes, follow the migration policy:': '只在後續輪次——使用者回覆之後——用 `cea_*` / `worldinfo_*` 工具落地已同意的修改。落地時遵守遷移原則：',
+        '- Migrate prev-only curated content into next.': '- 把 prev-only 的 curate 內容遷移到 next。',
+        '- Keep next\'s genuine improvements.': '- 保留 next 帶來的實際改進。',
+        '- On conflicts, prefer next unless prev is obviously hand-curated and richer.': '- 衝突時優先採用 next，除非 prev 明顯是手工打磨過且更豐富的版本。',
+        '- Never dump prev wholesale into next — that defeats the point of accepting a new version.': '- 不要把 prev 整體灌入 next ——那會讓「接受新版本」這件事失去意義。',
+        'Iteration AI prompt preset (params + prompt)': '迭代 AI 的提示詞預設',
+        'Iteration AI API preset (Connection profile)': '迭代 AI 的 API 預設',
         'Plain-text function-call mode': '純文本函數調用模式',
         'Tool-call retries on invalid/missing tool call (N)': '工具調用重試次數（無效/缺失時）',
         'Custom System Prompts (advanced)': '自訂系統提示詞（進階）',
@@ -327,6 +608,18 @@ function registerLocaleData() {
         'After': '修改後',
         'Line diff': '逐行差異',
         'Line diff (+${0} -${1})': '逐行差異（+${0} -${1}）',
+        'Reorder ${0}': '重排 ${0}',
+        '"${0}": [${1}] → [${2}]': '「${0}」：[${1}] → [${2}]',
+        '[${0}] → [${1}]': '[${0}] → [${1}]',
+        'Insert into ${0}': '向 ${0} 插入',
+        '+ "${0}" (${1})': '+ 「${0}」（${1}）',
+        '+ (${0})': '+ （${0}）',
+        'Remove from ${0}': '從 ${0} 移除',
+        '− "${0}" (at [${1}])': '− 「${0}」（位於 [${1}]）',
+        '− at [${0}]': '− 位於 [${0}]',
+        'after ${0}': '在 ${0} 之後',
+        'before ${0}': '在 ${0} 之前',
+        'at end': '在末尾',
         'Expand diff': '放大查看',
         'Close expanded diff': '關閉放大視圖',
         '...(${0} more lines)': '...（還有 ${0} 行）',
@@ -477,6 +770,53 @@ function registerLocaleData() {
         'Lorebook': '世界書',
         'Diff vs reference': '與參考對比',
         'Pick a reference from the toolbar to compare.': '從工具列選擇參考以進行對比。',
+        // Patch-storage conflict UI (shared keys).
+        'Cannot undo this change: the preset has been modified elsewhere.':
+            '無法回退此次修改：預設的相關內容已經發生改變。',
+        'Cannot undo this change: the memory graph schema has been modified elsewhere.':
+            '無法回退此次修改：記憶圖譜的相關內容已經發生改變。',
+        'Cannot undo this change: the character card has been modified elsewhere.':
+            '無法回退此次修改：角色卡的相關內容已經發生改變。',
+        'Cannot undo this change: the world book has been modified elsewhere.':
+            '無法回退此次修改：世界書的相關內容已經發生改變。',
+        'Cannot undo this change: the profile has been modified elsewhere.':
+            '無法回退此次修改：設定檔的相關內容已經發生改變。',
+        'Cannot undo this change: the skills have been modified elsewhere.':
+            '無法回退此次修改：技能的相關內容已經發生改變。',
+        'Cannot show details for this change: related content has been modified.':
+            '無法顯示此步的修改詳情：相關內容已經發生改變。',
+        'Cannot continue editing in this session: the underlying content has changed. Please start a new session.':
+            '無法繼續在此次會話中修改：基礎內容已變化，請新建會話。',
+        'Discard this step anyway': '仍然丟棄此步',
+        'Export change details': '匯出修改詳情',
+        'View raw record': '檢視原始記錄',
+        'Session "${0}" cannot be migrated to the new format. It has been skipped and is unavailable.':
+            '會話「${0}」無法遷移到新格式，已跳過，該會話不可用。',
+        // Character editor sidecar write-failure toasts — reason-aware
+        // surfaces from formatCharacterStateWriteError.
+        'Failed to save character editor changes (invalid request).': '儲存角色編輯器變更失敗（請求無效）。',
+        'Failed to save character editor changes (no active character).': '儲存角色編輯器變更失敗（沒有活動角色）。',
+        'Failed to save character editor changes (invalid commit).': '儲存角色編輯器變更失敗（提交無效）。',
+        'Character editor storage destroyed, reload the page.': '角色編輯器儲存已銷毀，請重新整理頁面。',
+        'Failed to save character editor changes (storage conflict, try again).': '儲存角色編輯器變更失敗（儲存衝突，請重試）。',
+        'Failed to save character editor changes (server error).': '儲存角色編輯器變更失敗（伺服器錯誤）。',
+        'Failed to save character editor changes (network error).': '儲存角色編輯器變更失敗（網路錯誤）。',
+        'Failed to save character editor changes (storage corrupted, reload chat).': '儲存角色編輯器變更失敗（儲存已損毀，請重新載入聊天）。',
+        'Failed to save character editor changes (disk write failed).': '儲存角色編輯器變更失敗（磁碟寫入失敗）。',
+        'Failed to save character editor changes.': '儲存角色編輯器變更失敗。',
+        // CardApp Studio session-write toasts — reason-aware surfaces from
+        // formatSaveSessionsError (studio.js).
+        'Failed to save CardApp Studio session (invalid request).': '儲存 CardApp Studio 會話失敗（請求無效）。',
+        'Failed to save CardApp Studio session (no active character).': '儲存 CardApp Studio 會話失敗（沒有活動角色）。',
+        'Failed to save CardApp Studio session (invalid commit).': '儲存 CardApp Studio 會話失敗（提交無效）。',
+        'CardApp Studio storage destroyed, reload the page.': 'CardApp Studio 儲存已銷毀，請重新整理頁面。',
+        'Failed to save CardApp Studio session (storage conflict, try again).': '儲存 CardApp Studio 會話失敗（儲存衝突，請重試）。',
+        'Failed to save CardApp Studio session (server error).': '儲存 CardApp Studio 會話失敗（伺服器錯誤）。',
+        'Failed to save CardApp Studio session (network error).': '儲存 CardApp Studio 會話失敗（網路錯誤）。',
+        'Failed to save CardApp Studio session (storage corrupted, reload chat).': '儲存 CardApp Studio 會話失敗（儲存已損毀，請重新載入聊天）。',
+        'Failed to save CardApp Studio session (disk write failed).': '儲存 CardApp Studio 會話失敗（磁碟寫入失敗）。',
+        'Failed to save CardApp Studio session.': '儲存 CardApp Studio 會話失敗。',
+        'CardApp Studio reverted to its standalone UI. Brief iteration-studio sessions cleared — files on disk unchanged.': 'CardApp Studio 已還原為獨立介面。已清空過渡迭代版的會話——磁碟上的檔案保持不變。',
  });
 }
 
@@ -560,7 +900,6 @@ function ensureSettings() {
     delete settings.plainTextFunctionCallMode;
     settings.toolCallRetryMax = Math.max(0, Math.min(10, Math.floor(Number(settings.toolCallRetryMax || defaultSettings.toolCallRetryMax) || 0)));
     settings.maxJournalEntries = Math.max(20, Math.min(500, Number(settings.maxJournalEntries || defaultSettings.maxJournalEntries)));
-    settings.useStreamingTransport = Boolean(settings.useStreamingTransport);
     settings.editorIterationSystemPrompt = String(settings.editorIterationSystemPrompt || '').trim() || DEFAULT_EDITOR_ITERATION_SYSTEM_PROMPT;
     settings.cardAppStudioSystemPrompt = String(settings.cardAppStudioSystemPrompt || '').trim() || DEFAULT_CARDAPP_STUDIO_SYSTEM_PROMPT;
 }
@@ -735,11 +1074,36 @@ function getCharacterOperationStateKey(context, avatar = '') {
 }
 
 async function getOperationStateSidecar(context, avatar) {
-    return await getCharacterState(avatar, MODULE_NAME);
+    const result = await getCharacterState(avatar, MODULE_NAME);
+    // Envelope: `{ok, state}` on success or empty miss; `{ok: false, reason,
+    // hint}` on transport/HTTP/validation failure. Read failures fall back to
+    // an empty state so the editor still opens — the next persist will
+    // overwrite the sidecar with a fresh journal.
+    if (!result?.ok) {
+        if (result?.reason) {
+            // eslint-disable-next-line no-console
+            console.warn(`[character-editor-assistant] operation-state read failed: ${result.reason} ${result.hint || ''}`);
+        }
+        return null;
+    }
+    return result.state;
 }
 
 async function setOperationStateSidecar(context, avatar, state) {
-    await setCharacterState(avatar, MODULE_NAME, clone(state));
+    // Caller (persistOperationState) has already computed the full next state,
+    // so the reducer returns it verbatim. updateCharacterState still diffs
+    // against the server snapshot and ships only the changed slice on the wire.
+    //
+    // This write is user-initiated (delete history record / clear history /
+    // approve change) — throw on hard failure so the caller can surface a
+    // reason-aware toast and roll back its optimistic UI state.
+    const result = await updateCharacterState(avatar, MODULE_NAME, () => clone(state));
+    if (!result?.ok) {
+        const message = formatCharacterStateWriteError(result?.reason);
+        // eslint-disable-next-line no-console
+        console.warn(`[character-editor-assistant] operation-state write failed: ${result?.reason} ${result?.hint || ''}`);
+        throw new Error(message);
+    }
 }
 
 async function loadOperationState(context, { force = false, avatar = '' } = {}) {
@@ -879,7 +1243,18 @@ function normalizeCharacterEditorSessionStore(rawStore) {
 }
 
 async function loadCharacterEditorSessionStore(context, avatar) {
-    const raw = await getCharacterState(avatar, CHARACTER_EDITOR_SESSION_NAMESPACE);
+    const result = await getCharacterState(avatar, CHARACTER_EDITOR_SESSION_NAMESPACE);
+    // Read failures fall back to an empty store so the popup still opens.
+    // Hard failures are logged so devs can chase persistence issues without
+    // the UI swallowing them silently.
+    if (!result?.ok) {
+        if (result?.reason) {
+            // eslint-disable-next-line no-console
+            console.warn(`[character-editor-assistant] session-store read failed: ${result.reason} ${result.hint || ''}`);
+        }
+        return normalizeCharacterEditorSessionStore(createEmptyCharacterEditorSessionStore());
+    }
+    const raw = result.state;
     return normalizeCharacterEditorSessionStore(raw || createEmptyCharacterEditorSessionStore());
 }
 
@@ -900,7 +1275,18 @@ async function loadCharacterEditorSessionStore(context, avatar) {
  */
 export async function readLegacyCeaEditorSessions(context, avatar) {
     try {
-        const raw = await getCharacterState(avatar, CHARACTER_EDITOR_SESSION_NAMESPACE);
+        const result = await getCharacterState(avatar, CHARACTER_EDITOR_SESSION_NAMESPACE);
+        // Best-effort legacy migration read — any envelope failure (or a thrown
+        // surprise from a non-conforming stub) falls through to `[]` so the
+        // unified popup never blocks on a recoverable read error.
+        if (!result?.ok) {
+            if (result?.reason) {
+                // eslint-disable-next-line no-console
+                console.warn(`[character-editor-assistant] legacy session read failed: ${result.reason} ${result.hint || ''}`);
+            }
+            return [];
+        }
+        const raw = result.state;
         const sessions = Array.isArray(raw?.sessions) ? raw.sessions : [];
         // Return a shallow clone so downstream mutation can't corrupt the
         // persisted card state if the migrator decides to mutate-in-place.
@@ -916,8 +1302,8 @@ export async function readLegacyCeaEditorSessions(context, avatar) {
  * Read the raw legacy character-iteration popup session bucket for an avatar.
  *
  * The deleted CHARACTER_REPLACED auto-popup persisted sessions to
- * `extension_settings.character_editor_assistant.popupSessionsV2[char_<avatar>]`
- * (Stage 2 spec). After M3 removed that popup, those sessions became orphans
+ * `extension_settings.character_editor_assistant.popupSessionsV2[char_<avatar>]`.
+ * After that popup was removed, those sessions became orphans
  * the new unified-popup migration ignored. This reader gives the migrator a
  * second source so that history is recovered on first open.
  *
@@ -960,11 +1346,20 @@ export async function readLegacyCharIterPopupSessions(context, avatar) {
 }
 
 async function persistCharacterEditorSessionStore(context, avatar, store) {
-    await setCharacterState(
-        avatar,
-        CHARACTER_EDITOR_SESSION_NAMESPACE,
-        normalizeCharacterEditorSessionStore(store),
-    );
+    const next = normalizeCharacterEditorSessionStore(store);
+    // See setOperationStateSidecar — caller already produced the full bundle;
+    // updateCharacterState's diff cuts the wire payload to just what changed.
+    //
+    // Session writes are user-initiated (send / save / load / delete in the
+    // chat popup), so throw on hard failure with a reason-aware message and
+    // let the caller toast.
+    const result = await updateCharacterState(avatar, CHARACTER_EDITOR_SESSION_NAMESPACE, () => next);
+    if (!result?.ok) {
+        const message = formatCharacterStateWriteError(result?.reason);
+        // eslint-disable-next-line no-console
+        console.warn(`[character-editor-assistant] session-store write failed: ${result?.reason} ${result?.hint || ''}`);
+        throw new Error(message);
+    }
 }
 
 function upsertCharacterEditorSession(store, session) {
@@ -1362,7 +1757,7 @@ export async function commitLorebookOperations(bookName, liveBook, edits, opts =
     const after = result.newLive || before;
     let persisted = false;
     if (clean.length > 0 && !lodash.isEqual(before, after)) {
-        await context.saveWorldInfo(safeName, after, true);
+        await context.saveWorldInfo(safeName, after, true, { refreshEditor: true });
         persisted = true;
     }
     return { applied: clean.length, conflicts, alreadyDone, persisted };
@@ -1430,11 +1825,11 @@ async function ensureLorebookExists(context, desiredName, fallbackName = 'Charac
     if (loaded && typeof loaded === 'object') {
         if (!loaded.entries || typeof loaded.entries !== 'object') {
             loaded.entries = {};
-            await context.saveWorldInfo(safeName, loaded, true);
+            await context.saveWorldInfo(safeName, loaded, true, { refreshEditor: true });
         }
         return safeName;
     }
-    await context.saveWorldInfo(safeName, { entries: {} }, true);
+    await context.saveWorldInfo(safeName, { entries: {} }, true, { refreshEditor: true });
     return safeName;
 }
 
@@ -1931,6 +2326,205 @@ async function getCharacterEditorLorebookEntries(context, args = {}) {
     };
 }
 
+/**
+ * Compute the after-image for an `update_lorebook_entry` proposal without
+ * touching disk. The iter-studio's lorebook-approval flow calls this from
+ * the inline-executed tool path, then renders the {before, after} pair as
+ * a pending diff card for the user to approve or reject. On Apply the
+ * approved after-image is written via {@link applyCharacterEditorLorebookCommit}.
+ *
+ * @returns {{ ok: true, book_name: string, uid: number, kind: 'update',
+ *             before: object, after: object, updated_fields: string[] }}
+ */
+async function computeCharacterEditorLorebookUpdate(context, args = {}) {
+    const bookName = String(args?.book_name || '').trim();
+    if (!bookName) {
+        throw new Error(`${TOOL_NAMES.UPDATE_ENTRY} requires book_name.`);
+    }
+    const uid = asFiniteInteger(args?.uid, null);
+    if (!Number.isInteger(uid) || uid < 0) {
+        throw new Error(`${TOOL_NAMES.UPDATE_ENTRY} requires a non-negative integer uid.`);
+    }
+    const patch = args?.patch;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new Error(`${TOOL_NAMES.UPDATE_ENTRY} requires a patch object.`);
+    }
+    const patchKeys = Object.keys(patch);
+    if (patchKeys.length === 0) {
+        throw new Error(`${TOOL_NAMES.UPDATE_ENTRY} patch must contain at least one field.`);
+    }
+    const data = await context.loadWorldInfo(bookName);
+    if (!data) {
+        throw new Error(`World book "${bookName}" not found.`);
+    }
+    const entry = data.entries?.[uid];
+    if (!entry) {
+        throw new Error(`Entry uid ${uid} not found in "${bookName}".`);
+    }
+    // Deep-clone via structuredClone so the proposal carries an independent
+    // before-snapshot and the after image cannot mutate the cached entry.
+    const before = structuredClone(entry);
+    const after = structuredClone(entry);
+    Object.assign(after, patch);
+    // uid is the address, not a payload field — guard against patches that
+    // try to rewrite it.
+    after.uid = uid;
+    return {
+        ok: true,
+        book_name: bookName,
+        uid,
+        kind: 'update',
+        before,
+        after,
+        updated_fields: patchKeys.filter(k => k !== 'uid'),
+    };
+}
+
+/**
+ * Compute the after-image for a `str_replace_in_lorebook_entry` proposal
+ * without touching disk. Validates the unique-match contract (oldString
+ * must appear exactly once in the entry's current content unless
+ * `replaceAll` is true). On Apply the approved after-image is written via
+ * {@link applyCharacterEditorLorebookCommit}.
+ *
+ * @returns {{ ok: true, book_name: string, uid: number, kind: 'str_replace',
+ *             before: object, after: object, replaced_chars: number, new_chars: number }}
+ */
+async function computeCharacterEditorLorebookStrReplace(context, args = {}) {
+    const bookName = String(args?.book_name || '').trim();
+    if (!bookName) {
+        throw new Error(`${TOOL_NAMES.STR_REPLACE_IN_ENTRY} requires book_name.`);
+    }
+    const uid = asFiniteInteger(args?.uid, null);
+    if (!Number.isInteger(uid) || uid < 0) {
+        throw new Error(`${TOOL_NAMES.STR_REPLACE_IN_ENTRY} requires a non-negative integer uid.`);
+    }
+    if (typeof args?.oldString !== 'string' || args.oldString.length === 0) {
+        throw new Error(`${TOOL_NAMES.STR_REPLACE_IN_ENTRY} requires a non-empty oldString.`);
+    }
+    if (typeof args?.newString !== 'string') {
+        throw new Error(`${TOOL_NAMES.STR_REPLACE_IN_ENTRY} requires newString (use an empty string to delete).`);
+    }
+    const replaceAll = Boolean(args?.replaceAll);
+    const data = await context.loadWorldInfo(bookName);
+    if (!data) {
+        throw new Error(`World book "${bookName}" not found.`);
+    }
+    const entry = data.entries?.[uid];
+    if (!entry) {
+        throw new Error(`Entry uid ${uid} not found in "${bookName}".`);
+    }
+    const content = String(entry.content ?? '');
+    const firstIdx = content.indexOf(args.oldString);
+    if (firstIdx === -1) {
+        throw new Error(`oldString not found in entry ${uid} of "${bookName}".`);
+    }
+    if (!replaceAll && content.indexOf(args.oldString, firstIdx + args.oldString.length) !== -1) {
+        // Refuse multi-site edits — caller must narrow oldString to a unique
+        // match (or opt in via replaceAll). Same contract Anthropic's
+        // str_replace_based_edit_tool uses.
+        throw new Error(`oldString occurs more than once in entry ${uid} of "${bookName}"; narrow it to a unique substring or pass replaceAll: true.`);
+    }
+    const before = structuredClone(entry);
+    const after = structuredClone(entry);
+    const nextContent = replaceAll
+        ? content.split(args.oldString).join(args.newString)
+        : content.slice(0, firstIdx) + args.newString + content.slice(firstIdx + args.oldString.length);
+    after.content = nextContent;
+    after.uid = uid;
+    return {
+        ok: true,
+        book_name: bookName,
+        uid,
+        kind: 'str_replace',
+        before,
+        after,
+        replaced_chars: args.oldString.length,
+        new_chars: args.newString.length,
+    };
+}
+
+/**
+ * Commit an approved lorebook-edit proposal to disk. Loads the book, copies
+ * the supplied `after` entry into `data.entries[uid]` (preserving uid as the
+ * address), and saves. Iter-studio's Apply path calls this once per approved
+ * pending edit, sequentially; if a commit throws the caller logs + halts
+ * (no rollback across entries — successive WorldInfo writes are independent
+ * file ops, and a partial commit just leaves the on-disk book at the state
+ * of the last successful entry).
+ *
+ * @param {object} context  SillyTavern context (provides load/saveWorldInfo).
+ * @param {object} arg
+ * @param {string} arg.book_name
+ * @param {number} arg.uid
+ * @param {object} arg.after  Full entry shape (deep-cloned from the proposal
+ *                            so concurrent edits in the popup cannot leak in).
+ * @returns {Promise<{ ok: true, book_name: string, uid: number }>}
+ */
+export async function applyCharacterEditorLorebookCommit(context, { book_name, uid, after } = {}) {
+    const bookName = String(book_name || '').trim();
+    if (!bookName) {
+        throw new Error('applyCharacterEditorLorebookCommit: book_name is required.');
+    }
+    if (!Number.isInteger(uid) || uid < 0) {
+        throw new Error('applyCharacterEditorLorebookCommit: uid must be a non-negative integer.');
+    }
+    if (!after || typeof after !== 'object' || Array.isArray(after)) {
+        throw new Error('applyCharacterEditorLorebookCommit: after must be an object.');
+    }
+    const data = await context.loadWorldInfo(bookName);
+    if (!data) {
+        throw new Error(`World book "${bookName}" not found.`);
+    }
+    const entry = data.entries?.[uid];
+    if (!entry) {
+        throw new Error(`Entry uid ${uid} not found in "${bookName}".`);
+    }
+    // Merge after over the live entry rather than wholesale-replacing the
+    // reference — preserves any non-payload bookkeeping fields the WorldInfo
+    // runtime may have stamped between proposal time and Apply time.
+    Object.assign(entry, after);
+    entry.uid = uid;
+    await context.saveWorldInfo(bookName, data, true, { refreshEditor: true });
+    return { ok: true, book_name: bookName, uid };
+}
+
+/**
+ * Apply-time commit that re-derives the after-image from the proposal's
+ * original tool args against the entry's CURRENT on-disk state, then
+ * writes once. This is the path the iter-studio approval flow uses so
+ * that:
+ *
+ *   1. Multiple approved proposals targeting the same book#uid chain
+ *      correctly (proposal B's mutation lands on top of proposal A's
+ *      already-committed mutation, rather than B's stale `after` snapshot
+ *      clobbering A's change).
+ *   2. Concurrent drift (a parallel session edited the book between
+ *      proposal time and Apply time) surfaces as a fresh validation
+ *      error — for `str_replace`, the unique-match guard fires; for
+ *      `update`, the shallow merge still lands but on the current
+ *      content rather than the proposal author's expectation.
+ *
+ * The proposal's `kind` and original `args` are required; the snapshot
+ * `after` captured at proposal time is intentionally NOT passed here.
+ */
+export async function applyCharacterEditorLorebookProposal(context, { kind, args } = {}) {
+    const safeArgs = (args && typeof args === 'object') ? args : {};
+    let computed;
+    if (kind === 'update') {
+        computed = await computeCharacterEditorLorebookUpdate(context, safeArgs);
+    } else if (kind === 'str_replace') {
+        computed = await computeCharacterEditorLorebookStrReplace(context, safeArgs);
+    } else {
+        throw new Error(`applyCharacterEditorLorebookProposal: unknown kind "${kind}"`);
+    }
+    return applyCharacterEditorLorebookCommit(context, {
+        book_name: computed.book_name,
+        uid: computed.uid,
+        after: computed.after,
+    });
+}
+
 function createCharacterEditorLorebookToolApi(context, { avatar = '' } = {}) {
     const toolNames = Object.freeze({
         LIST: TOOL_NAMES.LIST_ENTRIES,
@@ -2034,7 +2628,52 @@ function createCharacterEditorLorebookToolApi(context, { avatar = '' } = {}) {
     };
 }
 
-function buildCharacterEditorSimulationSourceMessages(context, {
+/**
+ * Helper-tool API for lorebook write *proposals* (update + str_replace).
+ * Used by iter popups whose Apply path is approval-gated — invoking a tool
+ * here NEVER touches disk. The dispatcher returns a {before, after, kind}
+ * envelope that the popup captures as a pending diff card; commits happen
+ * only when the user clicks Apply, via {@link applyCharacterEditorLorebookCommit}.
+ *
+ * The tool schemas are owned by `iteration-library/tools/lorebook-writes.js`
+ * — this api only owns the legacy wire-name dispatch.
+ */
+function createCharacterEditorLorebookWriteToolApi(context, { avatar = '' } = {}) {
+    const toolNames = Object.freeze({
+        UPDATE: TOOL_NAMES.UPDATE_ENTRY,
+        STR_REPLACE: TOOL_NAMES.STR_REPLACE_IN_ENTRY,
+    });
+    return {
+        toolNames,
+        // No schemas here on purpose — popups that splice these tools take
+        // the OpenAI defs from iteration-library/tools/lorebook-writes.js,
+        // which is the single source of truth for the model-facing shape.
+        // Kept as an empty function so api-shape guards that check for
+        // `typeof api.getToolDefs === 'function'` still pass.
+        getToolDefs: () => [],
+        isToolName: (name) => {
+            const normalized = String(name || '').trim();
+            return normalized === toolNames.UPDATE || normalized === toolNames.STR_REPLACE;
+        },
+        invoke: async (call) => {
+            const name = String(call?.name || '').trim();
+            const args = call?.args && typeof call.args === 'object' ? call.args : {};
+            // Proposal mode: returns {before, after, kind, ...} without
+            // touching disk. The iter-studio captures the result, renders
+            // it as a pending diff card for user approval, and only commits
+            // via applyCharacterEditorLorebookCommit at Apply time.
+            if (name === toolNames.UPDATE) {
+                return await computeCharacterEditorLorebookUpdate(context, args);
+            }
+            if (name === toolNames.STR_REPLACE) {
+                return await computeCharacterEditorLorebookStrReplace(context, args);
+            }
+            throw new Error(`Unsupported character editor lorebook write tool: ${name}`);
+        },
+    };
+}
+
+export function buildCharacterEditorSimulationSourceMessages(context, {
     text = '',
     messages = null,
 } = {}) {
@@ -2055,7 +2694,8 @@ function buildCharacterEditorSimulationSourceMessages(context, {
         };
     }
 
-    const currentChatMessages = normalizeWorldInfoResolverMessages(Array.isArray(context?.chat) ? context.chat : [])
+    const currentChatMessages = readPluginFloors(context, { roles: ['user', 'assistant'] })
+        .map(floorRecordToTaskMessage)
         .filter(message => message && typeof message === 'object' && String(message.content ?? '').trim());
     return {
         mode: 'text',
@@ -2077,7 +2717,7 @@ function createCharacterEditorSimulateToolApi(context) {
                 type: 'function',
                 function: {
                     name: toolNames.SIMULATE,
-                    description: 'Simulate current prompt assembly with character card and world info. Prefer text to append one user turn to the current chat. Use messages only when the user explicitly supplied a structured message array.',
+                    description: 'Simulate the current card under the live chat, world info, and preset. Pass text=<user turn> and the simulator appends it to the active chat, runs a real (non-persisted) generation, and opens a popup for the user to review. The messages mode is currently unsupported by the generation backend; pass text instead.',
                     parameters: {
                         type: 'object',
                         properties: {
@@ -2109,6 +2749,17 @@ function createCharacterEditorSimulateToolApi(context) {
         isToolName: (name) => String(name || '').trim() === toolNames.SIMULATE,
         invoke: async (call) => {
             const args = call?.args && typeof call.args === 'object' ? call.args : {};
+            // SillyTavern's context.t is the template-tag function
+            // t(strings, ...values); the simulation-review module needs a
+            // (key, fallback)-shaped helper. context.translate(text, key)
+            // looks the fallback string up by key and returns the
+            // fallback unchanged when no translation exists.
+            const translateFn = typeof context?.translate === 'function'
+                ? context.translate
+                : (typeof globalThis !== 'undefined' && globalThis.__i18n && typeof globalThis.__i18n.translate === 'function'
+                    ? globalThis.__i18n.translate
+                    : null);
+            const i18nFn = (k, fb) => (translateFn ? translateFn(fb || k, k) : (fb || k));
             const source = buildCharacterEditorSimulationSourceMessages(context, {
                 text: String(args.text || '').trim(),
                 messages: Array.isArray(args.messages) ? args.messages : null,
@@ -2116,31 +2767,139 @@ function createCharacterEditorSimulateToolApi(context) {
             if (source.messages.length === 0) {
                 throw new Error(`${toolNames.SIMULATE} requires either text or messages.`);
             }
+            if (source.mode === 'messages') {
+                return {
+                    ok: false,
+                    toolResultText: buildCharacterEditorSimulationErrorResult(new Error(
+                        'simulate_prompt does not support the messages-mode input under the current generation backend. Pass text=<single user turn> and the simulator will append it to the live chat.',
+                    )),
+                };
+            }
             if (typeof context?.buildPresetAwarePromptMessages !== 'function') {
                 throw new Error('Prompt preset assembly is unavailable.');
             }
 
-            const runtimeWorldInfo = typeof context?.resolveWorldInfoForMessages === 'function'
-                ? await context.resolveWorldInfoForMessages(source.messages, {
-                    type: 'quiet',
-                    fallbackToCurrentChat: false,
-                    postActivationHook: rewriteDepthWorldInfoToAfterWithNotes,
-                })
-                : {};
-            const promptMessages = context.buildPresetAwarePromptMessages({
-                messages: source.messages,
-                envelopeOptions: {
-                    includeCharacterCard: true,
-                    api: String(context?.mainApi || 'openai').trim() || 'openai',
+            const runOneCeaSimulationAttempt = async () => {
+                const runtimeWorldInfo = typeof context?.resolveWorldInfoForMessages === 'function'
+                    ? await context.resolveWorldInfoForMessages(source.messages, {
+                        type: 'quiet',
+                        fallbackToCurrentChat: false,
+                        postActivationHook: rewriteDepthWorldInfoToAfterWithNotes,
+                    })
+                    : {};
+
+                // Subscribe to CHAT_COMPLETION_PROMPT_READY during the real
+                // generateQuietPrompt call so the popup's assembledPrompt
+                // reflects the actual prompt array the model receives —
+                // including token-budget pruning, system-message squashing,
+                // and any extension-driven mutation. Register the listener
+                // last so it fires after extension hooks (those typically
+                // register with `on`, not `makeLast`). If capture fails, we
+                // fall back to the parallel buildPresetAwarePromptMessages
+                // path below so the popup still renders something.
+                const src = context?.eventSource ?? null;
+                const eventName = context?.eventTypes?.CHAT_COMPLETION_PROMPT_READY
+                    ?? 'chat_completion_prompt_ready';
+                let capturedPromptArray = null;
+                const listener = (eventData) => {
+                    const chat = Array.isArray(eventData) ? eventData : eventData?.chat;
+                    if (!Array.isArray(chat)) return;
+                    try { capturedPromptArray = structuredClone(chat); }
+                    catch { capturedPromptArray = chat; }
+                };
+                const registerLast = src && typeof src.makeLast === 'function'
+                    ? src.makeLast.bind(src)
+                    : src?.on?.bind(src);
+                if (registerLast) registerLast(eventName, listener);
+
+                // Run the real (non-persisting) generation so the popup
+                // shows the model's actual output, not just the assembled
+                // prompt. generateQuietPrompt routes through Generate('quiet'),
+                // which executes the full pipeline (WI, regex, depth, preset,
+                // group routing) without writing the result to chat.
+                const lastUserMsg = source.messages.slice().reverse().find(m => m.role === 'user' || m.is_user);
+                const quietPrompt = String(lastUserMsg?.content || lastUserMsg?.mes || '');
+                let finalOutput = '';
+                try {
+                    const generated = await generateQuietPrompt({
+                        quietPrompt,
+                        quietToLoud: false,
+                        skipWIAN: false,
+                        removeReasoning: false,
+                    });
+                    finalOutput = String(generated || '');
+                } finally {
+                    if (src && typeof src.removeListener === 'function') {
+                        try { src.removeListener(eventName, listener); } catch (_) { /* best-effort */ }
+                    }
+                }
+
+                let assembledPrompt;
+                let promptMessagesForCaller;
+                if (Array.isArray(capturedPromptArray) && capturedPromptArray.length > 0) {
+                    assembledPrompt = {
+                        systemPrompt: extractSystemFromCapturedPrompt(capturedPromptArray),
+                        messages: extractNonSystemFromCapturedPrompt(capturedPromptArray),
+                    };
+                    promptMessagesForCaller = capturedPromptArray;
+                } else {
+                    const promptMessages = context.buildPresetAwarePromptMessages({
+                        messages: source.messages,
+                        envelopeOptions: {
+                            includeCharacterCard: true,
+                            api: String(context?.mainApi || 'openai').trim() || 'openai',
+                        },
+                        runtimeWorldInfo,
+                    });
+                    assembledPrompt = {
+                        systemPrompt: extractSystemPromptForCharacterEditorSimulation(promptMessages),
+                        messages: extractNonSystemMessagesForCharacterEditorSimulation(promptMessages),
+                    };
+                    promptMessagesForCaller = promptMessages;
+                }
+
+                const worldInfoHits = extractWorldInfoHitsForCharacterEditorSimulation(runtimeWorldInfo);
+                const payload = {
+                    finalOutput,
+                    reasoning: '',
+                    assembledPrompt,
+                    worldInfoHits,
+                };
+                return { payload, worldInfoHits, promptMessages: promptMessagesForCaller, runtimeWorldInfo };
+            };
+
+            let firstAttempt;
+            try {
+                firstAttempt = await runOneCeaSimulationAttempt();
+            } catch (err) {
+                return {
+                    ok: false,
+                    toolResultText: buildCharacterEditorSimulationErrorResult(err),
+                };
+            }
+
+            const review = await openSimulationReview({
+                kind: 'cea',
+                payload: firstAttempt.payload,
+                worldInfoHits: firstAttempt.worldInfoHits,
+                i18n: i18nFn,
+                onRerun: async () => {
+                    const next = await runOneCeaSimulationAttempt();
+                    return { payload: next.payload, worldInfoHits: next.worldInfoHits };
                 },
-                runtimeWorldInfo,
             });
+
             return {
-                ok: true,
+                ok: review.ok,
+                cancelled: review.cancelled,
+                toolResultText: review.toolResultText,
+                // Legacy fields kept so any caller still inspecting them
+                // doesn't break. The new tagged-text envelope on
+                // toolResultText is the canonical workbench-LLM channel.
                 mode: source.mode,
                 sourceMessages: source.messages,
-                runtimeWorldInfo,
-                promptMessages,
+                runtimeWorldInfo: firstAttempt.runtimeWorldInfo,
+                promptMessages: firstAttempt.promptMessages,
             };
         },
     };
@@ -2152,6 +2911,33 @@ function clipLorebookDebugText(value, maxLength = 80) {
         return text;
     }
     return `${text.slice(0, maxLength)}…`;
+}
+
+function extractSystemPromptForCharacterEditorSimulation(promptMessages) {
+    if (!Array.isArray(promptMessages)) return '';
+    const first = promptMessages.find(m => (m?.role || '').toLowerCase() === 'system');
+    return String(first?.content || '');
+}
+
+function extractNonSystemMessagesForCharacterEditorSimulation(promptMessages) {
+    if (!Array.isArray(promptMessages)) return [];
+    return promptMessages
+        .filter(m => (m?.role || '').toLowerCase() !== 'system')
+        .map(m => ({ role: String(m?.role || ''), content: String(m?.content || '') }));
+}
+
+// World-info attribution for the simulation-review popup. The runtime
+// returned by resolveWorldInfoForMessages now carries an activatedEntries[]
+// array with per-entry book + comment names; we delegate to the shared
+// extractor in iteration-library/simulation-review/wi-hits.js so CEA and
+// CPA stay in sync. The shared helper falls back to walking the
+// pre-formatted text buckets if activatedEntries[] is absent (legacy host).
+function extractWorldInfoHitsForCharacterEditorSimulation(runtimeWorldInfo) {
+    return extractWorldInfoHitsFromRuntime(runtimeWorldInfo);
+}
+
+function buildCharacterEditorSimulationErrorResult(err) {
+    return `<simulation_result kind="cea" ok="false">\n\n<error reason="simulation_failed">\n${String(err?.message || err || '')}\n</error>\n\n</simulation_result>`;
 }
 
 function createCharacterEditorWorldBookListToolApi(context, { avatar = '' } = {}) {
@@ -2202,11 +2988,46 @@ function createCharacterEditorWorldBookListToolApi(context, { avatar = '' } = {}
                 for (const name of getChatWorldInfoNames(context?.chatMetadata)) push(name, 'chat');
             } catch { /* chat metadata may be unavailable */ }
 
-            if (Array.isArray(selected_world_info)) {
-                for (const name of selected_world_info) push(name, 'global');
+            const globalSelection = __ctx.chatWorldInfo.globalSelection;
+            if (Array.isArray(globalSelection)) {
+                for (const name of globalSelection) push(name, 'global');
             }
 
             return { books, sources };
+        },
+    };
+}
+
+/**
+ * Helper-tool API surfacing the shared `inspect_bound_preset` read tool
+ * (defined in `iteration-library/tools/character-presets-reads.js`) to the
+ * unified CEA editor. Shape matches the other helper-tool APIs built by
+ * this module: `{ toolNames, getToolDefs, isToolName, invoke }`.
+ *
+ * The shared executor returns `{ ok, result }` / `{ ok, error }` envelopes;
+ * this API unwraps `result` on ok and throws on failure so the legacy
+ * helper-tool runner's exception path surfaces the error, matching the
+ * contract sibling APIs use.
+ *
+ * `avatar` scopes lookups to the character being edited; when omitted the
+ * shared executor falls back to `context.characterId` (via
+ * `context.characters[context.characterId]`).
+ */
+function createCharacterEditorBoundPresetToolApi(context, { avatar = '' } = {}) {
+    const toolName = CHARACTER_PRESET_READ_TOOL_DEFS[0]?.function?.name || 'inspect_bound_preset';
+    return {
+        toolNames: Object.freeze({ INSPECT_BOUND_PRESET: toolName }),
+        getToolDefs: () => CHARACTER_PRESET_READ_TOOL_DEFS.slice(),
+        isToolName: (name) => isCharacterPresetReadTool(name),
+        invoke: async (call) => {
+            const out = await runCharacterPresetReadTool(
+                { id: call?.id, name: String(call?.name || ''), args: call?.args && typeof call.args === 'object' ? call.args : {} },
+                { context, avatar },
+            );
+            if (out?.ok) {
+                return out.result;
+            }
+            throw new Error(String(out?.error || 'inspect_bound_preset failed'));
         },
     };
 }
@@ -2217,6 +3038,7 @@ function renderLorebookSyncAnalysisMarkdown(markdownText) {
         return `<div class="cea_sync_analysis_empty">${escapeHtml(i18n('No analysis output.'))}</div>`;
     }
     try {
+        const converter = __ctx.markdownConverter;
         const html = converter?.makeHtml
             ? converter.makeHtml(source)
             : `<pre>${escapeHtml(source)}</pre>`;
@@ -2652,8 +3474,10 @@ export function buildCharacterEditorHelperApis(context, opts = {}) {
     const searchApi = getCharacterEditorSearchApi();
     return [
         createCharacterEditorLorebookToolApi(context, { avatar }),
+        createCharacterEditorLorebookWriteToolApi(context, { avatar }),
         createCharacterEditorSimulateToolApi(context),
         createCharacterEditorWorldBookListToolApi(context, { avatar }),
+        createCharacterEditorBoundPresetToolApi(context, { avatar }),
         ...(searchApi ? [searchApi] : []),
     ];
 }
@@ -2871,6 +3695,462 @@ function buildCharacterEditorOperationKey(operation) {
         return `${kind}:${keys}`;
     }
     return `${kind}:${JSON.stringify(operation?.args || {})}`;
+}
+
+const CHARACTER_DIFF_TOP_FIELDS = Object.freeze(['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'creator_notes', 'system_prompt', 'post_history_instructions']);
+const CHARACTER_DIFF_DATA_FIELDS = Object.freeze(['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'creator_notes', 'system_prompt', 'post_history_instructions']);
+const LOREBOOK_ENTRY_DIFF_FIELDS = Object.freeze(['comment', 'content', 'key', 'keysecondary', 'order', 'position', 'depth', 'disable', 'constant', 'selective', 'selectiveLogic', 'probability', 'useProbability', 'excludeRecursion', 'preventRecursion', 'delayUntilRecursion']);
+
+// Post-replace seed diffs feed the LLM's very first turn and drive the
+// entire reconciliation plan. Silent truncation here hid the actual
+// content of changed fields / entries so the model could only see "X
+// changed" without seeing what X changed *to* — which produced generic,
+// hand-wavy plans that couldn't reference specific curated lines. We
+// now render prev/next verbatim and let the model handle length. The
+// seed is a one-shot message; the context-window cost is bounded by
+// the card and lorebook themselves.
+function diffExcerpt(value) {
+    const text = String(value ?? '');
+    if (!text.trim()) return '(empty)';
+    return text;
+}
+
+function fieldsEqualForDiff(a, b) {
+    if (a === b) return true;
+    if (Array.isArray(a) && Array.isArray(b)) {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (String(a[i] ?? '') !== String(b[i] ?? '')) return false;
+        }
+        return true;
+    }
+    return String(a ?? '') === String(b ?? '');
+}
+
+function pickCharacterDiffFields(character) {
+    if (!character || typeof character !== 'object') return {};
+    const out = {};
+    for (const key of CHARACTER_DIFF_TOP_FIELDS) {
+        const value = character[key];
+        if (value !== undefined && value !== null && value !== '') {
+            out[key] = value;
+        }
+    }
+    const data = character.data && typeof character.data === 'object' ? character.data : {};
+    for (const key of CHARACTER_DIFF_DATA_FIELDS) {
+        const value = data[key];
+        if (value !== undefined && value !== null && value !== '') {
+            out[`data.${key}`] = value;
+        }
+    }
+    return out;
+}
+
+export function summarizeCharacterDiff(prevCharacter, nextCharacter) {
+    const prev = pickCharacterDiffFields(prevCharacter);
+    const next = pickCharacterDiffFields(nextCharacter);
+    const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
+    const lines = [];
+    // Multi-line prose fields (description / personality / scenario /
+    // first_mes / mes_example / creator_notes / system_prompt /
+    // post_history_instructions) get their prev/next values inside
+    // fenced blocks so the model sees the full unmodified text. Short
+    // scalar fields (like `name`) stay on inline arrow-diff lines.
+    const emitFieldDump = (key, prevVal, nextVal, kind /* 'changed' | 'added' | 'removed' */) => {
+        const prevText = String(prevVal ?? '');
+        const nextText = String(nextVal ?? '');
+        const multiline = prevText.includes('\n') || nextText.includes('\n') || prevText.length > 200 || nextText.length > 200;
+        let heading;
+        if (kind === 'changed') heading = i18nFormat('Field changed: ${0}', mdLiteral(key));
+        else if (kind === 'added') heading = i18nFormat('Field added: ${0}', mdLiteral(key));
+        else heading = i18nFormat('Field removed: ${0}', mdLiteral(key));
+        lines.push(`- ${heading}`);
+        if (multiline) {
+            if (kind !== 'added') {
+                lines.push('    - prev:');
+                lines.push('      ```');
+                lines.push(prevText || '(empty)');
+                lines.push('      ```');
+            }
+            if (kind !== 'removed') {
+                lines.push('    - next:');
+                lines.push('      ```');
+                lines.push(nextText || '(empty)');
+                lines.push('      ```');
+            }
+        } else {
+            if (kind !== 'added') lines.push(`    - prev: ${mdLiteral(prevText || '(empty)')}`);
+            if (kind !== 'removed') lines.push(`    - next: ${mdLiteral(nextText || '(empty)')}`);
+        }
+    };
+    for (const key of [...keys].sort()) {
+        const hadPrev = Object.prototype.hasOwnProperty.call(prev, key);
+        const hadNext = Object.prototype.hasOwnProperty.call(next, key);
+        if (hadPrev && hadNext) {
+            if (!fieldsEqualForDiff(prev[key], next[key])) {
+                emitFieldDump(key, prev[key], next[key], 'changed');
+            }
+        } else if (hadNext) {
+            emitFieldDump(key, undefined, next[key], 'added');
+        } else {
+            emitFieldDump(key, prev[key], undefined, 'removed');
+        }
+    }
+    return lines;
+}
+
+function summarizeLorebookEntryDiff(prevEntry, nextEntry) {
+    const prevNorm = normalizeLorebookEntryForSync(prevEntry, prevEntry?.uid);
+    const nextNorm = normalizeLorebookEntryForSync(nextEntry, nextEntry?.uid);
+    const changed = [];
+    for (const key of LOREBOOK_ENTRY_DIFF_FIELDS) {
+        if (!fieldsEqualForDiff(prevNorm[key], nextNorm[key])) {
+            changed.push(key);
+        }
+    }
+    return changed;
+}
+
+function entryLabel(entry) {
+    const comment = String(entry?.comment ?? '').trim();
+    if (comment) return diffExcerpt(comment);
+    const keys = Array.isArray(entry?.key) ? entry.key.filter(Boolean).join(', ') : '';
+    if (keys) return diffExcerpt(keys);
+    return '(no label)';
+}
+
+// Emit prev/next full text for a field-level per-uid diff. Multi-line
+// content stays as-is (no whitespace collapse) so the model sees the
+// user-curated structure verbatim — that's the whole point of the
+// reconciliation seed. Empty values render as `(empty)` so absence is
+// distinguishable from "same content".
+function appendPrevNextField(lines, label, prevVal, nextVal) {
+    lines.push(`    - ${label}: ${mdLiteral(String(label))}`);
+    lines.push('      prev:');
+    lines.push('      ```');
+    lines.push(String(prevVal ?? ''));
+    lines.push('      ```');
+    lines.push('      next:');
+    lines.push('      ```');
+    lines.push(String(nextVal ?? ''));
+    lines.push('      ```');
+}
+
+function renderLorebookEntryFullDump(lines, headingPrefix, uid, entry) {
+    const label = entryLabel(entry);
+    lines.push(`- ${i18nFormat('${0} (uid ${1}): ${2}', headingPrefix, uid, mdLiteral(label))}`);
+    const norm = normalizeLorebookEntryForSync(entry, entry?.uid);
+    for (const key of LOREBOOK_ENTRY_DIFF_FIELDS) {
+        const value = norm[key];
+        if (value == null) continue;
+        const isEmptyString = typeof value === 'string' && value === '';
+        const isEmptyArray = Array.isArray(value) && value.length === 0;
+        if (isEmptyString || isEmptyArray) continue;
+        if (key === 'content' || key === 'comment') {
+            lines.push(`    - ${mdLiteral(key)}:`);
+            lines.push('      ```');
+            lines.push(String(value ?? ''));
+            lines.push('      ```');
+        } else if (Array.isArray(value)) {
+            lines.push(`    - ${mdLiteral(key)}: ${mdLiteral(value.join(', '))}`);
+        } else {
+            lines.push(`    - ${mdLiteral(key)}: ${mdLiteral(String(value))}`);
+        }
+    }
+}
+
+export function summarizeLorebookDiff(prevSnapshot, nextLorebookData, prevBookName, nextBookName) {
+    const lines = [];
+    const prevName = String(prevBookName || '').trim();
+    const nextName = String(nextBookName || '').trim();
+    const prevLabel = prevName ? mdLiteral(prevName) : '`(none)`';
+    const nextLabel = nextName ? mdLiteral(nextName) : '`(none)`';
+    if (prevName !== nextName) {
+        lines.push(`- ${i18nFormat('Primary world book: ${0} → ${1}', prevLabel, nextLabel)}`);
+    }
+    const prevEntries = prevSnapshot && typeof prevSnapshot === 'object' && prevSnapshot.entries && typeof prevSnapshot.entries === 'object'
+        ? prevSnapshot.entries
+        : {};
+    const nextEntries = nextLorebookData && typeof nextLorebookData === 'object' && nextLorebookData.entries && typeof nextLorebookData.entries === 'object'
+        ? nextLorebookData.entries
+        : {};
+
+    if (prevName === nextName) {
+        // Same book name → uid identity is meaningful, diff per uid so
+        // the model sees exactly which entries were touched.
+        const uids = new Set([...Object.keys(prevEntries), ...Object.keys(nextEntries)]);
+        for (const uid of [...uids].sort((a, b) => Number(a) - Number(b))) {
+            const prevEntry = prevEntries[uid];
+            const nextEntry = nextEntries[uid];
+            if (prevEntry && !nextEntry) {
+                renderLorebookEntryFullDump(lines, i18n('Entry removed'), uid, prevEntry);
+            } else if (!prevEntry && nextEntry) {
+                renderLorebookEntryFullDump(lines, i18n('Entry added'), uid, nextEntry);
+            } else if (prevEntry && nextEntry) {
+                const changedFields = summarizeLorebookEntryDiff(prevEntry, nextEntry);
+                if (changedFields.length) {
+                    lines.push(`- ${i18nFormat('Entry changed (uid ${0}): ${1}', uid, mdLiteral(entryLabel(nextEntry)))}`);
+                    const prevNorm = normalizeLorebookEntryForSync(prevEntry, prevEntry?.uid);
+                    const nextNorm = normalizeLorebookEntryForSync(nextEntry, nextEntry?.uid);
+                    for (const key of changedFields) {
+                        const prevValRaw = prevNorm[key];
+                        const nextValRaw = nextNorm[key];
+                        const prevText = Array.isArray(prevValRaw) ? prevValRaw.join(', ') : String(prevValRaw ?? '');
+                        const nextText = Array.isArray(nextValRaw) ? nextValRaw.join(', ') : String(nextValRaw ?? '');
+                        if (key === 'content' || key === 'comment' || prevText.includes('\n') || nextText.includes('\n')) {
+                            appendPrevNextField(lines, key, prevText, nextText);
+                        } else {
+                            lines.push(`    - ${mdLiteral(key)}: \`${mdLiteral(prevText || '(empty)')}\` → \`${mdLiteral(nextText || '(empty)')}\``);
+                        }
+                    }
+                }
+            }
+        }
+        return lines;
+    }
+
+    // Different book names → uid identity is NOT meaningful (uid 5 in
+    // book A is unrelated to uid 5 in book B). Dump both sides in
+    // full so the model can do content-based reconciliation across
+    // the rename. This is verbose but it's the only faithful way to
+    // convey "here's everything you had, here's everything you have
+    // now, decide what to migrate".
+    const prevUids = Object.keys(prevEntries).sort((a, b) => Number(a) - Number(b));
+    const nextUids = Object.keys(nextEntries).sort((a, b) => Number(a) - Number(b));
+    if (prevUids.length > 0) {
+        lines.push('');
+        lines.push(`- ${i18nFormat('Previous world book ${0} (${1} entries):', prevLabel, String(prevUids.length))}`);
+        for (const uid of prevUids) {
+            renderLorebookEntryFullDump(lines, i18n('prev entry'), uid, prevEntries[uid]);
+        }
+    }
+    if (nextUids.length > 0) {
+        lines.push('');
+        lines.push(`- ${i18nFormat('Next world book ${0} (${1} entries):', nextLabel, String(nextUids.length))}`);
+        for (const uid of nextUids) {
+            renderLorebookEntryFullDump(lines, i18n('next entry'), uid, nextEntries[uid]);
+        }
+    }
+    return lines;
+}
+
+/**
+ * Resolve the "next" world book contents used for post-replace comparisons.
+ *
+ * The new card's authoritative book content is `nextCharacter.data.character_book`
+ * (V2/V3 spec slot). Read it directly via convertCharacterBook so the diff
+ * always compares against what the new card actually carries — independent
+ * of whether the OPEN_EDITOR branch's pre-materialize step ran, whether
+ * the disk file is the same content, or whether the new book name collides
+ * with a different local book the user already had. Fall back to disk only
+ * when the card carries no embedded book (i.e. it ships referring to a
+ * pre-existing local book by name).
+ *
+ * Extracted from buildPostReplaceSeedMessage so both the seed prose builder
+ * and the structured replace-diff overview (UI-facing) get the same shape
+ * for the "next" book, i.e. neither view drifts from the other on cards
+ * whose embedded book is authoritative vs the disk fallback.
+ *
+ * @param {Object} context
+ * @param {Object} nextCharacter  V2/V3 card imported by the replace.
+ * @returns {Promise<{ entries: Object }>}
+ */
+export async function resolvePostReplaceNextLorebookData(context, nextCharacter) {
+    let nextLorebookData = { entries: {} };
+    const embeddedBook = nextCharacter?.data?.character_book;
+    const embeddedHasEntries = embeddedBook
+        && Array.isArray(embeddedBook.entries)
+        && embeddedBook.entries.length > 0;
+    if (embeddedHasEntries && typeof __ctx?.convertCharacterBook === 'function') {
+        try {
+            const converted = __ctx.convertCharacterBook(embeddedBook);
+            if (converted && typeof converted === 'object' && converted.entries) {
+                nextLorebookData = { entries: converted.entries };
+            }
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] convertCharacterBook failed for diff; falling back to disk`, error);
+        }
+    }
+    const nextBookName = String(nextCharacter?.data?.extensions?.world || '').trim();
+    if (!Object.keys(nextLorebookData.entries).length && nextBookName) {
+        try {
+            nextLorebookData = await loadLorebookData(context, nextBookName);
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] failed to load post-replace lorebook for diff`, error);
+        }
+    }
+    return nextLorebookData;
+}
+
+export async function buildPostReplaceSeedMessage(context, detail) {
+    const previousCharacter = detail?.previousCharacter && typeof detail.previousCharacter === 'object'
+        ? detail.previousCharacter
+        : null;
+    const previousLorebookSnapshot = detail?.previousLorebookSnapshot && typeof detail.previousLorebookSnapshot === 'object'
+        ? detail.previousLorebookSnapshot
+        : null;
+    const nextCharacter = detail?.character && typeof detail.character === 'object' ? detail.character : null;
+    if (!previousCharacter) {
+        // First-time import or the upload path didn't capture a prev snapshot — no diff to show.
+        return i18n('Just imported this card — review the baseline and suggest tweaks.');
+    }
+    const nextBookName = String(nextCharacter?.data?.extensions?.world || '').trim();
+    const prevBookName = String(previousLorebookSnapshot?.bookName || previousCharacter?.data?.extensions?.world || '').trim();
+
+    const nextLorebookData = await resolvePostReplaceNextLorebookData(context, nextCharacter);
+
+    const cardLines = summarizeCharacterDiff(previousCharacter, nextCharacter);
+    const bookLines = summarizeLorebookDiff(previousLorebookSnapshot, nextLorebookData, prevBookName, nextBookName);
+    const sections = [
+        i18n('You are running a post-replace iteration. The user replaced their character card with a new version. Your job is to help the user reconcile the previous version (prev, the one they were actually using) with the new version (next, the one they just imported) — but DO NOT touch the card or world book on this first turn.'),
+        '',
+        i18n('Direction convention used throughout this seed message and the diffs below:'),
+        i18n('- `prev` / "previous" / 旧 = the version the user was actually using until just now. May contain edits, additions, and refinements the user made by hand.'),
+        i18n('- `next` / "current" / 新 = the version that was just imported. Treat this as the new baseline.'),
+        '',
+        i18n('This first turn — REVIEW ONLY, no tool calls:'),
+        i18n('1. Read the diff below and summarize for the user what actually changed between prev and next (card fields + world book entries).'),
+        i18n('2. Flag specific entries / fields where prev contains user-curated content that next does not have, or has in a regressed form — those are migration candidates.'),
+        i18n('3. Propose a concrete reconciliation plan in plain text: which prev-only items would you migrate into next, which prev-vs-next conflicts you would keep as next, and anything you would leave to the user to decide.'),
+        i18n('4. End the turn with a plain text message and NO tool calls. The user will read your summary and either approve the plan, refine it, or ask for specific changes.'),
+        '',
+        i18n('Only on subsequent turns — after the user replies — apply the agreed changes with `cea_*` / `worldinfo_*` tools. When you do apply changes, follow the migration policy:'),
+        i18n('- Migrate prev-only curated content into next.'),
+        i18n('- Keep next\'s genuine improvements.'),
+        i18n('- On conflicts, prefer next unless prev is obviously hand-curated and richer.'),
+        i18n('- Never dump prev wholesale into next — that defeats the point of accepting a new version.'),
+    ];
+    if (cardLines.length) {
+        sections.push('');
+        sections.push(i18n('Character card diff (previous → current):'));
+        sections.push(...cardLines);
+    }
+    if (bookLines.length) {
+        sections.push('');
+        sections.push(i18n('World book diff (previous → current):'));
+        sections.push(...bookLines);
+    }
+    if (!cardLines.length && !bookLines.length) {
+        sections.push('');
+        sections.push(i18n('(no human-readable changes detected)'));
+    }
+    return sections.join('\n');
+}
+
+export const REPLACE_POPUP_CHOICE = Object.freeze({
+    IMPORT_NEW_BOOK: 'import_new_book',
+    OPEN_EDITOR: 'open_editor',
+    KEEP_OLD_BOOK: 'keep_old_book',
+    CANCELLED: 'cancelled',
+});
+
+export const REPLACE_POPUP_RESULT_VALUE = Object.freeze({
+    IMPORT_NEW_BOOK: 1001, // POPUP_RESULT.CUSTOM1
+    OPEN_EDITOR: 1002,     // POPUP_RESULT.CUSTOM2
+    KEEP_OLD_BOOK: 1003,   // POPUP_RESULT.CUSTOM3
+});
+
+/**
+ * Post-replace confirm popup. Surfaces up to three choices, each one a
+ * concrete next-step the user actually wants after dropping a new card
+ * onto an existing one:
+ *
+ *   - import_new_book — import the new card's embedded character_book as a
+ *     standalone world book and bind it (hidden when the new card carries
+ *     no embedded book).
+ *   - open_editor — open the iter studio with the prev/next diff seed so
+ *     the AI can carry forward edits from the old book into the new one.
+ *   - keep_old_book — re-bind the previous primary book to the replaced
+ *     card (hidden when there was no prior binding) so the user does not
+ *     silently lose a hand-curated world.
+ *
+ * Returns a REPLACE_POPUP_CHOICE constant. Cancelled (Esc, click-outside)
+ * returns CANCELLED so the caller does nothing — never confuse cancel
+ * with skip-and-rebind.
+ */
+async function promptReplaceOutcomeChoice({ hasNewEmbeddedBook, previousBookName, previousBookExists }) {
+    // Button text is short and action-oriented — the concrete
+    // trade-offs live in the body copy above. Historically all three
+    // buttons carried a full-sentence explanation each, which:
+    //   1. overflowed to two lines on narrow popups, breaking alignment
+    //   2. gave every button equal visual weight (all `popup-button-ok`)
+    //      so the user couldn't tell which one was the safe default
+    //   3. duplicated the same info the body was already explaining,
+    //      then contradicted it when the two drifted out of sync
+    // Now: body carries `<strong>Label</strong> — explanation` per
+    // option, buttons carry only the labels.
+    const buttons = [];
+    if (hasNewEmbeddedBook) {
+        buttons.push({
+            text: i18n('Import new book'),
+            result: REPLACE_POPUP_RESULT_VALUE.IMPORT_NEW_BOOK,
+            // Only the recommended default gets the solid `popup-button-ok`
+            // treatment. The other two intentionally stay neutral so the
+            // user can spot the recommended action at a glance.
+            classes: ['popup-button-ok'],
+        });
+    }
+    if (previousBookName && previousBookExists) {
+        buttons.push({
+            text: i18n('Keep old book'),
+            result: REPLACE_POPUP_RESULT_VALUE.KEEP_OLD_BOOK,
+            classes: hasNewEmbeddedBook ? [] : ['popup-button-ok'],
+        });
+    }
+    buttons.push({
+        text: i18n('Merge in editor'),
+        result: REPLACE_POPUP_RESULT_VALUE.OPEN_EDITOR,
+        classes: (!hasNewEmbeddedBook && !(previousBookName && previousBookExists)) ? ['popup-button-ok'] : [],
+    });
+
+    // Body: one framing sentence + one option-per-line with the label
+    // in <strong>. Each line reads as a self-contained mini-summary
+    // so the user can pick without hovering / squinting at the buttons.
+    const optionRows = [];
+    if (hasNewEmbeddedBook) {
+        optionRows.push({
+            label: i18n('Import new book'),
+            body: i18n('Save the new card\'s embedded world book as a standalone file and bind it to this character. Use when you want the new card\'s shipped lore verbatim.'),
+        });
+    }
+    if (previousBookName && previousBookExists) {
+        optionRows.push({
+            label: i18n('Keep old book'),
+            body: i18nFormat('Re-bind the previously bound book (${0}) and ignore the new card\'s embedded book. Use when you only wanted to refresh the character fields.', previousBookName),
+        });
+    }
+    optionRows.push({
+        label: i18n('Merge in editor'),
+        body: i18n('Open the iteration studio with a prev vs next diff so an AI can carry your earlier edits forward into the new book. Use when you have hand-curated additions to preserve.'),
+    });
+
+    const bodyHtml = [
+        `<div style="margin-bottom:12px;">${escapeHtml(i18n('You just replaced or updated this character card. Choose what to do with its world book:'))}</div>`,
+        '<ul style="list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px;">',
+        ...optionRows.map(row => `<li style="line-height:1.45;"><strong>${escapeHtml(row.label)}</strong> — ${escapeHtml(row.body)}</li>`),
+        '</ul>',
+    ].join('');
+    const html = DOMPurify.sanitize(bodyHtml);
+
+    const result = await Popup.show.confirm(
+        i18n('Replace: what should happen to the world book?'),
+        html,
+        {
+            okButton: false,
+            cancelButton: i18n('Cancel'),
+            customButtons: buttons,
+            defaultResult: hasNewEmbeddedBook
+                ? REPLACE_POPUP_RESULT_VALUE.IMPORT_NEW_BOOK
+                : (previousBookName && previousBookExists
+                    ? REPLACE_POPUP_RESULT_VALUE.KEEP_OLD_BOOK
+                    : REPLACE_POPUP_RESULT_VALUE.OPEN_EDITOR),
+        },
+    );
+
+    if (result === REPLACE_POPUP_RESULT_VALUE.IMPORT_NEW_BOOK) return REPLACE_POPUP_CHOICE.IMPORT_NEW_BOOK;
+    if (result === REPLACE_POPUP_RESULT_VALUE.OPEN_EDITOR) return REPLACE_POPUP_CHOICE.OPEN_EDITOR;
+    if (result === REPLACE_POPUP_RESULT_VALUE.KEEP_OLD_BOOK) return REPLACE_POPUP_CHOICE.KEEP_OLD_BOOK;
+    return REPLACE_POPUP_CHOICE.CANCELLED;
 }
 
 async function openCharacterEditorPopup(context = getContext(), opts = {}) {
@@ -3159,7 +4439,7 @@ async function applyLorebookUpsertOperation(context, record, operation) {
     const nextEntry = applyLorebookEntryArgs(beforeEntry, args, uid);
 
     data.entries[uid] = nextEntry;
-    await context.saveWorldInfo(bookName, data, true);
+    await context.saveWorldInfo(bookName, data, true, { refreshEditor: true });
 
     return {
         summary: `Upserted lorebook entry #${uid} in ${bookName}`,
@@ -3196,7 +4476,7 @@ async function applyLorebookDeleteOperation(context, record, operation) {
     }
 
     delete data.entries[entryUid];
-    await context.saveWorldInfo(bookName, data, true);
+    await context.saveWorldInfo(bookName, data, true, { refreshEditor: true });
 
     return {
         summary: `Deleted lorebook entry #${entryUid} from ${bookName}`,
@@ -3380,7 +4660,7 @@ async function rollbackJournalEntry(context, journalEntry, { avatar = '' } = {})
         } else {
             delete lorebookData.entries[entryUid];
         }
-        await context.saveWorldInfo(bookName, lorebookData, true);
+        await context.saveWorldInfo(bookName, lorebookData, true, { refreshEditor: true });
         return `Rolled back lorebook entry #${entryUid} in ${bookName}`;
     }
 
@@ -3711,6 +4991,7 @@ function bindHistoryUiActions() {
 
 jQuery(async () => {
     registerLocaleData();
+    ensureSimulationReviewLocaleData();
     ensureSettings();
     registerTools(getContext());
     ensureUi();
@@ -3743,11 +5024,13 @@ jQuery(async () => {
     const characterReplacedEvent = eventTypes?.CHARACTER_REPLACED || 'character_replaced';
     eventSource.on(characterReplacedEvent, async (event) => {
         const settings = getSettings();
-        // Note: this gate also controls auto-open of the editor popup on
-        // import. The setting name is historically about lorebook sync;
-        // the editor auto-trigger was bolted on without a dedicated flag.
-        // Renaming the field now would orphan any user who already toggled
-        // it on, so the conflation lives on under the original key.
+        // This gate also controls whether the post-replace confirm popup
+        // appears at all — historically the only behavior here was an
+        // auto-opening "lorebook sync" popup, so the field name still
+        // says "sync popup". The setting now gates the confirm + editor
+        // flow; renaming the key would orphan any user who already
+        // toggled it on. Disable it to suppress the whole post-replace
+        // prompt.
         if (!settings.replaceLorebookSyncEnabled) {
             return;
         }
@@ -3757,14 +5040,286 @@ jQuery(async () => {
             return;
         }
         try {
-            await openCharacterEditorPopup(getContext(), {
-                avatar,
-                seedSystemMessage: i18n('Just imported this card — review the baseline and suggest tweaks.'),
-                autoSend: true,
-            });
+            await handlePostReplaceWorldBookChoice(detail, avatar);
         } catch (error) {
             console.warn(`[${MODULE_NAME}] Character editor iteration failed`, error);
             notifyError(String(error?.message || error));
         }
     });
 });
+
+async function handlePostReplaceWorldBookChoice(detail, avatar) {
+    const context = getContext();
+    const nextCharacter = detail.character && typeof detail.character === 'object' ? detail.character : null;
+    const previousLorebookSnapshot = detail.previousLorebookSnapshot && typeof detail.previousLorebookSnapshot === 'object'
+        ? detail.previousLorebookSnapshot
+        : null;
+    const previousBookName = String(previousLorebookSnapshot?.bookName || detail.previousCharacter?.data?.extensions?.world || '').trim();
+    const previousBookExists = previousBookName ? worldBookExists(context, previousBookName) : false;
+    const hasNewEmbeddedBook = Boolean(nextCharacter?.data?.character_book
+        && Array.isArray(nextCharacter.data.character_book.entries)
+        && nextCharacter.data.character_book.entries.length > 0);
+
+    // The replace flow triggers `select_selected_character` -> `checkEmbeddedWorld`
+    // which shows ST's legacy "import embedded world book?" popup whenever
+    // the new card carries `data.character_book` AND the previous card
+    // didn't (so the per-avatar `AlertWI_*` key was never set). That
+    // legacy popup is a strict subset of CEA's three-choice popup —
+    // showing both at once stacks dialogs and confuses the user. Mark
+    // the per-avatar key now to suppress any future fire of the legacy
+    // popup for this avatar, and dismiss any legacy popup currently on
+    // screen by cancelling its underlying confirm. CEA's popup is
+    // strictly more capable.
+    suppressLegacyEmbeddedWorldPopup(avatar);
+
+    const choice = await promptReplaceOutcomeChoice({ hasNewEmbeddedBook, previousBookName, previousBookExists });
+
+    if (choice === REPLACE_POPUP_CHOICE.CANCELLED) {
+        return;
+    }
+
+    if (choice === REPLACE_POPUP_CHOICE.KEEP_OLD_BOOK) {
+        if (!previousBookName) return;
+        await rebindPreviousPrimaryBook(context, avatar, previousBookName);
+        notifySuccess(i18nFormat('Kept the previous primary world book bound: ${0}', previousBookName));
+        return;
+    }
+
+    if (choice === REPLACE_POPUP_CHOICE.IMPORT_NEW_BOOK) {
+        if (!hasNewEmbeddedBook) return;
+        await importEmbeddedBookForAvatar(context, avatar);
+        return;
+    }
+
+    // OPEN_EDITOR — materialize the new card's embedded book FIRST so the
+    // diff the AI sees compares the real prev book entries against the
+    // real new book entries. Without this, `nextBookName` resolves to a
+    // book file that doesn't exist yet on disk and `loadLorebookData`
+    // returns `{ entries: {} }` — the diff degenerates into "every prev
+    // entry is Removed, no entries Added", and the AI ends up reading
+    // "the new world book is empty, all your old lore is gone" instead
+    // of "here are the additions / removals between the two versions".
+    //
+    // Skip the import only when (a) the new card carries no embedded
+    // book at all, (b) the new card's bookName equals the previous
+    // bookName (importing would overwrite the previous book the user
+    // may still want to keep), or (c) the new card's bookName already
+    // exists locally as a different book the user manages — overwriting
+    // a third-party book the user owns would be data loss.
+    const newEmbeddedBookName = String(nextCharacter?.data?.character_book?.name || '').trim();
+    const newBindingTarget = String(nextCharacter?.data?.extensions?.world || '').trim();
+    const effectiveNewBookName = newEmbeddedBookName || newBindingTarget;
+    const shouldMaterializeNewBook = hasNewEmbeddedBook
+        && effectiveNewBookName
+        && effectiveNewBookName !== previousBookName
+        && !worldBookExists(context, effectiveNewBookName);
+    let materializedBookName = '';
+    if (shouldMaterializeNewBook) {
+        try {
+            await importEmbeddedBookForAvatar(context, avatar);
+            // The materialize path uses `character_book.name` when set
+            // and falls back to `${characterName}'s Lorebook`. Compute
+            // the final resolved name the same way so rollback can find
+            // the file to delete.
+            const chars = Array.isArray(context?.characters) ? context.characters : (Array.isArray(__ctx.characters) ? __ctx.characters : []);
+            const chid = chars.findIndex(c => String(c?.avatar || '').trim() === avatar);
+            const resolvedName = String(chars[chid]?.data?.character_book?.name || `${chars[chid]?.name}'s Lorebook`).trim();
+            materializedBookName = resolvedName || effectiveNewBookName;
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] OPEN_EDITOR: failed to materialize new card's embedded book before diff`, error);
+            // Fall through — we still want the AI session to open. The
+            // diff will be degraded but the user can still iterate manually.
+        }
+    }
+
+    // Post-replace rollback context. If the user closes the popup
+    // WITHOUT applying any edit, the popup calls this callback so the
+    // world book state can be restored to what it was before
+    // OPEN_EDITOR ran:
+    //   1. Re-bind the character to previousBookName (undoes the
+    //      binding switch that importEmbeddedBookForAvatar did).
+    //   2. If we materialized a new book file that did NOT exist
+    //      pre-replace, delete it from disk (undoes the disk write).
+    // Applied even a single edit → the user chose to iterate on the
+    // new book; rollback is skipped and the new book stays.
+    const postReplaceRollback = (shouldMaterializeNewBook && (previousBookName || materializedBookName))
+        ? async () => {
+            try {
+                if (previousBookName) {
+                    await rebindPreviousPrimaryBook(context, avatar, previousBookName);
+                }
+                if (materializedBookName && typeof __ctx?.deleteWorldBook === 'function') {
+                    try { await __ctx.deleteWorldBook(materializedBookName); }
+                    catch (delErr) { console.warn(`[${MODULE_NAME}] OPEN_EDITOR rollback: deleteWorldBook failed`, delErr); }
+                }
+                notifySuccess(i18nFormat('Cancelled — restored previous world book: ${0}', previousBookName || '(none)'));
+            } catch (err) {
+                console.warn(`[${MODULE_NAME}] OPEN_EDITOR rollback failed`, err);
+                notifyError(i18nFormat('Rollback failed: ${0}', err?.message || err));
+            }
+        }
+        : null;
+
+    const seedSystemMessage = await buildPostReplaceSeedMessage(context, detail);
+    // Build the structured replace context the studio surfaces via the
+    // topbar "View full replace diff" button. Reuses the same
+    // previousLorebookSnapshot + resolvePostReplaceNextLorebookData helpers
+    // as the seed builder so the visual diff and the LLM's seed prose
+    // describe the same "next" book (embedded-authoritative when the card
+    // ships one, disk fallback otherwise).
+    const replaceContext = detail?.previousCharacter
+        ? {
+            previousCharacter: detail.previousCharacter,
+            previousLorebookSnapshot: detail.previousLorebookSnapshot || null,
+            nextCharacter: detail?.character || null,
+            nextLorebookData: await resolvePostReplaceNextLorebookData(context, detail?.character || null),
+        }
+        : null;
+    await openCharacterEditorPopup(context, {
+        avatar,
+        seedSystemMessage,
+        // The seed message is a long prose brief written for the LLM to
+        // read on its first turn. The user gets the same information in a
+        // structured, interactive form via the topbar "View full replace
+        // diff" button, so we hide the prose from the chat pane. Keeping
+        // it in state.session.messages means buildTaskMessages still ships
+        // it to the model on the first turn.
+        hideSeedFromUi: true,
+        autoSend: true,
+        postReplaceRollback,
+        replaceContext,
+        // Give the studio the same renderLineDiffHtml instance the CEA
+        // editor uses for per-edit proposal cards, so the full-replace-
+        // diff popup renders side-by-side line diffs identical to those
+        // the user sees later when reviewing AI edits.
+        renderLineDiffHtml,
+    });
+}
+
+function suppressLegacyEmbeddedWorldPopup(avatar) {
+    const trimmed = String(avatar || '').trim();
+    if (!trimmed) return;
+    // ST's `checkEmbeddedWorld` gates its popup on `accountStorage.getItem('AlertWI_' + avatar)`.
+    // Stamp the key so any future call short-circuits before opening the
+    // legacy dialog (matches what the legacy popup itself does on first
+    // show — we're just doing it earlier and from the replace path).
+    try {
+        const storage = __ctx?.accountStorage;
+        if (storage && typeof storage.setItem === 'function') {
+            storage.setItem(`AlertWI_${trimmed}`, 'true');
+        }
+    } catch { /* best-effort */ }
+    // The legacy popup may have already opened (`select_selected_character`
+    // runs synchronously inside the replace-flow's selectImportedChar
+    // earlier than CHARACTER_REPLACED fires). Walk the open popup list
+    // and cancel any dialog whose body matches the legacy embedded-world
+    // copy. Matches both default English and the Chinese fallbacks ST
+    // ships with so localized installs still get the dismiss.
+    try {
+        const dialogs = document.querySelectorAll('dialog.popup[open]');
+        dialogs.forEach(dlg => {
+            const body = dlg.querySelector('.popup-body, .popup-content');
+            const text = String(body?.textContent || '');
+            if (!text) return;
+            if (/embedded World\/Lorebook|内置的世界书\/Lorebook|內嵌的世界書\/Lorebook/i.test(text)) {
+                const cancelBtn = dlg.querySelector('.popup-button-cancel');
+                const closeBtn = dlg.querySelector('.popup-button-close');
+                if (cancelBtn instanceof HTMLElement) cancelBtn.click();
+                else if (closeBtn instanceof HTMLElement) closeBtn.click();
+            }
+        });
+    } catch { /* best-effort */ }
+}
+
+function worldBookExists(context, name) {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return false;
+    // Prefer the live-array reader on getContext().
+    if (typeof context?.getWorldInfoNames === 'function') {
+        try {
+            const names = context.getWorldInfoNames();
+            if (Array.isArray(names) && names.some(n => String(n || '').trim() === trimmed)) {
+                return true;
+            }
+        } catch { /* fall through */ }
+    }
+    if (typeof __ctx?.getWorldInfoNames === 'function') {
+        try {
+            const names = __ctx.getWorldInfoNames();
+            if (Array.isArray(names) && names.some(n => String(n || '').trim() === trimmed)) {
+                return true;
+            }
+        } catch { /* fall through */ }
+    }
+    return false;
+}
+
+async function rebindPreviousPrimaryBook(context, avatar, previousBookName) {
+    if (typeof __ctx.charUpdatePrimaryWorld !== 'function') {
+        throw new Error('rebindPreviousPrimaryBook: charUpdatePrimaryWorld is unavailable');
+    }
+    // charUpdatePrimaryWorld reads `this_chid` from the script.js module
+    // scope, not from a parameter. The replaced character was just
+    // selected by the import flow (`selectImportedChar` →
+    // `select_selected_character`), so this_chid points at it by the
+    // time CHARACTER_REPLACED fires. Still — double-check the visible
+    // edit panel reflects the right card before writing, otherwise we
+    // could persist the binding onto the wrong character.
+    const characters = Array.isArray(context?.characters) ? context.characters : (Array.isArray(__ctx.characters) ? __ctx.characters : []);
+    const chid = characters.findIndex(c => String(c?.avatar || '').trim() === avatar);
+    if (chid < 0) {
+        throw new Error('rebindPreviousPrimaryBook: replaced character not found in characters list');
+    }
+    const editPanelChid = jQuery('#set_character_world').data('chid');
+    if (editPanelChid !== chid && typeof __ctx.selectCharacterById === 'function') {
+        try { await __ctx.selectCharacterById(chid); } catch { /* best-effort — fall through */ }
+    }
+    await __ctx.charUpdatePrimaryWorld(previousBookName);
+    // Mirror the UI gesture so the visible #character_world select picks
+    // up the value (the writeExtensionField path persists the binding,
+    // but it does not touch the visible dropdown).
+    jQuery('#character_world').val(previousBookName).trigger('change');
+    if (typeof __ctx.worldInfoEntry?.setButtonClass === 'function') {
+        __ctx.worldInfoEntry.setButtonClass(chid, true);
+    }
+}
+
+async function importEmbeddedBookForAvatar(context, avatar) {
+    const characters = Array.isArray(context?.characters) ? context.characters : (Array.isArray(__ctx.characters) ? __ctx.characters : []);
+    const chid = characters.findIndex(c => String(c?.avatar || '').trim() === avatar);
+    if (chid < 0) {
+        throw new Error('importEmbeddedBookForAvatar: replaced character not found in characters list');
+    }
+    // Make sure the chid the import dialog reads from points at the
+    // replaced character. After a replace, `select_selected_character`
+    // already called `checkEmbeddedWorld(chid)` which set this — but
+    // the per-avatar "AlertWI_*" gate may have suppressed the legacy
+    // popup, leaving the visible `#import_character_info` hidden. We
+    // re-arm it here so `importEmbeddedWorldInfo` can find the chid.
+    jQuery('#import_character_info').data('chid', chid).show();
+    if (typeof __ctx.importEmbeddedWorldInfo !== 'function') {
+        throw new Error('importEmbeddedBookForAvatar: importEmbeddedWorldInfo is unavailable');
+    }
+    await __ctx.importEmbeddedWorldInfo(true);
+    // `importEmbeddedWorldInfo` saves the world book file and updates
+    // the visible select, but it does NOT persist
+    // `data.extensions.world` to the character file (the More-menu
+    // caller does that via `saveCharacterDebounced` after the await).
+    // Mirror that here so the binding survives a reload.
+    const bookName = String(characters[chid]?.data?.character_book?.name || `${characters[chid]?.name}'s Lorebook`).trim();
+    if (bookName && typeof __ctx.charUpdatePrimaryWorld === 'function') {
+        const editPanelChid = jQuery('#set_character_world').data('chid');
+        if (editPanelChid !== chid && typeof __ctx.selectCharacterById === 'function') {
+            try { await __ctx.selectCharacterById(chid); } catch { /* best-effort */ }
+        }
+        await __ctx.charUpdatePrimaryWorld(bookName);
+    }
+}
+
+// Lorebook read/write tools used to be exposed here for orchestrator
+// iter-studio and memory-graph schema iter-studio. Those popups now
+// import the plugin-agnostic implementations from
+// `iteration-library/tools/lorebook-reads.js` + `lorebook-writes.js`, so
+// CEA no longer publishes a cross-plugin API surface. CEA still owns its
+// own dispatcher internally (consumed by `editor-iteration/tools.js`),
+// but it is a CEA implementation detail — not a contract for siblings.

@@ -20,7 +20,7 @@
  * lives in `editor-persist.js`.
  */
 
-import { extension_settings } from '../../extensions.js';
+const extension_settings = Luker.getContext().extensionSettings;
 import {
     ORCH_EXECUTION_MODE_AGENDA,
     ORCH_EXECUTION_MODE_DIRECTOR,
@@ -34,29 +34,26 @@ import {
 } from './defaults.js';
 import {
     applyCharacterExecutionModeForAvatar,
-    getCharacterAgendaOverrideByAvatar,
-    getCharacterDirectorOverrideByAvatar,
-    getCharacterLoopOverrideByAvatar,
-    getCharacterOverrideByAvatar,
+    getCharacterActivePresetId,
     hasCharacterAgendaOverride,
     hasCharacterDirectorOverride,
     hasCharacterLoopOverride,
     hasCharacterSpecOverride,
+    isCharacterPresetActiveOverrideEnabled,
     normalizeExecutionMode,
 } from './character-overrides.js';
 import {
     createPresetDraft,
-    resolveOverridePresetMap,
     toEditablePresetMap,
     toEditableSpec,
 } from './editable-spec.js';
 import {
-    cloneAgendaWorkingProfileFromSettings,
     ensureAgendaEditorIntegrity,
     sanitizeAgendaWorkingProfile,
 } from './agenda-profile.js';
 import { sanitizeLoopProfile } from './persistence.js';
 import { getCurrentAvatar } from './snapshot-cache.js';
+import { getActivePreset, getActivePresetId } from './preset-library.js';
 
 const MODULE_NAME = 'orchestrator';
 
@@ -80,6 +77,8 @@ export const uiState = {
     directorDisplayedScope: 'global',
     aiIterationSession: null,
     orchEditorPopupContentId: '',
+    globalActivePresetIds: { spec: '', agenda: '', loop: '', director: '' },
+    characterActivePresetIds: { spec: '', agenda: '', loop: '', director: '' },
 };
 
 export function ensureEditorIntegrity(editor) {
@@ -91,6 +90,29 @@ export function ensureEditorIntegrity(editor) {
     }
     editor.spec = toEditableSpec(editor.spec || defaultSpec, editor.presets);
     editor.presets = toEditablePresetMap(editor.presets);
+    ensureLorebookFilterOnEditor(editor.spec);
+}
+
+/**
+ * Guarantee a `lorebookFilter = { bookPattern, entryPattern }` shape on
+ * an editor draft. Called by the popup input handlers before they write
+ * a field and by the per-mode integrity ensurers so subsequent render
+ * passes can index `editor.lorebookFilter.bookPattern` without guarding.
+ * Missing / non-object host slot is created; non-string patterns are
+ * coerced to '' to match the sanitizer's contract (Task 1).
+ */
+export function ensureLorebookFilterOnEditor(editor) {
+    if (!editor || typeof editor !== 'object') return;
+    if (!editor.lorebookFilter || typeof editor.lorebookFilter !== 'object') {
+        editor.lorebookFilter = { bookPattern: '', entryPattern: '' };
+        return;
+    }
+    if (typeof editor.lorebookFilter.bookPattern !== 'string') {
+        editor.lorebookFilter.bookPattern = '';
+    }
+    if (typeof editor.lorebookFilter.entryPattern !== 'string') {
+        editor.lorebookFilter.entryPattern = '';
+    }
 }
 
 export function pickDefaultPreset(editor) {
@@ -122,26 +144,34 @@ export function createNewStage(editor) {
 
 export function loadGlobalEditorState() {
     const settings = getSettings();
-    const presets = toEditablePresetMap(settings.presets);
-    const spec = toEditableSpec(settings.orchestrationSpec, presets);
+    // `getActivePreset` returns `{ok:true, state}` envelope after Task 4.1;
+    // `state` is null when no preset is configured. Existing sanitizer
+    // fallbacks already tolerate `{}`, so we unwrap to a plain object here.
+    const activeResult = getActivePreset(settings, ORCH_EXECUTION_MODE_SPEC, { scope: 'global' });
+    const active = (activeResult.ok && activeResult.state) ? activeResult.state : {};
+    const presets = toEditablePresetMap(active.presets);
+    const spec = toEditableSpec(active.spec || defaultSpec, presets);
     return { spec, presets };
 }
 
 export function loadCharacterEditorState(context, avatar) {
     const settings = getSettings();
     const safeAvatar = String(avatar || '');
-    const override = getCharacterOverrideByAvatar(context, safeAvatar);
-    const useOverride = hasCharacterSpecOverride(context, safeAvatar);
+    const globalActiveResult = getActivePreset(settings, ORCH_EXECUTION_MODE_SPEC, { scope: 'global' });
+    const globalActive = (globalActiveResult.ok && globalActiveResult.state) ? globalActiveResult.state : {};
+    const charActiveResult = getActivePreset(settings, ORCH_EXECUTION_MODE_SPEC,
+        { scope: 'character', context, avatar: safeAvatar });
+    const charActive = (charActiveResult.ok && charActiveResult.state) ? charActiveResult.state : null;
     // Always merge override on top of the global base so partial overrides
     // inherit missing fields instead of getting filled with empty defaults
-    // by the sanitizers. resolveOverridePresetMap already merges presets;
-    // here we also fall back the top-level spec object key-by-key.
-    const presets = useOverride
-        ? toEditablePresetMap(resolveOverridePresetMap(override, settings.presets))
-        : toEditablePresetMap(settings.presets);
-    const globalSpecSource = settings.orchestrationSpec || defaultSpec;
-    const overrideSpec = useOverride && override?.spec && typeof override.spec === 'object'
-        ? override.spec
+    // by the sanitizers. We merge preset maps (override wins per-id) and
+    // fall back the top-level spec object key-by-key.
+    const presets = charActive
+        ? toEditablePresetMap({ ...(globalActive.presets || {}), ...(charActive.presets || {}) })
+        : toEditablePresetMap(globalActive.presets);
+    const globalSpecSource = globalActive.spec || defaultSpec;
+    const overrideSpec = charActive && charActive.spec && typeof charActive.spec === 'object'
+        ? charActive.spec
         : null;
     const specSource = overrideSpec
         ? { ...globalSpecSource, ...overrideSpec }
@@ -149,32 +179,39 @@ export function loadCharacterEditorState(context, avatar) {
     const spec = toEditableSpec(specSource, presets);
     return {
         avatar: safeAvatar,
-        enabled: useOverride ? Boolean(override?.enabled) : false,
+        enabled: isCharacterPresetActiveOverrideEnabled(context, safeAvatar, ORCH_EXECUTION_MODE_SPEC),
         spec,
         presets,
     };
 }
 
 export function loadGlobalAgendaEditorState() {
-    return cloneAgendaWorkingProfileFromSettings(getSettings());
+    const settings = getSettings();
+    const activeResult = getActivePreset(settings, ORCH_EXECUTION_MODE_AGENDA, { scope: 'global' });
+    const active = (activeResult.ok && activeResult.state) ? activeResult.state : null;
+    return sanitizeAgendaWorkingProfile(active || {});
 }
 
 export function loadCharacterAgendaEditorState(context, avatar) {
     const settings = getSettings();
     const safeAvatar = String(avatar || '');
-    const agendaOverride = getCharacterAgendaOverrideByAvatar(context, safeAvatar);
     // Override merged on top of global base — fields the override doesn't
     // specify inherit from the global profile. Without this, a partial
     // override (e.g. only `{ enabled: true, planner: { systemPrompt } }`)
     // would replace the global agents with the sanitizer's default
     // single-finalizer fallback instead of keeping the global agent set.
-    const globalBase = cloneAgendaWorkingProfileFromSettings(settings);
-    const profile = agendaOverride
-        ? sanitizeAgendaWorkingProfile({ ...globalBase, ...agendaOverride })
+    const globalActiveResult = getActivePreset(settings, ORCH_EXECUTION_MODE_AGENDA, { scope: 'global' });
+    const globalActive = (globalActiveResult.ok && globalActiveResult.state) ? globalActiveResult.state : {};
+    const globalBase = sanitizeAgendaWorkingProfile(globalActive);
+    const charActiveResult = getActivePreset(settings, ORCH_EXECUTION_MODE_AGENDA,
+        { scope: 'character', context, avatar: safeAvatar });
+    const charActive = (charActiveResult.ok && charActiveResult.state) ? charActiveResult.state : null;
+    const profile = charActive
+        ? sanitizeAgendaWorkingProfile({ ...globalBase, ...charActive })
         : globalBase;
     return {
         avatar: safeAvatar,
-        enabled: Boolean(agendaOverride?.enabled),
+        enabled: isCharacterPresetActiveOverrideEnabled(context, safeAvatar, ORCH_EXECUTION_MODE_AGENDA),
         planner: profile.planner,
         agents: profile.agents,
         finalAgentId: profile.finalAgentId,
@@ -200,6 +237,8 @@ export function ensureLoopEditorIntegrity(editor) {
     editor.max_rounds = normalized.max_rounds;
     editor.wall_clock_budget_ms = normalized.wall_clock_budget_ms;
     editor.capsule_inject = normalized.capsule_inject;
+    editor.customTools = normalized.customTools;
+    editor.lorebookFilter = normalized.lorebookFilter;
 }
 
 /**
@@ -209,10 +248,9 @@ export function ensureLoopEditorIntegrity(editor) {
  */
 export function loadGlobalLoopEditorState() {
     const settings = getSettings();
-    const source = settings?.loopProfile && typeof settings.loopProfile === 'object'
-        ? settings.loopProfile
-        : defaultLoopProfile;
-    return sanitizeLoopProfile(source);
+    const activeResult = getActivePreset(settings, ORCH_EXECUTION_MODE_LOOP, { scope: 'global' });
+    const active = (activeResult.ok && activeResult.state) ? activeResult.state : null;
+    return sanitizeLoopProfile(active || defaultLoopProfile);
 }
 
 /**
@@ -225,31 +263,34 @@ export function loadGlobalLoopEditorState() {
 export function loadCharacterLoopEditorState(context, avatar) {
     const settings = getSettings();
     const safeAvatar = String(avatar || '');
-    const loopOverride = getCharacterLoopOverrideByAvatar(context, safeAvatar);
     // Override merged on top of global base — fields the override doesn't
     // specify (system_prompt, tools, max_rounds, etc.) inherit from the
     // global loop profile instead of falling back to LOOP_PROFILE_DEFAULTS.
-    const globalBase = sanitizeLoopProfile(settings?.loopProfile || defaultLoopProfile);
-    const baseProfile = loopOverride
-        ? sanitizeLoopProfile({ ...globalBase, ...loopOverride })
-        : globalBase;
+    const globalActiveResult = getActivePreset(settings, ORCH_EXECUTION_MODE_LOOP, { scope: 'global' });
+    const globalActiveRaw = (globalActiveResult.ok && globalActiveResult.state) ? globalActiveResult.state : null;
+    const globalActive = sanitizeLoopProfile(globalActiveRaw || defaultLoopProfile);
+    const charActiveResult = getActivePreset(settings, ORCH_EXECUTION_MODE_LOOP,
+        { scope: 'character', context, avatar: safeAvatar });
+    const charActive = (charActiveResult.ok && charActiveResult.state) ? charActiveResult.state : null;
+    const baseProfile = charActive
+        ? sanitizeLoopProfile({ ...globalActive, ...charActive })
+        : globalActive;
     return {
         ...baseProfile,
         avatar: safeAvatar,
-        enabled: Boolean(loopOverride?.enabled),
+        enabled: isCharacterPresetActiveOverrideEnabled(context, safeAvatar, ORCH_EXECUTION_MODE_LOOP),
     };
 }
 
 /**
- * Ensure a director-mode editor draft has the canonical shape (a
- * top-level object with a `director` sub-object holding mainAgent /
- * subAgents / limits / tools). Called before render and after every
- * input mutation so renderers can index into
- * `editor.director.mainAgent.systemPrompt` etc. without optional-chain
- * fallback noise. The sanitizer is the single source of truth for the
- * shape — we mutate the editor object in place to match the sanitizer
- * output, preserving any non-director fields (avatar / enabled) that
- * ride along on character-scope editors.
+ * Ensure a director-mode editor draft has the canonical flat shape
+ * (mainAgent / subAgents / limits / tools at top level). Called before
+ * render and after every input mutation so renderers can index into
+ * `editor.mainAgent.systemPrompt` etc. without optional-chain fallback
+ * noise. The sanitizer is the single source of truth for the shape —
+ * we mutate the editor object in place to match the sanitizer output,
+ * preserving any non-director fields (avatar / enabled) that ride
+ * along on character-scope editors.
  */
 export function ensureDirectorEditorIntegrity(editor) {
     if (!editor || typeof editor !== 'object') {
@@ -257,7 +298,18 @@ export function ensureDirectorEditorIntegrity(editor) {
     }
     const normalized = sanitizeDirectorProfile(editor);
     editor.mode = normalized.mode;
-    editor.director = normalized.director;
+    editor.mainAgent = normalized.mainAgent;
+    editor.subAgents = normalized.subAgents;
+    editor.maxRounds = normalized.maxRounds;
+    editor.maxConcurrentSubagents = normalized.maxConcurrentSubagents;
+    editor.maxTotalSubagentRuns = normalized.maxTotalSubagentRuns;
+    editor.tools = normalized.tools;
+    editor.discardOnAbort = normalized.discardOnAbort;
+    editor.customTools = normalized.customTools;
+    editor.lorebookFilter = normalized.lorebookFilter;
+    // Stale wrapper from any pre-flatten editor object — strip so the
+    // editor draft is exclusively the new flat shape.
+    delete editor.director;
 }
 
 /**
@@ -268,10 +320,9 @@ export function ensureDirectorEditorIntegrity(editor) {
  */
 export function loadGlobalDirectorEditorState() {
     const settings = getSettings();
-    const source = settings?.directorProfile && typeof settings.directorProfile === 'object'
-        ? settings.directorProfile
-        : createDefaultDirectorProfile();
-    return sanitizeDirectorProfile(source);
+    const activeResult = getActivePreset(settings, ORCH_EXECUTION_MODE_DIRECTOR, { scope: 'global' });
+    const active = (activeResult.ok && activeResult.state) ? activeResult.state : null;
+    return sanitizeDirectorProfile(active || createDefaultDirectorProfile());
 }
 
 /**
@@ -284,50 +335,46 @@ export function loadGlobalDirectorEditorState() {
 export function loadCharacterDirectorEditorState(context, avatar) {
     const settings = getSettings();
     const safeAvatar = String(avatar || '');
-    const directorOverride = getCharacterDirectorOverrideByAvatar(context, safeAvatar);
     // Override merged on top of global base. Without this, a partial
-    // override (e.g. only `{ enabled: true, director: { mainAgent: {} } }`)
-    // would land with an empty mainAgent.systemPrompt and zero sub-agents
-    // because sanitizeDirectorProfile fills missing slots with empty
-    // defaults rather than inheriting from the global director profile.
-    const globalSource = settings?.directorProfile && typeof settings.directorProfile === 'object'
-        ? settings.directorProfile
-        : createDefaultDirectorProfile();
-    const globalBase = sanitizeDirectorProfile(globalSource);
-    if (!directorOverride) {
+    // override (e.g. only `{ enabled: true, mainAgent: {} }`) would land
+    // with an empty mainAgent.systemPrompt and zero sub-agents because
+    // sanitizeDirectorProfile fills missing slots with empty defaults
+    // rather than inheriting from the global director profile.
+    const globalActiveResult = getActivePreset(settings, ORCH_EXECUTION_MODE_DIRECTOR, { scope: 'global' });
+    const globalActiveRaw = (globalActiveResult.ok && globalActiveResult.state) ? globalActiveResult.state : null;
+    const globalBase = sanitizeDirectorProfile(globalActiveRaw || createDefaultDirectorProfile());
+    const charActiveResult = getActivePreset(settings, ORCH_EXECUTION_MODE_DIRECTOR,
+        { scope: 'character', context, avatar: safeAvatar });
+    const charActive = (charActiveResult.ok && charActiveResult.state) ? charActiveResult.state : null;
+    const overrideEnabled = isCharacterPresetActiveOverrideEnabled(
+        context, safeAvatar, ORCH_EXECUTION_MODE_DIRECTOR,
+    );
+    if (!charActive) {
         return {
             ...globalBase,
             avatar: safeAvatar,
-            enabled: false,
+            enabled: overrideEnabled,
         };
     }
-    const sanitizedOverride = sanitizeDirectorProfile(directorOverride);
-    const mergedDirector = {
-        ...globalBase.director,
-        ...sanitizedOverride.director,
-        mainAgent: {
-            ...globalBase.director.mainAgent,
-            ...sanitizedOverride.director.mainAgent,
-            // Empty mainAgent.systemPrompt → fall back to global. The user
-            // never wants a blank prompt out of a partial override; if they
-            // truly want to disable the main agent they'd unbind the
-            // override (Reset Character) rather than write `''` explicitly.
-            systemPrompt: String(sanitizedOverride.director.mainAgent.systemPrompt || '').trim()
-                ? sanitizedOverride.director.mainAgent.systemPrompt
-                : globalBase.director.mainAgent.systemPrompt,
-        },
-        // Empty subAgents (override cleared or contained only invalid
-        // entries) → fall back to global so the inherited sub-agent set
-        // survives partial overrides.
-        subAgents: Array.isArray(sanitizedOverride.director.subAgents) && sanitizedOverride.director.subAgents.length > 0
-            ? sanitizedOverride.director.subAgents
-            : globalBase.director.subAgents,
+    // The character active payload is already preset-shaped — sanitize for
+    // the canonical flat shape and merge over the global base. Spread
+    // semantics give the override the final word for each top-level key
+    // (mainAgent / subAgents / limits / tools), exactly like the
+    // loop / agenda character editors. Empty subAgents `[]` and empty
+    // mainAgent.systemPrompt `''` are treated as explicit user/AI intent,
+    // NOT silently rehydrated from global — otherwise iter-studio's
+    // "delete all sub-agents on this card" or "blank the main prompt"
+    // edits would appear to persist but rematerialize the global content
+    // the next time the editor reads.
+    const sanitizedOverride = sanitizeDirectorProfile(charActive);
+    const merged = {
+        ...globalBase,
+        ...sanitizedOverride,
     };
     return {
-        ...sanitizedOverride,
-        director: mergedDirector,
+        ...merged,
         avatar: safeAvatar,
-        enabled: Boolean(directorOverride.enabled),
+        enabled: overrideEnabled,
     };
 }
 
@@ -353,6 +400,20 @@ export function initializeUiState(context) {
     ensureLoopEditorIntegrity(uiState.characterLoopEditor);
     ensureDirectorEditorIntegrity(uiState.globalDirectorEditor);
     ensureDirectorEditorIntegrity(uiState.characterDirectorEditor);
+    uiState.globalActivePresetIds = {
+        spec: getActivePresetId(getSettings(), 'spec', { scope: 'global' }),
+        agenda: getActivePresetId(getSettings(), 'agenda', { scope: 'global' }),
+        loop: getActivePresetId(getSettings(), 'loop', { scope: 'global' }),
+        director: getActivePresetId(getSettings(), 'director', { scope: 'global' }),
+    };
+    if (uiState.selectedAvatar) {
+        uiState.characterActivePresetIds = {
+            spec: getCharacterActivePresetId(context, uiState.selectedAvatar, 'spec'),
+            agenda: getCharacterActivePresetId(context, uiState.selectedAvatar, 'agenda'),
+            loop: getCharacterActivePresetId(context, uiState.selectedAvatar, 'loop'),
+            director: getCharacterActivePresetId(context, uiState.selectedAvatar, 'director'),
+        };
+    }
     syncDisplayedScopesFromStoredState(context, getSettings());
 }
 
@@ -371,6 +432,20 @@ export function syncCharacterEditorWithActiveAvatar(context) {
     ensureAgendaEditorIntegrity(uiState.characterAgendaEditor);
     ensureLoopEditorIntegrity(uiState.characterLoopEditor);
     ensureDirectorEditorIntegrity(uiState.characterDirectorEditor);
+    uiState.globalActivePresetIds = {
+        spec: getActivePresetId(getSettings(), 'spec', { scope: 'global' }),
+        agenda: getActivePresetId(getSettings(), 'agenda', { scope: 'global' }),
+        loop: getActivePresetId(getSettings(), 'loop', { scope: 'global' }),
+        director: getActivePresetId(getSettings(), 'director', { scope: 'global' }),
+    };
+    if (uiState.selectedAvatar) {
+        uiState.characterActivePresetIds = {
+            spec: getCharacterActivePresetId(context, uiState.selectedAvatar, 'spec'),
+            agenda: getCharacterActivePresetId(context, uiState.selectedAvatar, 'agenda'),
+            loop: getCharacterActivePresetId(context, uiState.selectedAvatar, 'loop'),
+            director: getCharacterActivePresetId(context, uiState.selectedAvatar, 'director'),
+        };
+    }
     syncDisplayedScopesFromStoredState(context, getSettings());
 }
 

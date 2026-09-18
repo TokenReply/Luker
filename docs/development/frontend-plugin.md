@@ -190,7 +190,7 @@ Luker's event listeners execute **serially** in the following priority order (ea
 | `CHAT_CHANGED` | Chat switch completed | `(chatId)` |
 | `CHAT_CREATED` | New chat created | `(chatId)` |
 | `GROUP_CHAT_CREATED` | Group chat created | `(chatId)` |
-| `CHAT_BRANCH_CREATED` | Chat branch created | `(payload)` — see below |
+| `CHAT_BRANCH_CREATED` | Chat branch or checkpoint created | `(payload)` — see below |
 
 ### Message Events
 
@@ -260,8 +260,8 @@ The second argument `type` of `MESSAGE_RECEIVED` indicates the source of the mes
 
 ```ts
 {
-  mesId: number,                  // Message index at the branch point
-  branchName: string,             // New branch chat ID / filename
+  mesId: number,                  // Message index at the branch/checkpoint point
+  branchName: string,             // New branch or checkpoint chat ID / filename
   assistantMessageCount: number,  // Number of assistant messages in the branch
   sourceTarget: {
     is_group: boolean,
@@ -278,7 +278,7 @@ The second argument `type` of `MESSAGE_RECEIVED` indicates the source of the mes
 }
 ```
 
-`CHAT_BRANCH_CREATED` fires after the new branch chat file is saved but before the UI switches to the new branch. If your plugin stores state data bound to a chat, you should copy or truncate that state to the new branch in this event handler.
+`CHAT_BRANCH_CREATED` fires after a new branch or checkpoint chat file is saved, before the UI switches to the new chat. If your plugin stores state data bound to a chat, you should copy or truncate that state to the new branch or checkpoint in this event handler.
 
 ### Generation Hook Events
 
@@ -323,6 +323,12 @@ GENERATION_ENDED / GENERATION_STOPPED
   maxContext: number,
 }
 ```
+
+### Image Generation Events
+
+`IMAGE_GENERATION_STARTED` and `IMAGE_GENERATION_ENDED` fire once per image-generation request. Each STARTED is paired with exactly one ENDED — including for aborted, errored, or concurrent requests. Both fire with no payload arguments. Listeners that need a "currently generating" state should reference-count: increment on STARTED, decrement on ENDED.
+
+This contract covers all backends routed through the built-in image-generation extension (Automatic1111, ComfyUI, NovelAI, Horde, OpenAI Images, etc.). Plugins providing their own image-generation pipelines should follow the same contract — one STARTED and one ENDED per request — so cross-plugin features (e.g. background keep-alive) can treat all image generation uniformly.
 
 ### APP_READY Event
 

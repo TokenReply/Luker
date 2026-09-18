@@ -32,6 +32,7 @@ import {
     reloadCurrentChat,
     renameChat,
     saveChatConditional,
+    saveChatDebounced,
     saveMetadata,
     saveReply,
     saveSettingsDebounced,
@@ -99,6 +100,12 @@ import {
     updateCharacterData,
     persistCharacterData,
     persistCharacterDataDebounced,
+    saveSettings,
+    createModelIcon,
+    resolveChatStateTarget,
+    converter,
+    sendTextareaMessage,
+    buildObjectPatchOperationsAsync,
 } from '../script.js';
 import {
     extension_settings,
@@ -109,6 +116,10 @@ import {
     getExtensionApi,
     getCharacterState,
     setCharacterState,
+    patchCharacterState,
+    updateCharacterState,
+    getCharacterStateBatch,
+    deleteCharacterState,
     renderExtensionTemplate,
     renderExtensionTemplateAsync,
     saveMetadataDebounced,
@@ -121,11 +132,13 @@ import { addLocaleData, getCurrentLocale, t, translate } from './i18n.js';
 import { hideLoader, showLoader } from './loader.js';
 import { loader } from './action-loader.js';
 import { MacrosParser } from './macros.js';
-import { getChatCompletionModel, oai_settings, sendOpenAIRequest } from './openai.js';
+import { getChatCompletionModel, oai_settings, openai_settings, openai_setting_names, sendOpenAIRequest, proxies, ZAI_ENDPOINT, stripOpenAIConnectionFieldsFromPreset, saveOpenAIPreset, hasUnsavedOpenAIPresetChanges, promptManager, applyPresetByName } from './openai.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
-import { power_user, registerDebugFunction } from './power-user.js';
+import { power_user, registerDebugFunction, performFuzzySearch } from './power-user.js';
 import { getPresetManager } from './preset-manager.js';
 import { persistPreset } from './preset-persistence.js';
+import * as characterPresets from './character/presets.js';
+import { decodeCardBoundOptionValue } from './character/preset-ref-codec.js';
 import { humanizedDateTime, isMobile, shouldSendOnEnter } from './RossAscends-mods.js';
 import { ScraperManager } from './scrapers.js';
 import { executeSlashCommands, executeSlashCommandsWithOptions, registerSlashCommand } from './slash-commands.js';
@@ -134,35 +147,43 @@ import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '
 import { SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { tag_map, tags, importTags } from './tags.js';
-import { getTextGenServer, getTextGenGenerationData, textgenerationwebui_settings } from './textgen-settings.js';
-import { tokenizers, getTextTokens, getTokenCount, getTokenCountAsync, getTokenizerModel } from './tokenizers.js';
+import { getTextGenServer, getTextGenGenerationData, textgenerationwebui_settings, textgen_types } from './textgen-settings.js';
+import { tokenizers, tokenizer_settings, getTextTokens, getTokenCount, getTokenCountAsync, getTokenizerModel } from './tokenizers.js';
 import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
-import { areLookupNamesEqual, findCanonicalNameInList, timestampToMoment, uuidv4, importFromExternalUrl, getCharaFilename } from './utils.js';
+import { areLookupNamesEqual, findCanonicalNameInList, timestampToMoment, uuidv4, importFromExternalUrl, getCharaFilename, escapeHtml, download, getFileText, getStringHash, createThumbnail, isValidUrl } from './utils.js';
 import { addGlobalVariable, addLocalVariable, decrementGlobalVariable, decrementLocalVariable, deleteGlobalVariable, deleteLocalVariable, existsGlobalVariable, existsLocalVariable, getGlobalVariable, getLocalVariable, incrementGlobalVariable, incrementLocalVariable, popLocalVariable, pushLocalVariable, setGlobalVariable, setLocalVariable } from './variables.js';
-import { convertCharacterBook, getWorldInfoPrompt, loadWorldInfo, loadWorldInfoBatch, reloadEditor, saveWorldInfo, updateWorldInfoList, wi_anchor_position, world_names, getCharaAuxWorlds, createNewWorldInfo, importEmbeddedWorldInfo, charUpdatePrimaryWorld, getCharacterEmbeddedWorld } from './world-info.js';
+import { convertCharacterBook, getWorldInfoPrompt, loadWorldInfo, loadWorldInfoBatch, reloadEditor, saveWorldInfo, updateWorldInfoList, wi_anchor_position, world_info_position, world_names, getCharaAuxWorlds, createNewWorldInfo, importEmbeddedWorldInfo, charUpdatePrimaryWorld, getCharacterEmbeddedWorld, newWorldInfoEntryTemplate, createWorldInfoEntry, setWorldInfoButtonClass, setGlobalWorldInfoSelection, deleteWorldInfoEntry, deleteWorldInfo, selected_world_info, getChatWorldInfoNames, setChatWorldInfoSelection, getSortedEntries } from './world-info.js';
 import { ChatCompletionService, TextCompletionService } from './custom-request.js';
 import { ConnectionManagerRequestService } from './extensions/shared.js';
 import { getChatCompletionConnectionProfiles, resolveChatCompletionRequestProfile } from './extensions/connection-manager/profile-resolver.js';
-import { updateReasoningUI, parseReasoningFromString, getReasoningTemplateByName } from './reasoning.js';
+import { updateReasoningUI, parseReasoningFromString, getReasoningTemplateByName, removeReasoningFromString } from './reasoning.js';
 import { IGNORE_SYMBOL, inject_ids } from './constants.js';
 import { macros } from './macros/macro-system.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { addMessages, updateMessages, deleteMessages, getMessage, getMessageCount } from './messages.js';
 import { createFloorState } from './floor-state.js';
-import { generateTask, generateTaskStream, GenerateTaskError } from './generate-task.js';
+import { generateTask, generateTaskStream, GenerateTaskError, resolveOpenAiStreamFlag } from './generate-task.js';
 import { createMessageEditorHandle, TakeoverError } from './message-takeover.js';
 import { generateHorde } from './horde.js';
 import { getKoboldGenerationData, kai_settings, koboldai_settings, koboldai_setting_names } from './kai-settings.js';
 import { getNovelGenerationData, nai_settings, novelai_settings, novelai_setting_names } from './nai-settings.js';
 import * as EDITS_API from './lib/edits/index.js';
+import { applyPluginLaneRegex } from './lib/plugin-prompt-regex.js';
+import { readPluginFloors, floorRecordToTaskMessage } from './lib/plugin-floors.js';
 import * as ITERATION_LIBRARY_API_NS from './iteration-library/index.js';
+import * as LUKER_TABS_API from './extensions/luker-tabs.js';
+import * as FIELD_HELP_API from './extensions/field-help.js';
+import { skillsApi } from './skills/api.js';
+import { SECRET_KEYS, secret_state } from './secrets.js';
+import { EmbeddingService } from './embedding-service.js';
+import * as LIB_BUNDLE from '../lib.js';
 
 /**
- * Layer 2 / Layer 3 export of the iteration-library surface (spec section 15).
+ * Layer 2 / Layer 3 export of the iteration-library surface.
  * Plugin-owned popups (CEA Character, CPA, MG Schema, Orchestrator) consume
- * this directly. The shell-era `iterationStudio` field was removed in Stage 6
- * of the iter-studio library overhaul.
+ * this directly. The shell-era `iterationStudio` field was removed when the
+ * iter-studio shell was retired.
  */
 const ITERATION_LIBRARY_API = Object.freeze({
     applyEdits: ITERATION_LIBRARY_API_NS.applyEdits,
@@ -176,6 +197,8 @@ const ITERATION_LIBRARY_API = Object.freeze({
     textDiff: ITERATION_LIBRARY_API_NS.textDiff,
     zoomOverlay: ITERATION_LIBRARY_API_NS.zoomOverlay,
     ui: ITERATION_LIBRARY_API_NS.ui,
+    tools: ITERATION_LIBRARY_API_NS.tools,
+    proposalBus: ITERATION_LIBRARY_API_NS.proposalBus,
     bindIterWorkspaceResizer: ITERATION_LIBRARY_API_NS.bindIterWorkspaceResizer,
 });
 
@@ -829,6 +852,23 @@ function normalizePresetRef(target = null, options = {}) {
 
     if (target && typeof target === 'object') {
         const collection = normalizePresetApi(target.collection || fallbackCollection);
+        const origin = target.origin && typeof target.origin === 'object'
+            ? (target.origin.kind === 'character' && target.origin.avatar
+                ? { kind: 'character', avatar: String(target.origin.avatar) }
+                : { kind: 'global' })
+            : { kind: 'global' };
+
+        // character-origin ref bypasses PresetManager's canonical-name lookup.
+        // That lookup targets the global preset library; card-bound presets
+        // live in a per-character namespace with no relation to the global
+        // list.  The caller's name string is preserved verbatim (trimmed).
+        if (origin.kind === 'character') {
+            const name = cleanText(target.name);
+            return collection && name
+                ? { collection, name, origin }
+                : null;
+        }
+
         const manager = getPresetManager(collection);
         const presetNames = getStoredPresetNames(collection);
         const selectedName = cleanText(manager?.getSelectedPresetName?.());
@@ -839,7 +879,7 @@ function normalizePresetRef(target = null, options = {}) {
             : selectedStoredName;
 
         return collection && resolvedName
-            ? { collection, name: resolvedName }
+            ? { collection, name: resolvedName, origin }
             : null;
     }
 
@@ -849,7 +889,7 @@ function normalizePresetRef(target = null, options = {}) {
         const selectedName = cleanText(manager?.getSelectedPresetName?.());
         const selectedStoredName = findCanonicalNameInList(getStoredPresetNames(collection), selectedName) || '';
         return collection && selectedStoredName
-            ? { collection, name: selectedStoredName }
+            ? { collection, name: selectedStoredName, origin: { kind: 'global' } }
             : null;
     }
 
@@ -858,7 +898,7 @@ function normalizePresetRef(target = null, options = {}) {
     const selectedName = cleanText(manager?.getSelectedPresetName?.());
     const selectedStoredName = findCanonicalNameInList(getStoredPresetNames(collection), selectedName) || '';
     return collection && selectedStoredName
-        ? { collection, name: selectedStoredName }
+        ? { collection, name: selectedStoredName, origin: { kind: 'global' } }
         : null;
 }
 
@@ -875,16 +915,87 @@ function buildPresetBodySnapshot(collection, name, body, source, { stored = true
 
 function listPresetRefs(collection = '') {
     const normalizedCollection = normalizePresetApi(collection);
+    const out = [];
+
+    // Card-bound refs only apply to chat completion (OpenAI-compatible
+    // collection).  TC, kobold, novel and horde collections use the manager
+    // list only.  We look up the active character via getContext() to avoid
+    // a static `characters[this_chid]` capture — the accessor tracks
+    // whichever slot the UI has selected.
+    if (normalizedCollection === 'openai') {
+        const ctx = getContext();
+        const character = ctx.characters?.[ctx.characterId];
+        if (character && typeof character === 'object' && character.avatar) {
+            const cardRefs = characterPresets.listCharacterBoundPresets(character);
+            for (const p of cardRefs) {
+                out.push({
+                    collection: normalizedCollection,
+                    name: p.name,
+                    origin: { kind: 'character', avatar: character.avatar },
+                });
+            }
+        }
+    }
+
     const names = getStoredPresetNames(normalizedCollection);
-    return names.map((name) => ({ collection: normalizedCollection, name }));
+    for (const name of names) {
+        out.push({
+            collection: normalizedCollection,
+            name,
+            origin: { kind: 'global' },
+        });
+    }
+    return out;
 }
 
 function getSelectedPresetRef(collection = '') {
+    const normalizedCollection = normalizePresetApi(collection);
+    if (normalizedCollection === 'openai') {
+        // Ghost `<option value>` prefix from preset-ref-codec.js is the
+        // sentinel that flags the selector value as pointing to a
+        // character-bound preset.
+        // Decode bypasses PresetManager's global-canonical-name lookup —
+        // the encoded name lives in the per-character namespace and has no
+        // relation to the global preset library. `typeof document` guards
+        // Node/SSR test environments where st-context.js is imported
+        // without a DOM.
+        const el = typeof document !== 'undefined' ? document.getElementById('settings_preset_openai') : null;
+        const rawValue = el ? String(el.value || '').trim() : '';
+        const decoded = decodeCardBoundOptionValue(rawValue);
+        if (decoded) {
+            return {
+                collection: 'openai',
+                name: decoded.name,
+                origin: { kind: 'character', avatar: decoded.avatar },
+            };
+        }
+    }
     return normalizePresetRef(collection || null);
 }
 
 function getLivePresetBody(collection = '') {
     const normalizedCollection = normalizePresetApi(collection);
+    const selectedRef = getSelectedPresetRef(normalizedCollection);
+
+    // Character-origin: body comes from Layer 1, not PresetManager.
+    // Card-bound presets are always considered `stored: true` because they
+    // persist on the character card itself; `source: 'character'` lets
+    // callers distinguish this from a global stored/live snapshot.
+    if (selectedRef?.origin?.kind === 'character') {
+        const character = getContext().characters.find(c => c?.avatar === selectedRef.origin.avatar);
+        if (!character) return null;
+        const hit = characterPresets.getCharacterBoundPreset(character, selectedRef.name);
+        if (!hit) return null;
+        const snap = buildPresetBodySnapshot(normalizedCollection, selectedRef.name, hit.preset, 'character', {
+            stored: true,
+            selected: true,
+        });
+        snap.ref = { collection: normalizedCollection, name: selectedRef.name, origin: selectedRef.origin };
+        return snap;
+    }
+
+    // Global-origin path (behaviour unchanged from pre-Task-3, plus origin
+    // stamp on the returned ref for API-layer consistency).
     const manager = getPresetManager(normalizedCollection);
     const selectedName = cleanText(manager?.getSelectedPresetName?.());
     const body = safeClone(manager?.getPresetSettings?.(selectedName) || {}, {});
@@ -895,16 +1006,51 @@ function getLivePresetBody(collection = '') {
         return null;
     }
 
-    return buildPresetBodySnapshot(normalizedCollection, snapshotName, body, 'live', {
+    const snap = buildPresetBodySnapshot(normalizedCollection, snapshotName, body, 'live', {
         stored: Boolean(storedRef),
         selected: true,
     });
+    snap.ref = { collection: normalizedCollection, name: snapshotName, origin: { kind: 'global' } };
+    return snap;
+}
+
+// Client-only composite state key for character-bound presets.
+// Server (`src/endpoints/presets.js`) sees this as an opaque preset name
+// string and stores it byte-for-byte under `{apiId, name}`. The prefix is
+// intentionally distinct from the DOM selector prefix `__luker_card__::`
+// (see character/preset-ref-codec.js); mixing them would let a naive server
+// consumer double-decode and corrupt existing state slots.
+const CARD_BOUND_STATE_KEY_PREFIX = '__lc__::';
+
+function composeStateTarget(ref) {
+    if (!ref || !ref.collection) return null;
+    if (ref.origin?.kind === 'character') {
+        const encAvatar = encodeURIComponent(String(ref.origin.avatar || ''));
+        return {
+            apiId: ref.collection,
+            name: `${CARD_BOUND_STATE_KEY_PREFIX}${encAvatar}::${ref.name}`,
+        };
+    }
+    return { apiId: ref.collection, name: ref.name };
 }
 
 function getStoredPresetBody(target = null) {
     const ref = normalizePresetRef(target);
     if (!ref) {
         return null;
+    }
+
+    if (ref.origin?.kind === 'character') {
+        const character = getContext().characters.find(c => c?.avatar === ref.origin.avatar);
+        if (!character) return null;
+        const hit = characterPresets.getCharacterBoundPreset(character, ref.name);
+        if (!hit) return null;
+        const snap = buildPresetBodySnapshot(ref.collection, ref.name, hit.preset, 'character', {
+            stored: true,
+            selected: false,
+        });
+        snap.ref = { collection: ref.collection, name: ref.name, origin: ref.origin };
+        return snap;
     }
 
     const manager = getPresetManager(ref.collection);
@@ -914,10 +1060,28 @@ function getStoredPresetBody(target = null) {
     }
 
     const selectedRef = normalizePresetRef(ref.collection);
-    return buildPresetBodySnapshot(ref.collection, ref.name, body, 'stored', {
+    const snap = buildPresetBodySnapshot(ref.collection, ref.name, body, 'stored', {
         stored: true,
         selected: Boolean(selectedRef && areLookupNamesEqual(selectedRef.name, ref.name)),
     });
+    snap.ref = { collection: ref.collection, name: ref.name, origin: { kind: 'global' } };
+    return snap;
+}
+
+/**
+ * Resolve a preset name against the global chat completion library only,
+ * never the current character's card-bound set.  This is the slash-command
+ * / generic-code lookup semantic: callers writing `/preset name=Foo`
+ * expect Foo to bind to the global library entry even when a same-named
+ * card-bound preset exists on the active character.
+ */
+function resolvePresetGlobalOnly(name) {
+    const collection = 'openai';
+    const cleanedName = cleanText(name);
+    if (!cleanedName) return null;
+    const canonical = findCanonicalNameInList(getStoredPresetNames(collection), cleanedName);
+    if (!canonical) return null;
+    return { collection, name: canonical, origin: { kind: 'global' } };
 }
 
 async function savePresetBody(target, body, options = {}) {
@@ -925,6 +1089,27 @@ async function savePresetBody(target, body, options = {}) {
     const presetBody = safeClone(isPlainObject(body) ? body : {}, {});
     if (!ref) {
         return { ok: false, ref: null, mode: 'noop', operations: [] };
+    }
+
+    if (ref.origin?.kind === 'character') {
+        const character = getContext().characters.find(c => c?.avatar === ref.origin.avatar);
+        if (!character) {
+            return { ok: false, ref, mode: 'character', operations: [] };
+        }
+        // Layer 1 strips OpenAI connection fields, applies read-spread-overlay
+        // to preserve sibling luker.* subkeys, and persists via writeExtensionField.
+        // Errors bubble up per the no-fallback rule; the caller sees the throw.
+        await characterPresets.updateCharacterBoundPreset(character, ref.name, presetBody);
+        const savedRef = { collection: ref.collection, name: ref.name, origin: ref.origin };
+        return {
+            ok: true,
+            ref: savedRef,
+            mode: 'character',
+            operations: [],
+            response: null,
+            body: safeClone(presetBody, {}),
+            snapshot: getStoredPresetBody(savedRef),
+        };
     }
 
     const manager = getPresetManager(ref.collection);
@@ -953,12 +1138,12 @@ async function savePresetBody(target, body, options = {}) {
     manager?.updateList?.(savedName, presetBody, { select: shouldSelect });
     return {
         ok: true,
-        ref: { collection: ref.collection, name: savedName },
+        ref: { collection: ref.collection, name: savedName, origin: { kind: 'global' } },
         mode: saveResult.mode,
         operations: safeClone(saveResult.operations || [], []),
         response: saveResult.response || null,
         body: safeClone(presetBody, {}),
-        snapshot: getStoredPresetBody({ collection: ref.collection, name: savedName }),
+        snapshot: getStoredPresetBody({ collection: ref.collection, name: savedName, origin: { kind: 'global' } }),
     };
 }
 
@@ -1331,53 +1516,41 @@ function normalizePromptMessages(messages) {
             normalized.signature = signature;
         }
 
+        const reasoning = typeof message.reasoning === 'string' ? message.reasoning : '';
+        if (reasoning) {
+            normalized.reasoning = reasoning;
+        }
+
+        if (Array.isArray(message.reasoning_blocks) && message.reasoning_blocks.length > 0) {
+            normalized.reasoning_blocks = structuredClone(message.reasoning_blocks);
+        }
+
+        if (Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) {
+            normalized.reasoning_details = structuredClone(message.reasoning_details);
+        }
+
+        // Internal-only floor provenance (see lib/plugin-prompt-regex.js):
+        // messages converted from chat floors by floorRecordToTaskMessage
+        // carry it so applyPluginLaneRegex skips their already-done regex
+        // pass. Stripped again before any network payload leaves.
+        if (typeof message.sourceFloorIndex === 'number' && Number.isFinite(message.sourceFloorIndex)) {
+            normalized.sourceFloorIndex = message.sourceFloorIndex;
+        }
+
         result.push(normalized);
     }
     return result;
 }
 
-function getPluginRegexPlacementForPromptMessage(message) {
-    const role = normalizePromptMessageRole(message?.role);
-    if (role === 'user') {
-        return regex_placement.USER_INPUT;
-    }
-    if (role === 'assistant') {
-        return regex_placement.AI_OUTPUT;
-    }
-    return null;
-}
-
-function applyPluginRegexToPromptMessages(messages) {
-    if (!Array.isArray(messages) || messages.length === 0) {
-        return [];
-    }
-
-    const eligibleIndexes = [];
-    for (let index = 0; index < messages.length; index++) {
-        if (getPluginRegexPlacementForPromptMessage(messages[index]) !== null) {
-            eligibleIndexes.push(index);
-        }
-    }
-
-    const depthByIndex = new Map(
-        eligibleIndexes.map((index, orderIndex) => [index, eligibleIndexes.length - orderIndex - 1]),
-    );
-
-    return messages.map((message, index) => {
-        const placement = getPluginRegexPlacementForPromptMessage(message);
-        if (placement === null || typeof message?.content !== 'string') {
-            return message;
-        }
-
-        return {
-            ...message,
-            content: getRegexedString(message.content, placement, {
-                isPluginPrompt: true,
-                depth: depthByIndex.get(index),
-            }),
-        };
-    });
-}
+// Plugin-lane regex cooking for prompt-message arrays lives in
+// lib/plugin-prompt-regex.js (applyPluginLaneRegex). The previous local
+// implementation derived depth from the array position of plugin
+// messages — not real chat depth — and had no way to skip messages whose
+// text was already regexed upstream (chat-floor conversions). The
+// dispatcher fixes both: unmarked user/assistant messages are cooked
+// once with { isPluginPrompt: true } and no depth, marked messages pass
+// through untouched, and the internal sourceFloorIndex marker is
+// stripped from every returned message.
 
 function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null) {
     if (!runtimeWorldInfo || typeof runtimeWorldInfo !== 'object') {
@@ -1714,6 +1887,35 @@ function normalizeRuntimeWorldInfoDepth(rawDepthEntries) {
         });
 }
 
+function normalizeRuntimeWorldInfoActivatedEntries(rawEntries) {
+    if (!Array.isArray(rawEntries)) return [];
+    const result = [];
+    for (const entry of rawEntries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const normalized = {
+            world: String(entry.world ?? '').trim(),
+            comment: String(entry.comment ?? '').trim(),
+            uid: entry.uid ?? null,
+            position: Number.isFinite(Number(entry.position)) ? Number(entry.position) : null,
+        };
+        // Depth + role are only meaningful for atDepth (position=4); copy them
+        // unconditionally so downstream renderers can still inspect them if
+        // they want, but don't fabricate values when missing.
+        if (entry.depth !== undefined && entry.depth !== null) {
+            normalized.depth = Math.max(0, Math.floor(Number(entry.depth) || 0));
+        }
+        if (entry.role !== undefined && entry.role !== null) {
+            normalized.role = entry.role;
+        }
+        // Outlet name for position=7 — keep so the popup can label outlets.
+        if (typeof entry.outletName === 'string' && entry.outletName.trim()) {
+            normalized.outletName = entry.outletName.trim();
+        }
+        result.push(normalized);
+    }
+    return result;
+}
+
 function normalizeRuntimeWorldInfo(runtimeWorldInfo = null) {
     const source = runtimeWorldInfo && typeof runtimeWorldInfo === 'object' ? runtimeWorldInfo : {};
     return {
@@ -1724,6 +1926,10 @@ function normalizeRuntimeWorldInfo(runtimeWorldInfo = null) {
         worldInfoExamples: normalizeRuntimeWorldInfoExamples(source.worldInfoExamples),
         anBefore: normalizeRuntimeWorldInfoNoteEntries(source.anBefore),
         anAfter: normalizeRuntimeWorldInfoNoteEntries(source.anAfter),
+        // Per-entry attribution (lorebook + comment + position) preserved
+        // alongside the existing pre-formatted text buckets. Consumers that
+        // need book/comment names read this; existing consumers ignore it.
+        activatedEntries: normalizeRuntimeWorldInfoActivatedEntries(source.activatedEntries),
     };
 }
 
@@ -1750,6 +1956,10 @@ function applyWorldInfoPostActivationHook(runtimeWorldInfo = null, postActivatio
         })),
         anBefore: [...normalized.anBefore],
         anAfter: [...normalized.anAfter],
+        // Pass the activated-entry attribution through so post-hooks that
+        // re-shape the payload (e.g. rewriteDepthWorldInfoToAfter) don't
+        // drop the per-entry book / comment data.
+        activatedEntries: normalized.activatedEntries.map(entry => ({ ...entry })),
     };
 
     try {
@@ -1993,6 +2203,11 @@ async function resolveWorldInfoForMessages(messages = [], {
             worldInfoExamples: Array.isArray(resolution?.worldInfoExamples) ? resolution.worldInfoExamples : [],
             anBefore: Array.isArray(resolution?.anBefore) ? resolution.anBefore : [],
             anAfter: Array.isArray(resolution?.anAfter) ? resolution.anAfter : [],
+            // Pass raw activated entries through so the popup can show
+            // per-entry lorebook + comment attribution. See
+            // public/scripts/iteration-library/simulation-review/wi-hits.js
+            // for the consumer.
+            activatedEntries: Array.isArray(resolution?.activatedEntries) ? resolution.activatedEntries : [],
         }, postActivationHook);
     } catch (error) {
         console.warn('[LUKER] resolveWorldInfoForMessages failed', error);
@@ -2141,7 +2356,7 @@ function buildPresetAwarePromptMessages({
         }
     }
 
-    const pluginRegexMessages = applyPluginRegexToPromptMessages(normalizedMessages);
+    const pluginRegexMessages = applyPluginLaneRegex(normalizedMessages, { applyRegex: getRegexedString });
 
     const orderedMessages = buildPluginMessagesFromPromptOrder(
         resolvedEnvelope?.promptCore?.completion,
@@ -2179,6 +2394,16 @@ function buildGenerateTaskSenders() {
             novelai_setting_names,
             amount_gen,
         }),
+        // Snapshot the OpenAI preset registry so generate-task can decide
+        // streaming transport from the preset the caller named (or the
+        // currently selected chat-completion preset if `llmPresetName` is
+        // empty). Generation params are read off the named preset here;
+        // unnamed callers fall through to `oai_settings.stream_openai`.
+        getOpenAiRuntime: () => ({
+            oai_settings,
+            openai_settings,
+            openai_setting_names,
+        }),
     };
 }
 
@@ -2187,14 +2412,16 @@ export function getContext() {
         accountStorage,
         chat,
         characters: getCharacterArrayApiProxy(characters),
-        groups,
-        name1,
-        name2,
-        characterId: this_chid,
-        groupId: selected_group,
-        chatId: selected_group
-            ? groups.find(x => x.id == selected_group)?.chat_id
-            : (characters[this_chid]?.chat),
+        get groups() { return groups; },
+        get name1() { return name1; },
+        get name2() { return name2; },
+        get characterId() { return this_chid; },
+        get groupId() { return selected_group; },
+        get chatId() {
+            return selected_group
+                ? groups.find(x => x.id == selected_group)?.chat_id
+                : (characters[this_chid]?.chat);
+        },
         getCurrentChatId,
         getRequestHeaders,
         reloadCurrentChat,
@@ -2204,11 +2431,54 @@ export function getContext() {
         getPastCharacterChats,
         deleteCharacterChat: deleteCharacterChatByName,
         saveSettingsDebounced,
+        // Prompt-scoped regex helpers. Third-party plugins (orchestrator,
+        // memory-graph, iter-studio, ...) that surface chat text to an
+        // LLM must rewrite it through the user's regex scripts, or their
+        // agents see raw `.mes` while the main generation pipeline sees
+        // the rewritten text. Direct `import` from
+        // `extensions/regex/engine.js` would transitively pull
+        // `public/script.js` and its DOM bootstrap chain into environments
+        // that can't handle it (jest ESM, isolated test rigs). Exposing
+        // the two primitives here keeps plugins DOM-clean and matches the
+        // three-layer API contract.
+        //
+        // - `applyRegex(rawString, placement, params?)` — thin alias for
+        //   `getRegexedString`. `placement` is a `regex_placement.*` value;
+        //   `params` mirrors the engine signature ({ characterOverride,
+        //   isMarkdown, isPrompt, isPluginPrompt, isEdit, depth }).
+        // - `placement` — the `regex_placement` enum (USER_INPUT / AI_OUTPUT
+        //   / SLASH_COMMAND / WORLD_INFO / REASONING).
+        //
+        // For READING chat floors as cooked prompt-ready records, prefer
+        // `readPluginFloors` below over hand-rolling a chat walk — it
+        // already routes every floor through this lane with real depths.
+        regex: {
+            applyRegex: getRegexedString,
+            placement: regex_placement,
+        },
+        // Chat floor accessor for plugin LLM requests (lib/plugin-floors.js):
+        // walks the current chat once, cooks each floor through the plugin
+        // regex lane above with real depth-from-end, and returns records
+        // with 1-based `seq` / `sourceIndex` / `depth`. Options:
+        // { fromSeq, toSeq, fromDepth, toDepth, roles } (default roles
+        // ['user','assistant'] also excludes is_system floors).
+        // `floorRecordToTaskMessage` converts a record into a task message
+        // stamped so the dispatch layer skips its own regex pass.
+        readPluginFloors: (options = {}) => readPluginFloors(getContext(), options),
+        floorRecordToTaskMessage,
         iterationLibrary: ITERATION_LIBRARY_API,
         edits: EDITS_API,
-        onlineStatus: online_status,
-        maxContext: Number(max_context),
-        chatMetadata: chat_metadata,
+        renderLukerTabs: LUKER_TABS_API.renderLukerTabs,
+        renderFieldHelpButton: FIELD_HELP_API.renderFieldHelpButton,
+        skills: skillsApi,
+        get onlineStatus() { return online_status; },
+        get maxContext() { return Number(max_context); },
+        get chatMetadata() { return chat_metadata; },
+        // Back-compat: some third-party extensions assign `ctx.chatMetadata = obj`
+        // to replace the whole metadata. The getter above made that throw
+        // (TypeError: only has a getter). Route the assignment through
+        // updateChatMetadata so it actually replaces module-scope `chat_metadata`.
+        set chatMetadata(value) { updateChatMetadata(value, true); },
         saveMetadataDebounced,
         streamingProcessor,
         eventSource,
@@ -2216,6 +2486,19 @@ export function getContext() {
         generateTask,
         generateTaskStream,
         GenerateTaskError,
+        // Read `stream_openai` from the named chat-completion preset
+        // (fallback: the currently selected preset). Plugins use this to
+        // decide whether to consume chunk deltas — i.e. pick between
+        // `generateTaskStream` (chunks) and `generateTask` (terminal only)
+        // for the same caller-supplied `llmPresetName`. Transport
+        // selection inside `generateTask` is already driven off the same
+        // signal; this exposure exists so callers that *do* want to render
+        // tokens live (orchestrator's run-panel, etc.) can mirror the
+        // user's preset choice instead of inventing a parallel toggle.
+        isStreamingPresetEnabled: (llmPresetName = '') => resolveOpenAiStreamFlag(
+            buildGenerateTaskSenders().getOpenAiRuntime?.() ?? null,
+            llmPresetName,
+        ),
         createMessageEditorHandle,
         TakeoverError,
         /** @deprecated Use addMessages() instead */
@@ -2234,14 +2517,16 @@ export function getContext() {
         sendGenerationRequest,
         stopGeneration,
         tokenizers,
+        tokenizer_settings,
         getTextTokens,
         /** @deprecated Use getTokenCountAsync instead */
         getTokenCount,
         getTokenCountAsync,
-        extensionPrompts: extension_prompts,
+        get extensionPrompts() { return extension_prompts; },
         setExtensionPrompt,
         updateChatMetadata,
         saveChat: saveChatConditional,
+        saveChatDebounced,
         /** @deprecated Internal, use addMessages() instead */
         appendChatMessages,
         /** @deprecated Internal, use updateMessages()/deleteMessages() instead */
@@ -2256,6 +2541,7 @@ export function getContext() {
         presets: {
             list: listPresetRefs,
             resolve: normalizePresetRef,
+            resolveGlobalOnly: resolvePresetGlobalOnly,
             getSelected: getSelectedPresetRef,
             getLive: getLivePresetBody,
             getStored: getStoredPresetBody,
@@ -2265,25 +2551,37 @@ export function getContext() {
             state: {
                 get: (namespace, options = {}) => getPresetState(namespace, {
                     ...options,
-                    target: normalizePresetRef(options?.target, { collection: options?.collection }),
+                    target: composeStateTarget(normalizePresetRef(options?.target, { collection: options?.collection })),
                 }),
                 getBatch: (namespaces, options = {}) => getPresetStateBatch(namespaces, {
                     ...options,
-                    target: normalizePresetRef(options?.target, { collection: options?.collection }),
+                    target: composeStateTarget(normalizePresetRef(options?.target, { collection: options?.collection })),
                 }),
                 patch: (namespace, operations, options = {}) => patchPresetState(namespace, operations, {
                     ...options,
-                    target: normalizePresetRef(options?.target, { collection: options?.collection }),
+                    target: composeStateTarget(normalizePresetRef(options?.target, { collection: options?.collection })),
                 }),
                 update: (namespace, updater, options = {}) => updatePresetState(namespace, updater, {
                     ...options,
-                    target: normalizePresetRef(options?.target, { collection: options?.collection }),
+                    target: composeStateTarget(normalizePresetRef(options?.target, { collection: options?.collection })),
                 }),
                 delete: (namespace, options = {}) => deletePresetState(namespace, {
                     ...options,
-                    target: normalizePresetRef(options?.target, { collection: options?.collection }),
+                    target: composeStateTarget(normalizePresetRef(options?.target, { collection: options?.collection })),
                 }),
-                deleteAll: (target = null) => deleteAllPresetState(normalizePresetRef(target)),
+                deleteAll: (target = null) => deleteAllPresetState(composeStateTarget(normalizePresetRef(target))),
+            },
+        },
+        character: {
+            presets: {
+                list: characterPresets.listCharacterBoundPresets,
+                get: characterPresets.getCharacterBoundPreset,
+                add: characterPresets.addCharacterBoundPreset,
+                update: characterPresets.updateCharacterBoundPreset,
+                remove: characterPresets.removeCharacterBoundPreset,
+                setDefault: characterPresets.setCharacterBoundDefault,
+                resolveByName: characterPresets.resolveCharacterBoundPresetByName,
+                clearAll: characterPresets.clearAllCharacterBoundPresets,
             },
         },
         connectionProfiles: {
@@ -2337,7 +2635,7 @@ export function getContext() {
         showLoader,
         /** @deprecated Use loader.hide instead. */
         hideLoader,
-        mainApi: main_api,
+        get mainApi() { return main_api; },
         extensionSettings: extension_settings,
         ModuleWorkerWrapper,
         getTokenizerModel,
@@ -2357,7 +2655,7 @@ export function getContext() {
         addLocaleData,
         tags,
         tagMap: tag_map,
-        menuType: menu_type,
+        get menuType() { return menu_type; },
         createCharacterData: create_save,
         /** @deprecated Legacy snake-case naming, compatibility with old extensions */
         event_types: event_types,
@@ -2431,6 +2729,13 @@ export function getContext() {
         getWorldInfoNames: () => Array.isArray(world_names) ? [...world_names] : [],
         getCharaAuxWorlds,
         createWorldBook: createNewWorldInfo,
+        // File-level delete for a world book by name. Used by CEA's
+        // post-replace OPEN_EDITOR rollback when the user closes the
+        // popup without applying any edits — the newly-materialized
+        // book (which didn't exist before OPEN_EDITOR was picked) is
+        // removed so the character's disk state matches the pre-replace
+        // baseline. Entry-level delete stays on `worldInfoEntry.delete`.
+        deleteWorldBook: deleteWorldInfo,
         importEmbeddedWorldInfo,
         charUpdatePrimaryWorld,
         getCharacterEmbeddedWorld,
@@ -2439,6 +2744,19 @@ export function getContext() {
         getTextGenServer,
         extractMessageFromData,
         getPresetManager,
+        // Preset ↔ lorebook embed pipeline (Luker symmetry with the skills
+        // and character-card embed paths). Lazy-loaded to keep the heavy
+        // world-info.js import out of the context module's load chain.
+        presetLorebook: {
+            extractFromPresetBody: (presetBody) => import('./preset-lorebook-embed.js')
+                .then((m) => m.extractEmbeddedLorebookPayload(presetBody)),
+            bind: (opts) => import('./preset-lorebook-embed.js')
+                .then((m) => m.bindLorebookToPreset(opts)),
+            unbind: (opts) => import('./preset-lorebook-embed.js')
+                .then((m) => m.unbindLorebookFromPreset(opts)),
+            applyFromPresetBody: (opts) => import('./preset-lorebook-embed.js')
+                .then((m) => m.applyEmbeddedLorebookFromPreset(opts)),
+        },
         getActivePromptPresetEnvelope,
         getActivePromptLayout,
         formatPromptPresetEnvelope,
@@ -2460,6 +2778,10 @@ export function getContext() {
         getExtensionApi,
         getCharacterState,
         setCharacterState,
+        patchCharacterState,
+        updateCharacterState,
+        getCharacterStateBatch,
+        deleteCharacterState,
         updateCharacterData,
         persistCharacterData,
         persistCharacterDataDebounced,
@@ -2468,6 +2790,63 @@ export function getContext() {
         },
         constants: {
             unset: UNSET_VALUE,
+            promptRoles: extension_prompt_roles,
+            promptTypes: extension_prompt_types,
+            wiAnchor: wi_anchor_position,
+            wiPosition: world_info_position,
+        },
+        secrets: {
+            KEYS: SECRET_KEYS,
+            get state() { return secret_state; },
+        },
+        lib: {
+            DOMPurify: LIB_BUNDLE.DOMPurify,
+            lodash: LIB_BUNDLE.lodash,
+            DiffMatchPatch: LIB_BUNDLE.DiffMatchPatch,
+            showdown: LIB_BUNDLE.showdown,
+            yaml: LIB_BUNDLE.yaml,
+        },
+        embeddingService: EmbeddingService,
+        get markdownConverter() { return converter; },
+        sendTextareaMessage,
+        buildObjectPatchOperationsAsync,
+        performFuzzySearch,
+        removeReasoningFromString,
+        resolveChatStateTarget,
+        createModelIcon,
+        saveSettings,
+        escapeHtml,
+        download,
+        getFileText,
+        getStringHash,
+        createThumbnail,
+        isValidUrl,
+        worldInfoEntry: {
+            template: newWorldInfoEntryTemplate,
+            create: createWorldInfoEntry,
+            delete: deleteWorldInfoEntry,
+            setButtonClass: setWorldInfoButtonClass,
+            setGlobalSelection: setGlobalWorldInfoSelection,
+            getSorted: getSortedEntries,
+        },
+        chatWorldInfo: {
+            getNames: getChatWorldInfoNames,
+            setSelection: setChatWorldInfoSelection,
+            get globalSelection() { return selected_world_info; },
+        },
+        openai: {
+            get proxies() { return proxies; },
+            ZAI_ENDPOINT,
+            stripPresetConnectionFields: stripOpenAIConnectionFieldsFromPreset,
+            savePreset: saveOpenAIPreset,
+            applyByName: applyPresetByName,
+            hasUnsavedChanges: hasUnsavedOpenAIPresetChanges,
+            get settings() { return openai_settings; },
+            get settingNames() { return openai_setting_names; },
+            get promptManager() { return promptManager; },
+        },
+        textCompletion: {
+            types: textgen_types,
         },
     };
 }

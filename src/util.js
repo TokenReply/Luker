@@ -139,15 +139,14 @@ function getSimpleGitOptions(baseDir = undefined) {
 /**
  * Returns the version of the running instance. Get the version from package.json and git metadata.
  * Also returns the agent string for the Horde API.
- * isLatest is computed by comparing package version against the highest remote git tag version.
- * @returns {Promise<{agent: string, compatAgent: string, stCompatVersion: string, pkgVersion: string, gitRevision: string | null, gitBranch: string | null, commitDate: string | null, isLatest: boolean, isDocker: boolean}>} Version info object
+ * Performs only local reads; use checkRemoteVersion() for the upstream tag comparison.
+ * @returns {Promise<{agent: string, compatAgent: string, stCompatVersion: string, pkgVersion: string, gitRevision: string | null, gitBranch: string | null, commitDate: string | null, isDocker: boolean}>} Version info object
  */
 export async function getVersion() {
     let pkgVersion = 'UNKNOWN';
     let gitRevision = null;
     let gitBranch = null;
     let commitDate = null;
-    let isLatest = true;
 
     try {
         const require = createRequire(import.meta.url);
@@ -162,6 +161,30 @@ export async function getVersion() {
             } catch {
                 // No local git metadata (e.g. Docker image without .git). Continue silently.
             }
+        }
+    } catch {
+        // suppress exception
+    }
+
+    const stCompatVersion = String(process.env.LUKER_ST_COMPAT_VERSION || '1.18.0').trim() || '1.18.0';
+    const agent = `Luker:${pkgVersion}:Cohee#1207`;
+    const compatAgent = `Luker:${stCompatVersion}:Cohee#1207`;
+    const isDockerRuntime = isDocker();
+    return { agent, compatAgent, stCompatVersion, pkgVersion, gitRevision, gitBranch, commitDate: commitDate?.trim() ?? null, isDocker: isDockerRuntime };
+}
+
+/**
+ * Checks GitHub for the latest release tag and determines if an update is available.
+ * @returns {Promise<{isLatest: boolean}>} Update info
+ */
+export async function checkRemoteVersion() {
+    let isLatest = true;
+    try {
+        const require = createRequire(import.meta.url);
+        const pkgJson = require(path.join(serverDirectory, './package.json'));
+        const pkgVersion = pkgJson.version;
+        if (commandExistsSync('git')) {
+            const git = simpleGit({ baseDir: serverDirectory });
             let remoteTags = '';
             try {
                 remoteTags = await git.listRemote(['--tags', 'origin']);
@@ -183,12 +206,7 @@ export async function getVersion() {
     } catch {
         // suppress exception
     }
-
-    const stCompatVersion = String(process.env.LUKER_ST_COMPAT_VERSION || '1.15.0').trim() || '1.15.0';
-    const agent = `Luker:${pkgVersion}:Cohee#1207`;
-    const compatAgent = `Luker:${stCompatVersion}:Cohee#1207`;
-    const isDockerRuntime = isDocker();
-    return { agent, compatAgent, stCompatVersion, pkgVersion, gitRevision, gitBranch, commitDate: commitDate?.trim() ?? null, isLatest, isDocker: isDockerRuntime };
+    return { isLatest };
 }
 
 /**
@@ -451,10 +469,16 @@ export function normalizeZipEntryPath(entryName) {
 }
 
 const LOOKUP_VARIATION_SELECTORS_RE = /[\uFE0E\uFE0F\u{E0100}-\u{E01EF}]/gu;
+const LOOKUP_WHITESPACE_RE = /\s+/g;
 
 /**
  * Normalizes a human-readable name for tolerant lookup.
- * Keeps the visible text intact except for emoji/text presentation selectors.
+ * Folds invisible differences (emoji/text presentation selectors, runs of
+ * any whitespace including NBSP/full-width space/tabs) so a card whose
+ * `extensions.world` drifted to "name  with  doubles" still finds the
+ * "name with doubles.json" on disk. Exact matches always win over tolerant
+ * ones at the callsite, so distinct files with intentionally different
+ * spacing keep their own identity.
  * @param {string} value
  * @returns {string}
  */
@@ -464,7 +488,9 @@ export function normalizeLookupText(value) {
         return '';
     }
 
-    return text.normalize('NFC').replace(LOOKUP_VARIATION_SELECTORS_RE, '');
+    return text.normalize('NFC')
+        .replace(LOOKUP_VARIATION_SELECTORS_RE, '')
+        .replace(LOOKUP_WHITESPACE_RE, ' ');
 }
 
 /**

@@ -1,6 +1,6 @@
 import { Popper } from '../lib.js';
 
-import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, EXTENSIONS_CLIENT_VERSION } from '../script.js';
+import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, EXTENSIONS_CLIENT_VERSION, buildObjectPatchOperationsAsync, buildObjectPatchOperations, cloneJsonValue } from '../script.js';
 import { showLoader } from './loader.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { renderTemplate, renderTemplateAsync } from './templates.js';
@@ -11,6 +11,13 @@ import { addLocaleData, getCurrentLocale, t } from './i18n.js';
 import { debounce_timeout } from './constants.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { SimpleMutex } from './util/SimpleMutex.js';
+import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './state-errors.js';
+import {
+    formatHttpErrorHint,
+    formatTransportErrorHint,
+    formatConflictHint,
+    formatValidationArgsHint,
+} from './state-errors/format.js';
 
 export {
     getContext,
@@ -114,7 +121,7 @@ const defaultUrl = 'http://localhost:5100';
  */
 export const isOfficialExtension = (url) => {
     try {
-        return /^https:\/\/github\.com\/SillyTavern\/(.+)$/i.test(new URL(url).href);
+        return /^https:\/\/github\.com\/(SillyTavern|funnycups)\/(.+)$/i.test(new URL(url).href);
     } catch (e) {
         return false;
     }
@@ -580,6 +587,23 @@ async function getManifests(names) {
 
 /**
  * Tries to activate all available extensions that are not already active.
+ *
+ * Extensions are activated in groups by `loading_order` (ascending):
+ * within the same `loading_order`, activation runs in parallel; between
+ * different `loading_order` values, the next group only starts after the
+ * previous group's activate hooks have all settled. This preserves the
+ * upstream contract that an extension with lower `loading_order` finishes
+ * initializing — including event listener registration — before any
+ * higher-`loading_order` extension starts, while still parallelizing
+ * extensions that share an order.
+ *
+ * Cross-order ordering matters in practice: e.g. ST-Prompt-Template
+ * (`loading_order: 1`) registers a `USER_MESSAGE_RENDERED` listener that
+ * rewrites `.mes_text` via `updateMessageBlock`, and JS-Slash-Runner
+ * registers a listener that wraps `<pre>` into a `TH-render` iframe.
+ * If the iframe-wrapping listener runs first and the DOM-rewriting one
+ * runs second, the iframe is destroyed; the only thing keeping that
+ * order stable is `loading_order`-driven serial init.
  * @returns {Promise<void>}
  */
 async function activateExtensions() {
@@ -587,17 +611,14 @@ async function activateExtensions() {
     const clientVersion = EXTENSIONS_CLIENT_VERSION.split(':')[1];
     const extensions = Object.entries(manifests).sort((a, b) => sortManifestsByOrder(a[1], b[1]));
     const extensionNames = extensions.map(x => x[0]);
-    const promises = [];
 
-    for (let entry of extensions) {
-        const name = entry[0];
-        const manifest = entry[1];
+    async function activateOne(name, manifest) {
         const extensionDependencies = manifest.dependencies;
         const minClientVersion = manifest.minimum_client_version;
         const displayName = manifest.display_name || name;
 
         if (activeExtensions.has(name)) {
-            continue;
+            return;
         }
         // Client version requirement: pass if 'minimum_client_version' is undefined or null.
         let meetsClientMinimumVersion = true;
@@ -632,7 +653,7 @@ async function activateExtensions() {
         if (meetsExtensionDeps && meetsClientMinimumVersion && !isDisabled) {
             try {
                 console.debug('Activating extension', name);
-                const promise = addExtensionLocale(name, manifest)
+                return addExtensionLocale(name, manifest)
                     .finally(() =>
                         Promise.all([addExtensionScript(name, manifest), addExtensionStyle(name, manifest)]),
                     )
@@ -644,7 +665,6 @@ async function activateExtensions() {
                         console.log('Could not activate extension', name, err);
                         extensionLoadErrors.add(t`Extension "${displayName}" failed to load: ${formatExtensionLoadError(err)}`);
                     });
-                promises.push(promise);
             } catch (error) {
                 console.error('Could not activate extension', name, error);
             }
@@ -662,7 +682,26 @@ async function activateExtensions() {
         }
     }
 
-    await Promise.allSettled(promises);
+    // Walk the (already loading_order-sorted) list and flush each
+    // same-order run as a parallel batch before starting the next.
+    let groupStart = 0;
+    while (groupStart < extensions.length) {
+        const groupOrder = parseInt(extensions[groupStart][1].loading_order);
+        let groupEnd = groupStart + 1;
+        while (
+            groupEnd < extensions.length &&
+            parseInt(extensions[groupEnd][1].loading_order) === groupOrder
+        ) {
+            groupEnd++;
+        }
+        const groupPromises = extensions
+            .slice(groupStart, groupEnd)
+            .map(([name, manifest]) => activateOne(name, manifest))
+            .filter(Boolean);
+        await Promise.allSettled(groupPromises);
+        groupStart = groupEnd;
+    }
+
     $('#extensions_details').toggleClass('warning', extensionLoadErrors.size > 0);
 }
 
@@ -796,29 +835,27 @@ function addExtensionScript(name, manifest) {
         return Promise.resolve();
     }
 
-    return new Promise((resolve, reject) => {
-        const url = `/scripts/extensions/${name}/${manifest.js}`;
-        const id = sanitizeSelector(`${name}-js`);
-        let ready = false;
+    const url = `/scripts/extensions/${name}/${manifest.js}`;
+    const id = sanitizeSelector(`${name}-js`);
 
-        if ($(`script[id="${id}"]`).length === 0) {
-            const script = document.createElement('script');
-            script.id = id;
-            script.type = 'module';
-            script.src = url;
-            script.async = true;
-            script.onerror = function (err) {
-                reject(new Error(formatExtensionLoadError(err, url)));
-            };
-            script.onload = function () {
-                if (!ready) {
-                    ready = true;
-                    resolve();
-                }
-            };
-            document.body.appendChild(script);
-        }
-    });
+    if ($(`script[id="${id}"]`).length !== 0) {
+        return Promise.resolve();
+    }
+
+    // Marker element for de-dup + DOM inspection. The real load semantics
+    // (error detail) still go through import() below; marker.src is set so
+    // third-party extensions that self-locate by scanning document.scripts
+    // for their own src (e.g. `for s of scripts: if s.src.includes('foo.js')`)
+    // keep working. Module map is URL-keyed and shared with import(), so the
+    // module still evaluates exactly once.
+    const marker = document.createElement('script');
+    marker.id = id;
+    marker.type = 'module';
+    marker.src = url;
+    marker.dataset.extensionSrc = url;
+    document.body.appendChild(marker);
+
+    return import(new URL(url, window.location.href).href).then(() => undefined);
 }
 
 /**
@@ -2203,21 +2240,44 @@ export async function writeExtensionField(characterId, key, value) {
  * without modifying the card JSON itself.
  * @param {string} avatar - Character avatar filename (e.g. 'xxx.png')
  * @param {string} namespace - Storage namespace (e.g. 'my_extension')
- * @returns {Promise<any>} The stored data, or null if not found
+ * @returns {Promise<{ok: boolean, state: object|null, reason?: string, hint?: string}>}
+ *          Envelope: `{ok: true, state}` on hit or empty miss; `{ok: false, state: null, reason, hint}` on failure.
  */
 export async function getCharacterState(avatar, namespace) {
-    const response = await fetch('/api/characters/state/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ avatar_url: avatar, namespace }),
-        cache: 'no-cache',
-    });
+    const safeAvatar = String(avatar || '').trim();
+    const safeNamespace = String(namespace || '').trim();
+    if (!safeAvatar) {
+        return { ok: false, state: null,
+            reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+            hint: formatValidationArgsHint('avatar', 'is required') };
+    }
+    if (!safeNamespace) {
+        return { ok: false, state: null,
+            reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+            hint: formatValidationArgsHint('namespace', 'is required') };
+    }
+    let response;
+    try {
+        response = await fetch('/api/characters/state/get', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: safeAvatar, namespace: safeNamespace }),
+            cache: 'no-cache',
+        });
+    } catch (error) {
+        return { ok: false, state: null,
+            reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            hint: formatTransportErrorHint(error?.message || error) };
+    }
     if (!response.ok) {
-        const detail = await response.text().catch(() => '');
-        throw new Error(`Character state read failed (${response.status}): ${detail || response.statusText}`);
+        const bodyText = await response.text().catch(() => '');
+        return { ok: false, state: null,
+            reason: STATE_ERROR_REASONS.HTTP_ERROR,
+            hint: formatHttpErrorHint(response.status, response.statusText, bodyText) };
     }
     const payload = await response.json().catch(() => null);
-    return payload && typeof payload === 'object' ? payload.data : null;
+    const state = payload && typeof payload === 'object' ? payload.data : null;
+    return { ok: true, state };
 }
 
 /**
@@ -2226,19 +2286,239 @@ export async function getCharacterState(avatar, namespace) {
  * @param {string} avatar - Character avatar filename (e.g. 'xxx.png')
  * @param {string} namespace - Storage namespace (e.g. 'my_extension')
  * @param {any} data - Data to store (or null to delete)
- * @returns {Promise<void>}
+ * @returns {Promise<{ok: boolean, state?: any, reason?: string, hint?: string}>}
+ *          Envelope: `{ok: true, state}` on success; `{ok: false, reason, hint}` on failure.
  */
 export async function setCharacterState(avatar, namespace, data) {
-    const response = await fetch('/api/characters/state/set', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ avatar_url: avatar, namespace, data }),
-        cache: 'no-cache',
-    });
-    if (!response.ok) {
-        const detail = await response.text().catch(() => '');
-        throw new Error(`Character state write failed (${response.status}): ${detail || response.statusText}`);
+    const safeAvatar = String(avatar || '').trim();
+    const safeNamespace = String(namespace || '').trim();
+    if (!safeAvatar) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('avatar', 'is required'));
     }
+    if (!safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('namespace', 'is required'));
+    }
+    let response;
+    try {
+        response = await fetch('/api/characters/state/set', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: safeAvatar, namespace: safeNamespace, data }),
+            cache: 'no-cache',
+        });
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) return makeStateOk({ state: data });
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
+}
+
+/**
+ * Apply RFC 6902 JSON Patch operations to a character state sidecar.
+ * The server reads the current sidecar, applies the operations, and writes
+ * the result back atomically. Returns an envelope; on success `applied` is
+ * the count of ops applied and `created` is true when the sidecar did not
+ * previously exist (seeded from `{}`).
+ *
+ * Returns `{ok: false, reason: CONFLICT}` when the server returns 409
+ * (patch test/missing-parent failures — treat as "another writer changed
+ * the sidecar; retry"). Returns `{ok: false, reason: HTTP_ERROR}` for other
+ * non-2xx responses (e.g. 400 on malformed operations).
+ *
+ * @param {string} avatar - Character avatar filename
+ * @param {string} namespace - Storage namespace
+ * @param {Array<object>} operations - RFC 6902 patch operations
+ * @returns {Promise<{ok: boolean, applied?: number, created?: boolean, reason?: string, hint?: string}>}
+ */
+export async function patchCharacterState(avatar, namespace, operations) {
+    const safeAvatar = String(avatar || '').trim();
+    const safeNamespace = String(namespace || '').trim();
+    if (!safeAvatar) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('avatar', 'is required'));
+    }
+    if (!safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('namespace', 'is required'));
+    }
+    if (!Array.isArray(operations) || operations.length === 0) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('operations', 'must be a non-empty array'));
+    }
+    let response;
+    try {
+        response = await fetch('/api/characters/state/patch', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: safeAvatar, namespace: safeNamespace, operations }),
+            cache: 'no-cache',
+        });
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) {
+        const result = await response.json().catch(() => null);
+        return makeStateOk({
+            applied: Number(result?.applied) || 0,
+            created: Boolean(result?.created),
+        });
+    }
+    if (response.status === 409) {
+        return makeStateError(STATE_ERROR_REASONS.CONFLICT, formatConflictHint(0));
+    }
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
+}
+
+/**
+ * Read multiple character state namespaces in one round trip. Returns an
+ * envelope with a per-namespace results map. Missing namespaces map to
+ * `{ok: true, state: null}` (treated as empty miss). Top-level `ok` reflects
+ * whole-batch transport/validation success.
+ *
+ * @param {string} avatar - Character avatar filename
+ * @param {string[]} namespaces - Storage namespaces to read
+ * @returns {Promise<{ok: boolean, results: Map<string, {ok: boolean, state: object|null, reason?: string, hint?: string}>, reason?: string, hint?: string}>}
+ */
+export async function getCharacterStateBatch(avatar, namespaces) {
+    const safeAvatar = String(avatar || '').trim();
+    if (!safeAvatar) {
+        return { ok: false, results: new Map(),
+            reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+            hint: formatValidationArgsHint('avatar', 'is required') };
+    }
+    const cleaned = Array.from(new Set(
+        (Array.isArray(namespaces) ? namespaces : [])
+            .map(n => String(n || '').trim())
+            .filter(Boolean),
+    ));
+    if (cleaned.length === 0) {
+        return { ok: true, results: new Map() };
+    }
+
+    let response;
+    try {
+        response = await fetch('/api/characters/state/get-batch', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: safeAvatar, namespaces: cleaned }),
+            cache: 'no-cache',
+        });
+    } catch (error) {
+        return { ok: false, results: new Map(),
+            reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            hint: formatTransportErrorHint(error?.message || error) };
+    }
+    if (!response.ok) {
+        const bodyText = await response.text().catch(() => '');
+        return { ok: false, results: new Map(),
+            reason: STATE_ERROR_REASONS.HTTP_ERROR,
+            hint: formatHttpErrorHint(response.status, response.statusText, bodyText) };
+    }
+    const payload = await response.json().catch(() => null);
+    const data = (payload && typeof payload === 'object' && payload.data && typeof payload.data === 'object')
+        ? payload.data : {};
+
+    const results = new Map();
+    for (const ns of cleaned) {
+        const raw = Object.prototype.hasOwnProperty.call(data, ns) ? data[ns] : null;
+        results.set(ns, { ok: true, state: raw });
+    }
+    return { ok: true, results };
+}
+
+/**
+ * Read-modify-write helper for character state. The `updater` receives a
+ * deep clone of the current sidecar (`{}` when none exists) and must return
+ * the next state. The diff is computed with `buildObjectPatchOperationsAsync`
+ * and shipped through `patchCharacterState` — only the changed slice crosses
+ * the wire, not the whole document.
+ *
+ * Use this in preference to `setCharacterState` for any non-trivial payload.
+ * Returning `null` / `undefined` from the updater is treated as "no change"
+ * and resolves with `updated: false`.
+ *
+ * On a 409 (concurrent edit) the helper re-reads the sidecar and re-runs the
+ * updater. The retry budget is controlled by `options.maxRetries` (default 1,
+ * i.e. one re-attempt after the initial try). All failures — transport, HTTP,
+ * conflict-after-retries, validation, reducer-throw — surface as `{ok: false,
+ * reason, hint}` envelopes; this helper does not throw.
+ *
+ * @param {string} avatar - Character avatar filename
+ * @param {string} namespace - Storage namespace
+ * @param {(currentState: object, meta: { attempt: number, avatar: string, namespace: string }) => (object|null|undefined|Promise<object|null|undefined>)} updater
+ * @param {object} [options]
+ * @param {number} [options.maxOperations] - Cap on patch op count before falling back to a single replace op. Default 2000.
+ * @param {number} [options.maxRetries] - Re-attempts on 409. Default 1.
+ * @param {boolean} [options.asyncDiff] - When `false`, use the sync diff path (skips the worker).
+ * @returns {Promise<{ok: boolean, state?: object|null, updated?: boolean, created?: boolean, reason?: string, hint?: string}>}
+ */
+export async function updateCharacterState(avatar, namespace, updater, options = {}) {
+    const safeAvatar = String(avatar || '').trim();
+    const safeNamespace = String(namespace || '').trim();
+    if (!safeAvatar || !safeNamespace || typeof updater !== 'function') {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint(!safeAvatar ? 'avatar' : !safeNamespace ? 'namespace' : 'updater',
+                'is required / must be a function'));
+    }
+
+    const maxOperations = Number.isInteger(options?.maxOperations) && options.maxOperations > 0
+        ? Number(options.maxOperations) : 2000;
+    const maxRetries = Number.isInteger(options?.maxRetries) && options.maxRetries >= 0
+        ? Number(options.maxRetries) : 1;
+
+    let lastFailure = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const readResult = await getCharacterState(safeAvatar, safeNamespace);
+        if (!readResult.ok) {
+            return { ok: false, reason: readResult.reason, hint: readResult.hint };
+        }
+        const currentRaw = readResult.state;
+        const currentState = (currentRaw != null && typeof currentRaw === 'object' && !Array.isArray(currentRaw))
+            ? cloneJsonValue(currentRaw) : {};
+        let nextRaw;
+        try {
+            nextRaw = await updater(cloneJsonValue(currentState), {
+                attempt, avatar: safeAvatar, namespace: safeNamespace,
+            });
+        } catch (reducerError) {
+            return makeStateError(
+                STATE_ERROR_REASONS.VALIDATION_ARGS,
+                `reducer threw: ${String(reducerError?.message || reducerError).slice(0, 80)}`,
+            );
+        }
+        if (nextRaw === undefined || nextRaw === null) {
+            return makeStateOk({ state: currentState, updated: false });
+        }
+        if (!(nextRaw && typeof nextRaw === 'object' && !Array.isArray(nextRaw))) {
+            return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+                'updater must return a plain object (or null/undefined to skip)');
+        }
+        const nextState = cloneJsonValue(nextRaw);
+        const operations = options?.asyncDiff === false
+            ? buildObjectPatchOperations(currentState, nextState, { maxOperations })
+            : await buildObjectPatchOperationsAsync(currentState, nextState, { maxOperations });
+        if (operations.length === 0) {
+            return makeStateOk({ state: nextState, updated: false });
+        }
+
+        const patchResult = await patchCharacterState(safeAvatar, safeNamespace, operations);
+        if (patchResult.ok) {
+            return makeStateOk({
+                state: nextState, updated: true, created: Boolean(patchResult.created),
+            });
+        }
+        lastFailure = patchResult;
+        if (patchResult.reason !== STATE_ERROR_REASONS.CONFLICT) return patchResult;
+    }
+    return lastFailure ?? makeStateError(STATE_ERROR_REASONS.CONFLICT, formatConflictHint(maxRetries));
 }
 
 /**
@@ -2248,19 +2528,31 @@ export async function setCharacterState(avatar, namespace, data) {
  *
  * @param {string} avatar
  * @param {string} namespace
- * @returns {Promise<void>}
+ * @returns {Promise<{ok: boolean, reason?: string, hint?: string}>}
  */
 export async function deleteCharacterState(avatar, namespace) {
-    const response = await fetch('/api/characters/state/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ avatar_url: avatar, namespace }),
-        cache: 'no-cache',
-    });
-    if (!response.ok) {
-        const detail = await response.text().catch(() => '');
-        throw new Error(`Character state delete failed (${response.status}): ${detail || response.statusText}`);
+    const safeAvatar = String(avatar || '').trim();
+    const safeNamespace = String(namespace || '').trim();
+    if (!safeAvatar || !safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint(!safeAvatar ? 'avatar' : 'namespace', 'is required'));
     }
+    let response;
+    try {
+        response = await fetch('/api/characters/state/delete', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: safeAvatar, namespace: safeNamespace }),
+            cache: 'no-cache',
+        });
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) return makeStateOk();
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
 }
 
 /**

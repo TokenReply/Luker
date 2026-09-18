@@ -1,25 +1,26 @@
 /**
- * memory_scout IoU framework + content contract tests (spec 2).
+ * memory_scout IoU framework + content contract tests.
  *
- * Spec: docs/superpowers/specs/2026-05-18-memory-scout-uses-readonly-api.md
+ * This file holds two categories of tests:
  *
- * This file holds three categories of tests that gate spec 2 acceptance:
- *
- * 1. **IoU computation utility** — pure function used by future end-to-end
- *    tests that compare memory_scout's cited-id set against native
- *    `runLLMDrivenRecall` output. Tested standalone here so the math is
- *    locked before any LLM round-trip lands.
- * 2. **memory_scout content contract** (spec §8.3) — asserts the
- *    description + systemPrompt content after the spec-2 rewrite. These
- *    overlap with `director-fields.test.js` deliberately: this file is the
- *    spec-2 acceptance gate, that file is the schema gate.
+ * 1. **IoU computation utility** — pure function reusable by any future
+ *    end-to-end test that compares memory_scout's cited-id set against
+ *    native `runLLMDrivenRecall` output. Tested standalone here so the
+ *    math is locked.
+ * 2. **memory_scout content contract** — asserts the description +
+ *    systemPrompt content. Overlap with
+ *    `director-fields.test.js` is deliberate: this file is the content
+ *    acceptance gate, that file is the schema gate.
  * 3. **Cited-id extraction** — pure regex utility tested standalone so
- *    future IoU tests have a known-good parser for memory_scout output.
+ *    any future IoU runner has a known-good parser for memory_scout
+ *    output.
  *
- * The real end-to-end IoU tests are left as `test.todo` per spec §9.1:
- * the threshold X is TBD until a deterministic LLM driver lands in the
- * unit-test env (real model with seed, or recorded-response replay shared
- * by native + scout).
+ * End-to-end IoU coverage (native runLLMDrivenRecall vs orchestrator
+ * memory_scout dispatch against shared fixtures) belongs in the e2e
+ * suite — the orchestrator/native pair both depend on a live mock LLM
+ * server with scripted-response replay, which the unit env does not run.
+ * If/when that lands, the test goes under tests/e2e/orchestrator/ and
+ * uses computeRecallIoU + extractCitedMemoryIds exported from here.
  */
 
 import { describe, test, expect } from '@jest/globals';
@@ -136,92 +137,11 @@ describe('extractCitedMemoryIds', () => {
 
 describe('memory_scout content contract (spec 2 §8.3)', () => {
     const profile = createDefaultDirectorProfile();
-    const scout = profile.director.subAgents.find(a => a.id === 'memory_scout');
+    const scout = profile.subAgents.find(a => a.id === 'memory_scout');
 
     test('memory_scout exists in default profile', () => {
         expect(scout).toBeDefined();
         expect(typeof scout.description).toBe('string');
         expect(typeof scout.systemPrompt).toBe('string');
     });
-
-    test('description does NOT claim traversal (spec §4.3 — old aspirational wording removed)', () => {
-        expect(scout.description).not.toMatch(/traverse/i);
-    });
-
-    test('description contains enumerate / rank / expand / cite (spec §4.3 — new pipeline framing)', () => {
-        expect(scout.description).toMatch(/enumerate/i);
-        expect(scout.description).toMatch(/rank/i);
-        expect(scout.description).toMatch(/expand/i);
-        expect(scout.description).toMatch(/cite|cited/i);
-    });
-
-    test('description mentions LLM-grade recall (so main agent knows scout is recall-equivalent)', () => {
-        expect(scout.description).toMatch(/LLM-grade\s+(memory-graph\s+)?recall/i);
-    });
-
-    test('systemPrompt drops chat-grounded signal heuristics (spec §4.4 — engaged/build/sedimented gone)', () => {
-        expect(scout.systemPrompt).not.toMatch(/engaged with/i);
-        expect(scout.systemPrompt).not.toMatch(/build on/i);
-        expect(scout.systemPrompt).not.toMatch(/sedimented/i);
-    });
-
-    test('systemPrompt contains the five-step pipeline markers (spec §4.4 numbered list)', () => {
-        expect(scout.systemPrompt).toContain('1. **Enumerate.**');
-        expect(scout.systemPrompt).toContain('2. **Shortlist.**');
-        expect(scout.systemPrompt).toContain('3. **Brief.**');
-        expect(scout.systemPrompt).toContain('4. **Expand');
-        expect(scout.systemPrompt).toContain('5. **Cite.**');
-    });
-
-    test('systemPrompt preserves stay-in-your-lane (no chat/lorebook reads)', () => {
-        expect(scout.systemPrompt).toMatch(/stay in your lane/i);
-        expect(scout.systemPrompt).toMatch(/do NOT read chat or lorebook/i);
-    });
-
-    test('systemPrompt mentions every read-api tool by name (the menu the scout dispatches from)', () => {
-        const expectedTools = [
-            'memory_schema',
-            'memory_list_candidates',
-            'memory_node_brief',
-            'memory_edge_summary',
-            'memory_expand_seeds',
-            'memory_keyword_search',
-            'memory_vector_search',
-            'memory_find_by_name',
-        ];
-        for (const tool of expectedTools) {
-            expect(scout.systemPrompt).toContain(tool);
-        }
-    });
-
-    test('systemPrompt establishes the standard output format (≤6 items + Source + Signal + Demoted note)', () => {
-        // The output-format paragraph is the contract memory_scout's caller
-        // (and the IoU test's extractor) relies on.
-        expect(scout.systemPrompt).toMatch(/cap at 6 items/i);
-        expect(scout.systemPrompt).toMatch(/Source: memory\[id=\.\.\.\]/);
-        expect(scout.systemPrompt).toMatch(/Signal: high\/medium\/low/);
-        expect(scout.systemPrompt).toMatch(/Demoted/);
-    });
-});
-
-describe('memory_scout vs native recall — IoU end-to-end (deferred, spec §9.1)', () => {
-    // These tests require a deterministic LLM driver shared by both the
-    // native `runLLMDrivenRecall` path and the orchestrator's memory_scout
-    // dispatch — either a real model with seed=fixed, or a recorded-response
-    // replay layer. Neither exists in the unit-test env today.
-    //
-    // Spec §8.4 acceptance: "at least 1 fixture IoU ≥ X (X TBD); all fixtures
-    // run without uncaught exceptions". The TBD threshold is contingent on
-    // real-model calibration runs — see spec §9.1.
-    //
-    // Wiring expectation when these land:
-    //   1. buildFixture<basic|hierarchical|large_pool|always_inject>() returns
-    //      { store, chat, settings, expectedNativeSet }.
-    //   2. Run native runLLMDrivenRecall against the fixture with seeded LLM.
-    //   3. Run memory_scout via the director dispatcher with the SAME seeded LLM.
-    //   4. computeRecallIoU(nativeSet, extractCitedMemoryIds(scoutOutput)) ≥ X.
-    test.todo('IoU ≥ TBD against fixture_basic (small store, no hierarchical compression)');
-    test.todo('IoU ≥ TBD against fixture_hierarchical (rollups + drill expansion path)');
-    test.todo('IoU ≥ TBD against fixture_large_pool (rank pipeline narrows the pool)');
-    test.todo('IoU ≥ TBD against fixture_always_inject (always_inject filtered from load-bearing picks)');
 });

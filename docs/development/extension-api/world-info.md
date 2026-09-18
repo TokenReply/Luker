@@ -77,7 +77,9 @@ saveWorldInfo(
     name: string,
     data: WorldInfoData,
     immediately?: boolean,
-    options?: object,
+    options?: {
+        refreshEditor?: boolean;
+    },
 ): Promise<void>
 ```
 
@@ -88,6 +90,7 @@ Persists a World Info file to disk. Cache is updated synchronously; the network 
 | `name` | File name (without `.json` extension) |
 | `data` | Full World Info object (`{ entries: Record<number, WIEntry> }`) |
 | `immediately` | When `true`, awaits the actual save instead of debouncing |
+| `options.refreshEditor` | Defaults to `false`. When `true`, refreshes the world-info drawer for `name` after the save completes — adds the book to the editor select if new, and re-renders the entry list if the user has that book open. Use this whenever your write may be visible in a drawer the user has open (programmatic edits, tool calls, background-ensure paths). Drawer-internal handlers do not need this — they update their own DOM in place. |
 
 A no-op if `name` or `data` is falsy.
 
@@ -244,6 +247,126 @@ convertCharacterBook(characterBook: V2CharacterBook): {
 ```
 
 Converts a V2 character-card `character_book` payload into the internal World Info shape. Used when importing character cards or projecting V2 lore into editable entries. `originalData` is preserved for round-trip serialization.
+
+## Entry-Level Helpers
+
+For programmatic entry creation and UI synchronization. All exposed under `context.worldInfoEntry`.
+
+### worldInfoEntry.template
+
+```ts
+context.worldInfoEntry.template: WIEntry
+```
+
+The canonical default entry shape (`uid: 0` placeholder, empty keys, `position: 0`, etc.). Clone-and-modify when constructing entries in bulk, so future additions to the entry schema flow through automatically.
+
+```js
+const ctx = Luker.getContext();
+const fresh = { ...ctx.worldInfoEntry.template, uid: newUid, key: ['npc:Bob'], content: 'A baker.' };
+```
+
+### worldInfoEntry.create
+
+```ts
+context.worldInfoEntry.create(name: string, data: WorldInfoData): WIEntry
+```
+
+Creates and inserts a new entry into the supplied World Info `data` object, returning the inserted entry. Allocates the next free `uid`, fills defaults, and mutates `data.entries` in place. Persist with `saveWorldInfo()` afterwards.
+
+### worldInfoEntry.delete
+
+```ts
+context.worldInfoEntry.delete(data: WorldInfoData, uid: number, options?: { silent?: boolean }): Promise<boolean>
+```
+
+Removes the entry with the given `uid` from `data.entries` and returns whether the deletion succeeded. Pass `silent: true` to skip the user-facing confirmation toast — useful for bulk programmatic edits. Persist via `saveWorldInfo()` afterwards.
+
+### worldInfoEntry.setButtonClass
+
+```ts
+context.worldInfoEntry.setButtonClass(chid: number | string, forceValue?: boolean): void
+```
+
+Updates the "world info bound" pill class on the character card UI. Pass `forceValue` to override the computed binding state. Call after programmatic binding changes (e.g., after `charUpdatePrimaryWorld`).
+
+### worldInfoEntry.setGlobalSelection
+
+```ts
+context.worldInfoEntry.setGlobalSelection(
+    worldInfoName: string,
+    selected: boolean,
+    options?: object,
+): Promise<void>
+```
+
+Adds or removes a world book from the global activation list (i.e. the multi-select shown at the top of the World Info panel). Persists immediately; UI re-renders on the next selector refresh.
+
+### worldInfoEntry.getSorted
+
+```ts
+context.worldInfoEntry.getSorted(): Promise<WIEntry[]>
+```
+
+Returns all entries from every currently-active world book (per-chat + global + character primary + character aux), pre-merged and sorted by injection order. Use when you need the same view the scanner sees — e.g. a plugin that surfaces "which entries are eligible to trigger right now" without re-running the full activation pass.
+
+## Chat-Bound World Info
+
+Per-chat world-book bindings live in `chat_metadata.world_info` and travel with the chat. Use `context.chatWorldInfo` to inspect and mutate them.
+
+### chatWorldInfo.getNames
+
+```ts
+context.chatWorldInfo.getNames(
+    metadata?: object,
+    options?: { resolveNames?: boolean, onlyExisting?: boolean },
+): string[]
+```
+
+Returns the list of world-book names bound to the chat. Defaults to the current chat's metadata. `resolveNames: true` (default) maps any uid-style entries back to file names; `onlyExisting: true` (default) drops names whose file no longer exists.
+
+### chatWorldInfo.setSelection
+
+```ts
+context.chatWorldInfo.setSelection(names: string[], metadata?: object): boolean
+```
+
+Replaces the chat-bound world-book selection with `names`. Mutates the metadata in place and returns whether the selection actually changed. Callers persist via `saveMetadata()` / `saveMetadataDebounced()`.
+
+### chatWorldInfo.globalSelection
+
+```ts
+context.chatWorldInfo.globalSelection: string[]
+```
+
+Live read-only snapshot of the user's globally-activated world books (the books active on every chat). Mutate via `worldInfoEntry.setGlobalSelection` — direct writes are not persisted.
+
+## Position Constants
+
+### context.constants.wiAnchor
+
+```ts
+context.constants.wiAnchor: { before, after }
+```
+
+Numeric enum for the anchor side of an example-dialogue entry. Use when constructing or comparing `worldInfoExamples[i].position`.
+
+### context.constants.wiPosition
+
+```ts
+context.constants.wiPosition: {
+    before, after, ANTop, ANBottom, atDepth, EMTop, EMBottom, outlet,
+}
+```
+
+Numeric enum for entry-level `position` values. Use when constructing entries or filtering by injection slot.
+
+```js
+const ctx = Luker.getContext();
+const entry = {
+    ...ctx.worldInfoEntry.template,
+    position: ctx.constants.wiPosition.before,
+};
+```
 
 ## Practical Patterns
 

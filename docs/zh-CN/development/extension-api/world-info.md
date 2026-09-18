@@ -77,7 +77,9 @@ saveWorldInfo(
     name: string,
     data: WorldInfoData,
     immediately?: boolean,
-    options?: object,
+    options?: {
+        refreshEditor?: boolean;
+    },
 ): Promise<void>
 ```
 
@@ -88,6 +90,7 @@ saveWorldInfo(
 | `name` | 文件名（不含 `.json` 扩展名） |
 | `data` | 完整世界书对象（`{ entries: Record<number, WIEntry> }`） |
 | `immediately` | 为 `true` 时等待真正写入完成而非 debounce |
+| `options.refreshEditor` | 默认 `false`。为 `true` 时会在写入完成后刷新 `name` 对应的世界书抽屉——新书会被加入编辑器下拉，已经打开该书的用户会看到条目列表被重新渲染。任何"用户可能正打开抽屉看着这本书"的写入都该带上（程序化编辑、工具调用、后台按需初始化路径等）。抽屉内自身的 handler 不需要——它们已经就地更新了 DOM。 |
 
 `name` 或 `data` 为 falsy 时直接返回。
 
@@ -244,6 +247,126 @@ convertCharacterBook(characterBook: V2CharacterBook): {
 ```
 
 把 V2 角色卡的 `character_book` 负载转换成内部世界书结构。导入角色卡或将 V2 lore 投影到可编辑条目时使用。`originalData` 保留以便往返序列化。
+
+## 条目级辅助函数
+
+用于程序化创建条目和同步 UI。全部挂在 `context.worldInfoEntry` 下。
+
+### worldInfoEntry.template
+
+```ts
+context.worldInfoEntry.template: WIEntry
+```
+
+条目的标准默认结构（占位 `uid: 0`、空 key 列表、`position: 0` 等）。批量构造条目时用「克隆—修改」方式使用，这样未来 schema 新增字段会自动跟上。
+
+```js
+const ctx = Luker.getContext();
+const fresh = { ...ctx.worldInfoEntry.template, uid: newUid, key: ['npc:Bob'], content: '一位面包师。' };
+```
+
+### worldInfoEntry.create
+
+```ts
+context.worldInfoEntry.create(name: string, data: WorldInfoData): WIEntry
+```
+
+在给定的世界书 `data` 中创建并插入一条新条目，返回插入的条目对象。会分配下一个空闲 `uid`，填默认值，并就地修改 `data.entries`。之后用 `saveWorldInfo()` 持久化。
+
+### worldInfoEntry.delete
+
+```ts
+context.worldInfoEntry.delete(data: WorldInfoData, uid: number, options?: { silent?: boolean }): Promise<boolean>
+```
+
+从 `data.entries` 中移除指定 `uid` 的条目，返回删除是否成功。传 `silent: true` 跳过给用户的确认 toast——批量程序化编辑时有用。之后用 `saveWorldInfo()` 持久化。
+
+### worldInfoEntry.setButtonClass
+
+```ts
+context.worldInfoEntry.setButtonClass(chid: number | string, forceValue?: boolean): void
+```
+
+更新角色卡 UI 上「世界书已绑定」状态徽章的样式类。传 `forceValue` 可强制覆盖计算出来的绑定状态。程序化改完绑定（例如 `charUpdatePrimaryWorld`）后调用。
+
+### worldInfoEntry.setGlobalSelection
+
+```ts
+context.worldInfoEntry.setGlobalSelection(
+    worldInfoName: string,
+    selected: boolean,
+    options?: object,
+): Promise<void>
+```
+
+把某本世界书加入或移出全局激活列表（即世界书面板顶部的多选）。立即持久化；UI 在下次 selector 刷新时同步。
+
+### worldInfoEntry.getSorted
+
+```ts
+context.worldInfoEntry.getSorted(): Promise<WIEntry[]>
+```
+
+返回当前所有激活世界书（按聊天 + 全局 + 角色主书 + 角色辅助书）里的全部条目，预先合并并按注入顺序排好。需要拿到「扫描器当下看到的视图」时用——例如插件想列「现在哪些条目有资格触发」而不想重新跑一遍完整激活流程。
+
+## 聊天绑定的世界书
+
+按聊天的世界书绑定存在 `chat_metadata.world_info` 中，跟随聊天走。用 `context.chatWorldInfo` 查看和修改。
+
+### chatWorldInfo.getNames
+
+```ts
+context.chatWorldInfo.getNames(
+    metadata?: object,
+    options?: { resolveNames?: boolean, onlyExisting?: boolean },
+): string[]
+```
+
+返回绑定到该聊天的世界书名称列表。默认走当前聊天的 metadata。`resolveNames: true`（默认）把 uid 形式的条目映射回文件名；`onlyExisting: true`（默认）丢弃文件已不存在的名称。
+
+### chatWorldInfo.setSelection
+
+```ts
+context.chatWorldInfo.setSelection(names: string[], metadata?: object): boolean
+```
+
+把聊天绑定的世界书选择替换为 `names`。就地修改 metadata，返回选择是否实际变了。调用者通过 `saveMetadata()` / `saveMetadataDebounced()` 持久化。
+
+### chatWorldInfo.globalSelection
+
+```ts
+context.chatWorldInfo.globalSelection: string[]
+```
+
+用户全局激活世界书列表（在每个聊天都生效的那些）的只读实时快照。要修改请用 `worldInfoEntry.setGlobalSelection`——直接写入不会持久化。
+
+## 位置常量
+
+### context.constants.wiAnchor
+
+```ts
+context.constants.wiAnchor: { before, after }
+```
+
+样例对话条目锚点侧的数值枚举。构造或对比 `worldInfoExamples[i].position` 时使用。
+
+### context.constants.wiPosition
+
+```ts
+context.constants.wiPosition: {
+    before, after, ANTop, ANBottom, atDepth, EMTop, EMBottom, outlet,
+}
+```
+
+条目级 `position` 值的数值枚举。构造条目或按注入槽过滤时使用。
+
+```js
+const ctx = Luker.getContext();
+const entry = {
+    ...ctx.worldInfoEntry.template,
+    position: ctx.constants.wiPosition.before,
+};
+```
 
 ## 实战模式
 

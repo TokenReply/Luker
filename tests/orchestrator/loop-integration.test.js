@@ -12,17 +12,27 @@
  * via `deps.sendLlm` / `deps.executeTool`, in-memory floor-state adapter
  * for note persistence (matches the production `makeNotesAdapter` shape so
  * `attachNotesFloorState` does not get reached). Real `loop-tools` registry
- * is exercised for chat / lorebook / memory paths via injected fixtures
- * (`__getSortedEntriesFn`, `__memoryGraphSession`,
- * `__floorStateForNotes`) — no `lib.js` dependency is touched, so tests
- * run on the Node-based jest config.
+ * is exercised for chat / lorebook paths via injected fixtures
+ * (`__getSortedEntriesFn`, `__floorStateForNotes`) — no `lib.js`
+ * dependency is touched, so tests run on the Node-based jest config.
+ *
+ * memory-graph tools are no longer Layer-1 builtins; the 6-round happy
+ * path test registers them via memory-graph's Layer-2 module and
+ * pre-populates the session via `__setSessionForTest` so the wrapper
+ * exec finds a stub session without hitting the real Layer-1 store.
  */
 
-import { describe, test, expect, jest } from '@jest/globals';
+import { describe, test, expect, jest, beforeEach, afterEach } from '@jest/globals';
 
 import {
     runLoopOrchestration,
 } from '../../public/scripts/extensions/orchestrator/loop-runtime.js';
+import {
+    registerMemoryGraphOrchestrationTools,
+    unregisterMemoryGraphOrchestrationTools,
+    __setSessionForTest,
+} from '../../public/scripts/extensions/memory-graph/orchestrator-tools.js';
+import { __getExtensionRegistryForTest } from '../../public/scripts/extensions/orchestrator/register-custom-tool.js';
 
 function makeProfile(overrides = {}) {
     return {
@@ -61,7 +71,7 @@ function makeFakeFloorStateNotes(initialEntries = []) {
         appendForFloor: async (floor, text) => {
             const id = mintId();
             stored.push({ floor, id, text: String(text), status: 'open' });
-            return id;
+            return { ok: true, id };
         },
         listAcrossFloors: async () => stored.map(s => ({ id: s.id, text: s.text, status: s.status })),
         updateStatusById: async (id, status, reason) => {
@@ -113,7 +123,13 @@ function makeChatContext({ chat = [], notesAdapter = null, sortedEntries = null,
         ctx.__getSortedEntriesFn = async () => sortedEntries;
     }
     if (memorySession !== null) {
-        ctx.__memoryGraphSession = memorySession;
+        // memory-graph's Layer-2 tools open the session lazily and cache
+        // it on a per-ctx WeakMap. Pre-populate via the test helper so
+        // the wrappers see this stub on first call without hitting the
+        // real Layer-1 store. The orchestrator runtime builds toolContext
+        // via Object.create(context), so cache on both the source ctx
+        // and any descendant (when present) via the same helper.
+        __setSessionForTest(ctx, memorySession);
     }
     if (activatedEntryKeys !== null) {
         ctx.__lukerRun = { activatedEntryKeys };
@@ -137,6 +153,20 @@ function eventTypes(trace) {
 }
 
 describe('loop mode end-to-end: complete 6-round happy path (Task 15a)', () => {
+    beforeEach(async () => {
+        // memory_* tools live in memory-graph's Layer-2 module now.
+        // Register them once per test so executeLoopTool can dispatch
+        // memory_list_candidates / memory_node_brief; the wrapper exec
+        // looks up the session through the WeakMap pre-populated by
+        // __setSessionForTest in makeChatContext.
+        __getExtensionRegistryForTest().clear();
+        await registerMemoryGraphOrchestrationTools();
+    });
+    afterEach(async () => {
+        await unregisterMemoryGraphOrchestrationTools();
+        __getExtensionRegistryForTest().clear();
+    });
+
     test('model -> note_open -> lorebook_search -> lorebook_get -> memory_list_candidates -> memory_node_brief -> finalize', async () => {
         // Scripted six-round trajectory. Each `mockImplementationOnce` reads
         // the messages array we observed at that round so we can assert
@@ -159,7 +189,7 @@ describe('loop mode end-to-end: complete 6-round happy path (Task 15a)', () => {
                 observedRounds.push({ round: 2, messageCount: messages.length });
                 return {
                     toolCalls: [
-                        { id: 'tc2', name: 'lorebook_search', args: { query: 'festival', limit: 3 } },
+                        { id: 'tc2', name: 'lorebook_search', args: { pattern: 'festival' } },
                     ],
                     assistantText: '',
                 };
@@ -249,15 +279,22 @@ describe('loop mode end-to-end: complete 6-round happy path (Task 15a)', () => {
 
         // Each subsequent round's messages array should grow as
         // assistant + tool result entries get appended, proving the
-        // tool-message threading works end-to-end. Round 1 starts at
-        // 1 (system prompt) and each round adds 2 (assistant + tool).
+        // tool-message threading works end-to-end. Cache-alignment
+        // refactor: a trailing `<runtime_state>` user message rides
+        // at the tail whenever there are open notes (rebuilt in place
+        // each round). Round 1 starts at 1 (system prompt) — no notes
+        // yet — so no runtime_state. Round 1's `note_open` populates
+        // the adapter → round 2 pushes runtime_state at the tail, so
+        // counts jump to 4 (system + assistant + tool + runtime_state)
+        // and each subsequent round adds 2 (assistant + tool; the
+        // runtime_state splices out + repushes in place).
         const counts = observedRounds.map(r => r.messageCount);
         expect(counts[0]).toBe(1);
-        expect(counts[1]).toBe(3);
-        expect(counts[2]).toBe(5);
-        expect(counts[3]).toBe(7);
-        expect(counts[4]).toBe(9);
-        expect(counts[5]).toBe(11);
+        expect(counts[1]).toBe(4);
+        expect(counts[2]).toBe(6);
+        expect(counts[3]).toBe(8);
+        expect(counts[4]).toBe(10);
+        expect(counts[5]).toBe(12);
 
         // The note we wrote in round 1 made it through the adapter; this
         // is what would be injected into the next run's system prompt.
@@ -289,7 +326,7 @@ describe('loop mode end-to-end: tool failure -> agent self-correction (Task 15b)
         const sendLlm = jest.fn()
             .mockImplementationOnce(async () => ({
                 toolCalls: [
-                    { id: 'tc1', name: 'lorebook_search', args: { query: '' } },
+                    { id: 'tc1', name: 'lorebook_search', args: { pattern: '' } },
                 ],
                 assistantText: '',
             }))
@@ -300,7 +337,7 @@ describe('loop mode end-to-end: tool failure -> agent self-correction (Task 15b)
                 secondRoundMessages = JSON.parse(JSON.stringify(messages));
                 return {
                     toolCalls: [
-                        { id: 'tc2', name: 'lorebook_search', args: { query: 'autumn', limit: 3 } },
+                        { id: 'tc2', name: 'lorebook_search', args: { pattern: 'autumn' } },
                     ],
                     assistantText: '',
                 };
@@ -369,7 +406,7 @@ describe('loop mode end-to-end: lorebook activated-entry dedup (Task 15c)', () =
         const sendLlm = jest.fn()
             .mockImplementationOnce(async () => ({
                 toolCalls: [
-                    { id: 'tc1', name: 'lorebook_search', args: { query: 'autumn', limit: 5 } },
+                    { id: 'tc1', name: 'lorebook_search', args: { pattern: 'autumn', flags: 'gmi' } },
                 ],
                 assistantText: '',
             }))
@@ -418,12 +455,13 @@ describe('loop mode end-to-end: lorebook activated-entry dedup (Task 15c)', () =
 
         expect(result.status).toBe('completed');
         expect(toolResultObserved).toBeTruthy();
-        // Tool results land under `data` when normalizeToolOk wraps a non-{ok}
-        // payload (lorebook_search returns { entries, excluded_active_count }).
-        const payload = toolResultObserved.data || toolResultObserved;
-        expect(payload.excluded_active_count).toBe(2);
-        expect(payload.entries).toHaveLength(1);
-        expect(payload.entries[0].key).toContain('autumn-end');
+        // grep-style result: { ok: true, output: '...' }. The non-activated
+        // 'autumn-end' entry must appear; the activated 'autumn-rite' and
+        // 'autumn-vow' entries are silently dropped from output.
+        expect(toolResultObserved.ok).toBe(true);
+        expect(toolResultObserved.output).toContain('[global] autumn-end:1: Autumn ends with the first deep frost.');
+        expect(toolResultObserved.output).not.toContain('autumn-rite');
+        expect(toolResultObserved.output).not.toContain('autumn-vow');
     });
 });
 
@@ -522,17 +560,25 @@ describe('loop mode end-to-end: note persistence across runs (Task 15d)', () => 
         expect(result2.status).toBe('completed');
         expect(observedRun2Messages).toBeTruthy();
 
-        // The first message is the system prompt; loop-runtime weaves the
-        // historical open-notes block in after the user-authored body, with
-        // each entry tagged by its stable id so note_close can reference it.
+        // Cache-alignment refactor: the historical open-notes block now
+        // rides on a trailing `<runtime_state>` user message pushed by
+        // `runLoopOrchestration` before each LLM call, instead of being
+        // concatenated onto the system prompt. This keeps the system
+        // prefix byte-identical when notes flip mid-run so upstream
+        // prompt caches hold. The block still tags each entry with its
+        // stable id so note_close can reference it by id.
         const sysMsg = observedRun2Messages.find(m => m.role === 'system');
         expect(sysMsg).toBeTruthy();
-        expect(sysMsg.content).toMatch(/Open Notes/);
-        expect(sysMsg.content).toMatch(/crimson sash/);
-        // The system prompt also tags the entry with its stable id so the
-        // agent can call note_close(id, reason) without positional aliasing.
+        expect(sysMsg.content).not.toMatch(/Open Notes/);
+
+        const runtimeStateMsg = observedRun2Messages.find(
+            m => m.role === 'user' && String(m.content || '').includes('<runtime_state>'),
+        );
+        expect(runtimeStateMsg).toBeTruthy();
+        expect(runtimeStateMsg.content).toMatch(/Open Notes/);
+        expect(runtimeStateMsg.content).toMatch(/crimson sash/);
         const persistedId = (await notesAdapter.listAcrossFloors())[0].id;
-        expect(sysMsg.content).toContain(`[${persistedId}]`);
+        expect(runtimeStateMsg.content).toContain(`[${persistedId}]`);
     });
 });
 

@@ -58,8 +58,7 @@ import { commonEnumProviders } from '../../slash-commands/SlashCommandCommonEnum
 import { ToolManager } from '../../tool-calling.js';
 import { macros, MacroCategory } from '../../macros/macro-system.js';
 import { t, translate } from '../../i18n.js';
-import { withRetry } from '../../request-retry.js';
-import { getMaxRequestRetries } from '../connection-manager/max-retries.js';
+import { withProfileRetry } from '../connection-manager/profile-retry.js';
 import { oai_settings } from '../../openai.js';
 import { power_user } from '/scripts/power-user.js';
 import { MacrosParser } from '/scripts/macros.js';
@@ -3042,17 +3041,29 @@ function syncGenerationTrackingState() {
 }
 
 function startGenerationTracking(controller = null) {
+    let added = false;
     if (controller instanceof AbortController) {
+        const before = trackedGenerationControllers.size;
         trackedGenerationControllers.add(controller);
+        added = trackedGenerationControllers.size > before;
+    } else {
+        // Untracked invocation (no controller) — still counts as one job for
+        // lifecycle bookkeeping so STARTED/ENDED stay paired.
+        added = true;
     }
     syncGenerationTrackingState();
+    if (added) eventSource.emit(event_types.IMAGE_GENERATION_STARTED);
 }
 
 function endGenerationTracking(controller = null) {
+    let removed = false;
     if (controller instanceof AbortController) {
-        trackedGenerationControllers.delete(controller);
+        removed = trackedGenerationControllers.delete(controller);
+    } else {
+        removed = true;
     }
     syncGenerationTrackingState();
+    if (removed) eventSource.emit(event_types.IMAGE_GENERATION_ENDED);
 }
 
 function endGenerationTrackingEarly(controller) {
@@ -3464,9 +3475,7 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
     const currentChatId = getCurrentChatId();
 
     try {
-        const maxRetries = getMaxRequestRetries();
-
-        result = await withRetry(async () => {
+        result = await withProfileRetry(async () => {
             let inner = { format: '', data: '' };
             switch (extension_settings.sd.source) {
                 case sources.horde:
@@ -3554,10 +3563,9 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
             }
             return inner;
         }, {
-            maxRetries,
             signal,
             label: 'image-generation',
-            onAttempt: (attempt) => {
+            onAttempt: (attempt, _err, _delay, maxRetries) => {
                 toastr.info(
                     t`Retrying image generation… (${attempt}/${maxRetries})`,
                     t`Image generation failed`,

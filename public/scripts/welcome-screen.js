@@ -569,12 +569,49 @@ async function openRecentCharacterChat(avatarId, fileName) {
     }
 
     try {
+        // Pin the target chat onto the character record BEFORE the
+        // selection runs. selectCharacterById internally awaits
+        // getChat(), which fetches by `characters[i].chat` — if we
+        // leave that pointing at the card's stale "last active chat"
+        // (or worse, an empty value that the server used to mint into
+        // a fresh `<name> - <NOW>` stamp), getChat receives `new_chat`
+        // and getChatResult writes a phantom first_message under that
+        // stale/minted name, then openCharacterChat opens the file
+        // the user actually clicked. The result is "I opened my chat
+        // and a new empty one appeared in the list."
+        //
+        // Pinning fileName first makes the internal getChat fetch
+        // the file the user actually clicked, in one shot, with no
+        // intermediate phantom save.
+        if (characters[characterId]) {
+            characters[characterId].chat = fileName;
+        }
+
         await selectCharacterById(characterId);
         setActiveCharacter(avatarId);
         saveSettingsDebounced();
+
+        // If a concurrent flow (e.g. doNewChat with delete-current)
+        // rewrote characters[i].chat to a different file — or deleted
+        // fileName from disk — bail. Opening it via openCharacterChat
+        // would push the deleted file through getChat/getChatResult,
+        // which auto-saves first_message and resurrects it on top of
+        // the new chat the user just created.
+        if (characters[characterId]?.chat !== fileName) {
+            console.debug(`Recent chat ${fileName} was superseded during open; bailing.`);
+            return;
+        }
+
         const currentChatId = getCurrentChatId();
         if (currentChatId === fileName) {
             console.debug(`Chat ${fileName} is already open.`);
+            // The selection loaded fileName via the pin above, but that pin
+            // lives only in memory. Persist it into the character card — the
+            // same write openCharacterChat would do — so the next reload
+            // (auto-load chat, /go, a full getCharacters refresh) resumes on
+            // the chat the user actually opened, not the last one the card
+            // happened to record.
+            await updateRemoteChatName(characterId, fileName);
             return;
         }
         await openCharacterChat(fileName);
@@ -636,7 +673,15 @@ async function renameRecentCharacterChat(avatarId, fileName) {
             newFileName: newName,
             loader: false,
         });
-        await updateRemoteChatName(characterId, newName);
+        // Follow the rename with a pointer update only when the renamed
+        // file WAS the character's active chat. Unconditionally writing the
+        // pointer here hijacks the card onto whatever chat the user chose
+        // to rename, even if it is an old one — the next reload would open
+        // the renamed chat instead of the last-active one. Mirrors the
+        // guard inside renameGroupOrCharacterChat (script.js).
+        if (characters[characterId]?.chat === fileName) {
+            await updateRemoteChatName(characterId, newName);
+        }
         await refreshWelcomeScreen();
         toastr.success(t`Chat renamed.`);
     } catch (error) {
@@ -884,7 +929,7 @@ async function getRecentChats() {
         chat.char_name = character ? getCharacterName(character) : (group?.name || '');
         chat.date_short = chatTimestamp.format('l');
         chat.date_long = chatTimestamp.format('LL LT');
-        chat.chat_name = chat.file_name.replace('.jsonl', '');
+        chat.chat_name = chat.file_name.replace(/\.jsonl$/i, '');
         chat.char_thumbnail = character ? getThumbnailUrl('avatar', character.avatar) : system_avatar;
         chat.is_group = !!group;
         chat.hidden = index >= settings.collapsedDisplayed;

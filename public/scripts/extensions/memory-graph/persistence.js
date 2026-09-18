@@ -1,13 +1,12 @@
 /**
  * Floor-state adapter for the memory-graph extension.
  *
- * Memory-graph used to maintain its own log+rematerialize machinery (opLog,
- * swipeTailCache, multiple watermarks) in the chat-state namespace
- * `memory_graph`. The generic FloorState (public/scripts/floor-state.js)
- * supersedes that machinery: it owns one chat-state namespace as a data
- * cell, ships a sibling `<ns>__floor_log` for the commit log, filters
- * commits by (floor, swipeId), and replays automatically on the four
- * structure events.
+ * The generic FloorState (public/scripts/floor-state.js) owns the persistence
+ * model: a commit log in `<ns>__floor_log` is the only source of truth, and
+ * `fs.get()` materializes by replaying surviving commits filtered by
+ * (floor, swipeId) from the live chat. The four structural events
+ * (MESSAGE_DELETED / MESSAGE_SWIPED / MESSAGE_SWIPE_DELETED / CHAT_CHANGED)
+ * are settled by core before plugin listeners observe them.
  *
  * Responsibilities:
  *  - Lazy singleton holding the FloorState instance for the memory-graph
@@ -25,21 +24,6 @@
  */
 
 import { LEVEL, normalizeText, isExtractableAssistantMessage } from './primitives.js';
-
-/**
- * Resolve buildObjectPatchOperationsAsync. getContext() doesn't expose it
- * (verified May 2026), so we must reach into ../../../script.js. Dynamic
- * import keeps the module out of the static dep graph — important for tests
- * which run in Node without the DOM that script.js touches at module-load
- * time. In production this resolves once per migration call (cheap).
- */
-export async function resolveBuildObjectPatchOperationsAsync(context) {
-    if (typeof context?.buildObjectPatchOperationsAsync === 'function') {
-        return context.buildObjectPatchOperationsAsync;
-    }
-    const script = await import('../../../script.js');
-    return script.buildObjectPatchOperationsAsync;
-}
 import {
     addEdge,
     dropNode,
@@ -67,22 +51,6 @@ const SCHEMA_VERSION = 2;
  * "current" from "anything else, please rewrite on next save".
  */
 const PERSISTED_STORE_VERSION = 8;
-
-/**
- * Fields of memory-graph's runtime store that fs owns. Anything outside
- * this whitelist must NOT leak into commits — the reducer overlays this
- * shape on top of the existing data so unrelated payload doesn't accumulate
- * in the floor-state log.
- */
-const GRAPH_PAYLOAD_DEFAULTS = Object.freeze({
-    nodes: {},
-    edges: [],
-    nodeSeq: 0,
-    seqCounter: 0,
-    appliedSeqTo: 0,
-    loggedSeqTo: 0,
-    coveredAssistantSeq: 0,
-});
 
 /**
  * Walk the chat array counting `isExtractableAssistantMessage` matches and
@@ -124,15 +92,30 @@ export async function getFloorStateInstance(context) {
         if (typeof context?.createFloorState !== 'function') {
             throw new Error('[memory-graph] createFloorState API is unavailable in extension context.');
         }
-        floorStatePromise = context.createFloorState({ namespace: MODULE_NAME });
+        // Caching a rejected Promise would pin every later call to the same
+        // failure even after the underlying issue clears; drop the cache on
+        // failure so the next call retries from scratch.
+        floorStatePromise = context.createFloorState({ namespace: MODULE_NAME })
+            .catch((err) => {
+                floorStatePromise = null;
+                throw err;
+            });
     }
     return floorStatePromise;
 }
 
 /**
- * Test-only escape hatch: drop the cached singleton so subsequent
- * `getFloorStateInstance` calls create a fresh instance. Production code
- * never needs this — the instance lives for the page session.
+ * Drop the cached singleton so the next `getFloorStateInstance` call
+ * creates a fresh instance against the current chat. Use after
+ * `fs.destroy({purge})`, when the chat target has changed under us, or
+ * in tests that want a cold start.
+ */
+export function resetFloorStateInstance() {
+    floorStatePromise = null;
+}
+
+/**
+ * @deprecated keep the old name around for any test still importing it.
  */
 export function resetFloorStateInstanceForTesting() {
     floorStatePromise = null;
@@ -140,79 +123,32 @@ export function resetFloorStateInstanceForTesting() {
 
 /**
  * Read the metadata sidecar (`<ns>__meta`). May return `null` when the
- * sidecar has never been written for this chat.
+ * sidecar has never been written for this chat OR when the read failed —
+ * callers treat both the same (no cached meta, derive from store).
+ *
+ * Unwraps the state-API envelope here so the returned value is the raw
+ * meta object (or null), matching the contract this function has always
+ * had — leaking the envelope poisons every consumer that spreads or
+ * indexes the result.
  */
 export async function loadMetaFields(context, target = undefined) {
     const options = target ? { target } : undefined;
-    return await context.getChatState(META_NAMESPACE, options);
+    const result = await context.getChatState(META_NAMESPACE, options);
+    return result?.ok ? result.state : null;
 }
 
 /**
  * Write the metadata sidecar. Caller must pass the full meta object — we
  * don't merge against existing.
+ *
+ * Returns the state-API envelope ({ok, reason, hint, state, …}) untouched so
+ * each caller can decide which `reason` values are recoverable (e.g.
+ * `VALIDATION_TARGET` for background flushes with no active chat) and which
+ * deserve an error.
  */
 export async function persistMetaFields(context, meta, target = undefined) {
     const options = target ? { target, maxOperations: 16000 } : { maxOperations: 16000 };
-    const result = await context.updateChatState(META_NAMESPACE, () => meta, options);
-    if (!result?.ok) {
-        throw new Error('[memory-graph] Failed to persist memory-graph meta sidecar.');
-    }
-    return result;
-}
-
-/**
- * Apply a memory-graph "log entry" (ops array) as a single floor-state
- * commit tagged at the given assistant floor. Each commit stores an
- * incremental `prev → next` diff: `next` is the materialized data namespace
- * state with this entry's ops applied, `prev` is the materialized state
- * floor-state already holds. The reducer overlays the graph-payload defaults
- * so a never-written namespace doesn't trip Math.max-on-undefined when
- * `applyMemoryLogEntryToStore` runs.
- *
- * Why incremental, not snapshot-from-empty: snapshot patches grow O(N×state)
- * — every commit serializes the full graph — and produced 19MB log files
- * for ~1MB worth of data. The user requirement for floor-state is that
- * deletions (message delete, swipe delete) are tail-only, so commits on the
- * active replay path always form a contiguous chain and incremental patches
- * compose cleanly. Snapshot semantics were over-engineered for a middle-skip
- * scenario that doesn't exist in practice.
- *
- * Returns the latest payload (post-write) as a convenience for callers
- * that want to update their in-memory cache without an extra read.
- *
- * @param {object} context — getContext() result
- * @param {{seq: number, ops: object[]}} entry
- * @param {number} floor — chat index where this entry belongs
- * @param {(store: object, entry: object) => void} applyMemoryLogEntryToStore
- * @returns {Promise<object|null>} latest payload after the commit, or null
- *   when the commit was skipped (empty ops, invalid floor)
- */
-export async function commitGraphEntry(context, entry, floor, applyMemoryLogEntryToStore) {
-    if (!entry || !Array.isArray(entry.ops) || entry.ops.length === 0) {
-        return null;
-    }
-    if (!Number.isInteger(floor) || floor < 0) {
-        return null;
-    }
-    const fs = await getFloorStateInstance(context);
-    const seq = Math.max(0, Math.floor(Number(entry.seq || 0)));
-
-    // fs.update handles the prev→next diff internally: it reads the current
-    // materialized state, runs the reducer, and uses the host-injected
-    // buildObjectPatchOperationsAsync to compute the incremental patches.
-    // structuredClone is essential — applyMemoryLogEntryToStore mutates the
-    // store in place, and fs.update diffs `current` (the source) against the
-    // reducer's return value. Without the clone, next.nodes/edges share refs
-    // with current, mutation propagates back, and the diff comes out empty.
-    const ok = await fs.update((current) => {
-        const safeCurrent = current && typeof current === 'object' ? current : {};
-        const next = structuredClone({ ...GRAPH_PAYLOAD_DEFAULTS, ...safeCurrent });
-        applyMemoryLogEntryToStore(next, { seq, ops: entry.ops });
-        next.coveredAssistantSeq = Math.max(Number(next.coveredAssistantSeq || 0), seq);
-        return next;
-    }, { floor });
-    if (!ok) return null;
-    return await fs.get();
+    return await context.updateChatState(META_NAMESPACE, () => meta, options);
 }
 
 /**
@@ -239,24 +175,25 @@ export async function migrateLegacyMemoryGraphState(
         ? { target, maxOperations: 16000 }
         : { maxOperations: 16000 };
 
-    const [data, meta, log] = await Promise.all([
+    // getChatState now always returns an envelope {ok, state, reason?, hint?}.
+    // The migration detectors operate on raw payload shapes, so unwrap here —
+    // leaking the envelope makes every detector return false, which silently
+    // stamps __meta with a polluted base object and leaves the load path
+    // reading the envelope back as "unrecognized" forever.
+    const [dataRead, metaRead, logRead] = await Promise.all([
         context.getChatState(MODULE_NAME, targetOption),
         context.getChatState(META_NAMESPACE, targetOption),
         context.getChatState(LOG_NAMESPACE, targetOption),
     ]);
+    const data = dataRead?.ok ? dataRead.state : null;
+    const meta = metaRead?.ok ? metaRead.state : null;
+    const log = logRead?.ok ? logRead.state : null;
 
     const ctx = {
         chat: Array.isArray(context?.chat) ? context.chat : [],
         isExtractableAssistantMessage,
         applyMemoryLogEntryToStore,
-        // getContext() doesn't expose buildObjectPatchOperationsAsync — see
-        // resolveBuildObjectPatchOperationsAsync above for why we reach into
-        // script.js. Without this, v8-oplog migrate would throw on
-        // `await ctx.buildObjectPatchOperationsAsync({}, next)`, the driver
-        // would catch and return changed:false, and the wrapper would
-        // silently stamp meta only — exactly the bug observed at 00:35
-        // when v8 data didn't migrate to v2 floor-state.
-        buildObjectPatchOperationsAsync: await resolveBuildObjectPatchOperationsAsync(context),
+        buildObjectPatchOperationsAsync: context.buildObjectPatchOperationsAsync,
         getFloorFromAssistantSeq,
         buildMemoryLogOpsFromStore,
         getStoreCoveredSeqTo,
@@ -276,7 +213,7 @@ export async function migrateLegacyMemoryGraphState(
                 targetWriteOption,
             );
             if (!stampResult?.ok) {
-                console.warn(`[${MODULE_NAME}] migration: meta stamp failed`, { target, result: stampResult });
+                console.warn(`[${MODULE_NAME}] migration: meta stamp failed (reason=${stampResult?.reason}, hint=${stampResult?.hint})`, { target });
             } else {
                 console.info(`[${MODULE_NAME}] migration: stamped __meta.schemaVersion=${SCHEMA_VERSION} (no shape detected, data was ${data == null ? 'absent' : 'unrecognized'})`);
             }
@@ -295,15 +232,15 @@ export async function migrateLegacyMemoryGraphState(
 
     const logResult = await context.updateChatState(LOG_NAMESPACE, () => result.log, targetWriteOption);
     if (!logResult?.ok) {
-        throw new Error(`[${MODULE_NAME}] migration: __floor_log write failed (state=${JSON.stringify(logResult)})`);
+        throw new Error(`[${MODULE_NAME}] migration: __floor_log write failed (reason=${logResult?.reason}, hint=${logResult?.hint})`);
     }
     const dataResult = await context.updateChatState(MODULE_NAME, () => result.data, targetWriteOption);
     if (!dataResult?.ok) {
-        throw new Error(`[${MODULE_NAME}] migration: data namespace write failed (state=${JSON.stringify(dataResult)})`);
+        throw new Error(`[${MODULE_NAME}] migration: data namespace write failed (reason=${dataResult?.reason}, hint=${dataResult?.hint})`);
     }
     const metaResult = await context.updateChatState(META_NAMESPACE, () => result.meta, targetWriteOption);
     if (!metaResult?.ok) {
-        throw new Error(`[${MODULE_NAME}] migration: __meta write failed (state=${JSON.stringify(metaResult)})`);
+        throw new Error(`[${MODULE_NAME}] migration: __meta write failed (reason=${metaResult?.reason}, hint=${metaResult?.hint})`);
     }
     console.info(`[${MODULE_NAME}] migration: complete, schemaVersion=${SCHEMA_VERSION} stamped`);
     return { migrated: true, migrations: result.migrations };
@@ -424,12 +361,7 @@ export function createEmptyPersistedMemoryState() {
  * Always returns a fresh independent object — callers using this for "before
  * snapshot" patterns (commit-diff's `beforeStore` / `afterStore`, editor's
  * pre-edit snapshot, extraction's working+committed pair) rely on that
- * isolation. A previous tag-based short-circuit (returning the same reference
- * for already-normalized inputs) corrupted those patterns: workingStore and
- * committedStore aliased the cached store, so mutations leaked into the
- * "before" snapshot, the diff went empty, and the commit silently became a
- * no-op while cache kept advancing in memory until the next rematerialize
- * wiped it back to log state.
+ * isolation.
  */
 export function normalizeStoreForRuntime(store) {
     const empty = createEmptyStore();
@@ -455,8 +387,6 @@ export function normalizeStoreForRuntime(store) {
         if (!rawNode || typeof rawNode !== 'object') continue;
         const nodeId = String(id || '').trim();
         if (!nodeId) continue;
-        const nodeType = String(rawNode.type || 'semantic').trim().toLowerCase();
-        if (nodeType === 'thread') continue;
         const level = String(rawNode.level || LEVEL.SEMANTIC).trim();
         if (level !== LEVEL.SEMANTIC) continue;
         const seqTo = Number.isFinite(Number(rawNode.seqTo))
@@ -813,8 +743,9 @@ export function metaFieldsFromStore(store) {
 
 /**
  * Extract the floor-state payload shape from a runtime store. This is
- * what `commitGraphEntry` snapshots into the data namespace on each
- * commit. Excludes the meta fields (those go to `<ns>__meta`).
+ * what callers snapshot into the data namespace on each commit (see
+ * `commitMemoryStoreReplaceByChatKey` / `commitMemoryStoreDiffByChatKey`
+ * in main.js). Excludes the meta fields (those go to `<ns>__meta`).
  */
 export function graphPayloadFromStore(store) {
     const normalized = normalizeStoreForRuntime(store);
@@ -912,6 +843,38 @@ export function activeSwipeIdAtFloor(context, floor) {
     if (!Number.isInteger(floor) || floor < 0 || floor >= chat.length) return null;
     const raw = chat[floor]?.swipe_id;
     return Number.isInteger(raw) && raw >= 0 ? raw : 0;
+}
+
+/**
+ * Inspect the in-flight chat tail and return the floor + assistant-seq the
+ * currently-generating turn occupies, or null when there is no in-flight
+ * assistant slot (chat empty, or tail is a user message).
+ *
+ * Anchors memory-graph session writes (orchestrator director / loop sub-agent
+ * tool calls) so their floor-state commits land on the turn that produced them
+ * rather than on the previous turn's floor (which is what `store.seqCounter`
+ * would resolve to — extraction has not run for the in-flight turn yet).
+ *
+ * An empty / whitespace-only assistant placeholder at the tail still counts
+ * as in-flight: the slot exists, the director is writing FOR that slot, and
+ * `turnSeq` here predicts the seq the slot will occupy once extraction reaches
+ * it. `priorSeq` walks chat[0..floor-1] with `isExtractableAssistantMessage`
+ * so a non-extractable placeholder earlier in chat does not inflate the count.
+ *
+ * @param {{ chat?: any[] } | null | undefined} context
+ * @returns {{ floor: number, turnSeq: number } | null}
+ */
+export function resolveInFlightAnchor(context) {
+    const chat = Array.isArray(context?.chat) ? context.chat : null;
+    if (!chat || chat.length === 0) return null;
+    const floor = chat.length - 1;
+    const tail = chat[floor];
+    if (!tail || tail.is_user !== false) return null;
+    let priorSeq = 0;
+    for (let i = 0; i < floor; i++) {
+        if (isExtractableAssistantMessage(chat[i])) priorSeq++;
+    }
+    return { floor, turnSeq: priorSeq + 1 };
 }
 
 /**

@@ -190,7 +190,7 @@ Luker 的事件監聽器按以下優先順序**串行**執行（每個監聽器�
 | `CHAT_CHANGED` | 聊天切換完成 | `(chatId)` |
 | `CHAT_CREATED` | 新聊天建立 | `(chatId)` |
 | `GROUP_CHAT_CREATED` | 群組聊天建立 | `(chatId)` |
-| `CHAT_BRANCH_CREATED` | 聊天分支建立 | `(payload)` — 見下文 |
+| `CHAT_BRANCH_CREATED` | 聊天分支或檢查點建立 | `(payload)` — 見下文 |
 
 ### 訊息事件
 
@@ -260,8 +260,8 @@ Luker 的事件監聽器按以下優先順序**串行**執行（每個監聽器�
 
 ```ts
 {
-  mesId: number,                  // 分支點訊息索引
-  branchName: string,             // 新分支聊天 ID / 檔名
+  mesId: number,                  // 分支/檢查點訊息索引
+  branchName: string,             // 新分支或檢查點聊天 ID / 檔名
   assistantMessageCount: number,  // 分支中包含的助手訊息數
   sourceTarget: {
     is_group: boolean,
@@ -278,7 +278,7 @@ Luker 的事件監聽器按以下優先順序**串行**執行（每個監聽器�
 }
 ```
 
-`CHAT_BRANCH_CREATED` 在新分支聊天檔案儲存後、UI 切換到新分支之前觸發。如果你的外掛儲存了聊天綁定的狀態資料，應在此事件中將狀態複製或截斷到新分支。
+`CHAT_BRANCH_CREATED` 在新分支或檢查點聊天檔案儲存後、UI 切換到新聊天之前觸發。如果你的外掛儲存了聊天綁定的狀態資料，應在此事件中將狀態複製或截斷到新的分支或檢查點。
 
 ### 生成鉤子事件
 
@@ -323,6 +323,12 @@ GENERATION_ENDED / GENERATION_STOPPED
   maxContext: number,
 }
 ```
+
+### 圖像生成事件
+
+`IMAGE_GENERATION_STARTED` 與 `IMAGE_GENERATION_ENDED` 在每一次圖像生成請求上各觸發一次。無論請求是正常完成、被中止還是出錯，每個 STARTED 都恰好對應一個 ENDED；並行請求各自配對。兩者都不攜帶任何參數。需要維護「當前是否在生成」狀態的監聽者應當做引用計數：STARTED 時 +1，ENDED 時 -1。
+
+該契約涵蓋通過內建圖像生成擴充功能（Automatic1111、ComfyUI、NovelAI、Horde、OpenAI Images 等）調度的所有後端。提供自有圖像生成管線的外掛應遵循同樣的契約：每次請求各 emit 一次 STARTED 與 ENDED；這樣跨外掛的功能（例如後台保活）就能統一處理任何來源的圖像生成。
 
 ### APP_READY 事件
 

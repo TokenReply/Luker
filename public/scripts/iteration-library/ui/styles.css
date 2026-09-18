@@ -90,6 +90,13 @@
 .luker_lib_toolcall_short_value {
     word-break: break-word;
 }
+.luker_lib_toolcall_result_pre {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: var(--monoFontFamily, monospace);
+    font-size: 0.88em;
+}
 
 /* Type-tinted left border helps the reader scan rounds: */
 .luker_lib_toolcall_edit    { border-left: 3px solid var(--SmartThemeQuoteColor, #4a90e2); }
@@ -162,6 +169,23 @@
     gap: 6px;
 }
 
+.luker_lib_message_user {
+    position: relative;
+}
+.luker_lib_message_user_edit {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    opacity: 0;
+    transition: opacity 0.12s ease-in;
+    font-size: 0.85em;
+    padding: 2px 8px;
+}
+.luker_lib_message_user:hover .luker_lib_message_user_edit,
+.luker_lib_message_user_edit:focus-visible {
+    opacity: 1;
+}
+
 /* ── diff card ─────────────────────────────────────────────────── */
 .luker_lib_diff_card {
     margin: 4px 0;
@@ -174,12 +198,13 @@
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    gap: 8px;
+    gap: 4px 8px;
     margin-bottom: 4px;
+    flex-wrap: wrap;
 }
-.luker_lib_diff_op    { font-weight: 600; }
+.luker_lib_diff_op    { font-weight: 600; word-break: break-word; overflow-wrap: anywhere; min-width: 0; }
 .luker_lib_diff_path  { opacity: 0.7; }
-.luker_lib_diff_delta { opacity: 0.6; font-size: 0.85em; }
+.luker_lib_diff_delta { opacity: 0.6; font-size: 0.85em; white-space: nowrap; flex-shrink: 0; }
 .luker_lib_diff_list_preview {
     margin: 0;
     padding: 6px;
@@ -206,3 +231,32 @@
 }
 .luker_lib_apply_applied     { color: var(--SmartThemeQuoteColor, #4a90e2); }
 .luker_lib_apply_rolledback  { opacity: 0.7; font-style: italic; }
+
+/* ── reasoning / thinking chain ───────────────────────────────── */
+.luker_lib_reasoning_details {
+    margin-bottom: 8px;
+    border-left: 2px solid var(--reasoning-body-color, color-mix(in oklab, var(--SmartThemeBodyColor, #ccc) 50%, transparent));
+    border-radius: 2px;
+    padding-left: 12px;
+}
+.luker_lib_reasoning_summary {
+    cursor: pointer;
+    display: inline-block;
+    padding: 2px 10px;
+    border-radius: 10px;
+    background: color-mix(in oklab, var(--SmartThemeBodyColor, #ccc) 12%, transparent);
+    font-size: 0.85em;
+    opacity: 0.75;
+    user-select: none;
+}
+.luker_lib_reasoning_summary:hover {
+    opacity: 1;
+}
+.luker_lib_reasoning_body {
+    margin-top: 6px;
+    font-size: 0.9em;
+    opacity: 0.7;
+    line-height: 1.5;
+}
+.luker_lib_reasoning_body p:first-child { margin-top: 0; }
+.luker_lib_reasoning_body p:last-child  { margin-bottom: 0; }

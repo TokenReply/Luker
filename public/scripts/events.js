@@ -28,6 +28,8 @@ export const event_types = {
     GENERATION_STOPPED: 'generation_stopped',
     GENERATION_ENDED: 'generation_ended',
     SD_PROMPT_PROCESSING: 'sd_prompt_processing',
+    IMAGE_GENERATION_STARTED: 'image_generation_started',
+    IMAGE_GENERATION_ENDED: 'image_generation_ended',
     EXTENSIONS_FIRST_LOAD: 'extensions_first_load',
     EXTENSION_SETTINGS_LOADED: 'extension_settings_loaded',
     SETTINGS_LOADED: 'settings_loaded',
@@ -38,6 +40,14 @@ export const event_types = {
     SETTINGS_LOADED_AFTER: 'settings_loaded_after',
     CHATCOMPLETION_SOURCE_CHANGED: 'chatcompletion_source_changed',
     CHATCOMPLETION_MODEL_CHANGED: 'chatcompletion_model_changed',
+    // Emitted after the remote /status response for a chat-completion source
+    // has been consumed by saveModelList() and every source-specific picker
+    // has been repopulated. Consumers that need to react to a truly-populated
+    // model dropdown (e.g. connection-profile apply) should await
+    // whenChatCompletionModelListReady() instead of listening for this event
+    // directly, because whenChatCompletionModelListReady() handles the "no
+    // fetch currently in flight" case.
+    CHATCOMPLETION_MODEL_LIST_LOADED: 'chatcompletion_model_list_loaded',
     OAI_PRESET_CHANGED_BEFORE: 'oai_preset_changed_before',
     OAI_PRESET_CHANGED_AFTER: 'oai_preset_changed_after',
     OAI_PRESET_EXPORT_READY: 'oai_preset_export_ready',
@@ -48,6 +58,7 @@ export const event_types = {
     CHARACTER_EDITED: 'character_edited',
     CHARACTER_FIELDS_UPDATED: 'character_fields_updated',
     CHARACTER_REPLACED: 'character_replaced',
+    CHARACTER_IMPORTED: 'character_imported',
     CHARACTER_PAGE_LOADED: 'character_page_loaded',
     CHARACTER_GROUP_OVERLAY_STATE_CHANGE_BEFORE: 'character_group_overlay_state_change_before',
     CHARACTER_GROUP_OVERLAY_STATE_CHANGE_AFTER: 'character_group_overlay_state_change_after',
@@ -57,6 +68,8 @@ export const event_types = {
     CHAT_DELETED: 'chat_deleted',
     CHAT_CREATED: 'chat_created',
     CHAT_BRANCH_CREATED: 'chat_branch_created',
+    CHAT_MERGED: 'chat_merged',
+    CHAT_SPLIT: 'chat_split',
     CHAT_RENAMED: 'chat_renamed',
     GROUP_CHAT_DELETED: 'group_chat_deleted',
     GROUP_CHAT_CREATED: 'group_chat_created',
@@ -101,6 +114,9 @@ export const event_types = {
     PRESET_DELETED: 'preset_deleted',
     PRESET_RENAMED: 'preset_renamed',
     PRESET_RENAMED_BEFORE: 'preset_renamed_before',
+    ORCH_PRESET_DELETED: 'orch_preset_deleted',
+    ORCH_PRESET_EXPORT_READY: 'orch_preset_export_ready',
+    ORCH_PRESET_IMPORT_READY: 'orch_preset_import_ready',
     MAIN_API_CHANGED: 'main_api_changed',
     WORLDINFO_ENTRIES_LOADED: 'worldinfo_entries_loaded',
     WORLDINFO_SCAN_DONE: 'worldinfo_scan_done',

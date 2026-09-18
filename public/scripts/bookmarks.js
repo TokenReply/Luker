@@ -117,7 +117,7 @@ async function getExistingChatNames() {
 
     if (response.ok) {
         const data = await response.json();
-        const chats = Object.values(data).map(x => x.file_name.replace('.jsonl', ''));
+        const chats = Object.values(data).map(x => x.file_name.replace(/\.jsonl$/i, ''));
         return [...chats];
     }
 
@@ -128,8 +128,12 @@ async function getBookmarkName({ isReplace = false, forceName = null } = {}) {
     const mainChatName = (getCurrentChatDetails()).sessionName;
 
     function buildCheckpointName(name, i) {
+        // See buildBranchName: same `.jsonl` leak defeats the digit-anchored
+        // suffix regex below and causes each checkpoint cycle to accumulate a
+        // fresh extension segment.
+        let cleanName = name.replace(/\.jsonl$/i, '');
         // Strip off existing suffixes, then build new name
-        let cleanName = name.replace(new RegExp(` - ${bookmarkNameToken}\\d+$`), '');
+        cleanName = cleanName.replace(new RegExp(` - ${bookmarkNameToken}\\d+$`), '');
         // Strip off legacy old name prefix too
         cleanName = cleanName.replace(new RegExp(`^${bookmarkNameToken}\\d+ - `), '');
         return `${cleanName} - ${bookmarkNameToken}${i}`;
@@ -247,8 +251,14 @@ export async function createBranch(mesId, { swipeId = null } = {}) {
     }
 
     function buildBranchName(name, i) {
+        // Strip legacy `.jsonl` first. Historical callers of openCharacterChat
+        // let the raw API `file_name` (which includes the extension) leak into
+        // `characters[].chat`; without this line the ` - Branch #\d+$` regex
+        // below fails to match and every branch cycle re-appends a fresh
+        // ` - Branch #N.jsonl` segment, blowing past the 128-byte repo cap.
+        let cleanName = name.replace(/\.jsonl$/i, '');
         // Strip off existing suffixes, then build new name
-        let cleanName = name.replace(/ - Branch #\d+$/, '');
+        cleanName = cleanName.replace(/ - Branch #\d+$/, '');
         // Strip off legacy old name prefix too
         cleanName = cleanName.replace(/^Branch #\d+ - /, '');
         return `${cleanName} - Branch #${i}`;
@@ -340,6 +350,26 @@ export async function createNewBookmark(mesId, { forceName = null } = {}) {
         await saveGroupBookmarkChat(selected_group, name, newMetadata, mesId);
     } else {
         await saveChat({ chatName: name, withMetadata: newMetadata, mesId });
+    }
+
+    // A checkpoint chat is the same structural transition as a branch: a new
+    // chat file truncated at mesId, copied from the current chat. Chat-state
+    // sidecars do NOT follow the chat file automatically, so replay the
+    // branch settle/emit pair — without it, plugins with chat-bound state
+    // (memory graph) find an empty sidecar on the checkpoint and restart
+    // extraction from zero.
+    const { sourceTarget, targetTarget } = buildBranchChatStateTarget(name);
+    const assistantMessageCount = countAssistantMessagesThroughIndex(mesId);
+    if (sourceTarget && targetTarget) {
+        const checkpointPayload = {
+            mesId,
+            branchName: name,
+            assistantMessageCount,
+            sourceTarget,
+            targetTarget,
+        };
+        await settleBranchCreated(checkpointPayload);
+        await eventSource.emit(event_types.CHAT_BRANCH_CREATED, checkpointPayload);
     }
 
     lastMes.extra.bookmark_link = name;

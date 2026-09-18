@@ -5,12 +5,13 @@
 | 页面 | 涵盖内容 |
 | --- | --- |
 | [聊天与状态](/zh-CN/development/extension-api/chat-and-state) | 聊天数据、统一消息 API、聊天持久化、聊天状态、楼层状态、角色状态、聊天生命周期、swipe API、扩展 prompt、媒体辅助函数 |
-| [角色卡](/zh-CN/development/extension-api/characters) | 角色卡、V2/旧版 Proxy 语义、标签、导入 / 导出、按角色的旁挂状态 |
+| [角色卡](/zh-CN/development/extension-api/characters) | 角色卡、V2/旧版 Proxy 语义、标签、导入 / 导出、按角色的状态 |
 | [世界书](/zh-CN/development/extension-api/world-info) | 世界书 CRUD、激活扫描、角色辅助世界书 |
 | [预设与提示词](/zh-CN/development/extension-api/presets-and-prompts) | `context.presets.*`、`buildPresetAwarePromptMessages`、`resolveWorldInfoForMessages`、信封检视、reasoning 辅助函数、设置视图 |
 | [生成请求](/zh-CN/development/extension-api/generation) | `generateTask`、工具注册、`generateRaw` / `generateQuietPrompt`、Service 类、连接配置 |
 | [Slash 命令](/zh-CN/development/extension-api/slash-commands) | 注册和执行 slash 命令、命名 / 非命名参数、枚举 |
 | [宏与变量](/zh-CN/development/extension-api/macros-and-variables) | 宏注册、内置宏参考、`substituteParams`、本地与全局变量 |
+| [Skill](/zh-CN/development/extension-api/skills) | `context.skills.*` —— 安装、读取、写入、搜索、迁移作用域、嵌入打包 / 抽取；CardApp ctx 对等 |
 | [UI 与弹窗](/zh-CN/development/extension-api/ui-and-popups) | 弹窗、加载器、模板、消息格式化 |
 | [IterationStudio](/zh-CN/development/extension-api/iteration-studio) | AI 驱动迭代编辑的共享弹窗框架 —— 对话、会话、diff 预览、批准 / 拒绝生命周期。adapter 提供工件形状和工具 |
 | [插件集成](/zh-CN/development/extension-api/plugin-integration) | 正则运行时、搜索工具、扩展 API 注册表、事件系统、i18n、设置存储、调试与抓取器注册、tokenization、工具函数、符号与常量 |
@@ -42,9 +43,16 @@ const context = Luker.getContext();
 | `context.variables.global` | `get`、`set`、`add`、`inc`、`dec`、`del`、`has` |
 | `context.swipe` | `left`、`right`、`to`、`show`、`hide`、`refresh`、`isAllowed`、`state` |
 | `context.symbols` | `ignore`（`IGNORE_SYMBOL` 哨兵值） |
-| `context.constants` | `unset`（`UNSET_VALUE` 哨兵值） |
+| `context.constants` | `unset`、`promptRoles`、`promptTypes`、`wiAnchor`、`wiPosition` |
 | `context.macros` | `register`、`registerAlias`、`registry`、`engine`、`category`、`envBuilder` |
 | `context.loader` | `show`、`hide`、`active`、`get`、`isBlocking`、`ToastMode`、`Handle` |
+| `context.skills` | `list`、`get`、`readFile`、`listFiles`、`search`、`writeFile`、`editFile`、`deleteFile`、`install`、`delete`、`rename`、`moveScope`、`importBundled`、`listBundledManifest`、`packForEmbed`、`previewExtractEmbed`、`executeExtractEmbed`、`importFromUrl` |
+| `context.worldInfoEntry` | `template`、`create`、`delete`、`setButtonClass`、`setGlobalSelection`、`getSorted` |
+| `context.chatWorldInfo` | `getNames`、`setSelection`、`globalSelection` |
+| `context.openai` | `proxies`、`ZAI_ENDPOINT`、`stripPresetConnectionFields` |
+| `context.textCompletion` | `types` |
+| `context.secrets` | `KEYS`、`state` |
+| `context.lib` | `DOMPurify`、`lodash`、`DiffMatchPatch`、`showdown`、`yaml` |
 
 ## 与 SillyTavern 的 API 差异
 
@@ -54,7 +62,7 @@ Luker 基于 SillyTavern 构建，但在 API 层面有以下主要差异：
 |------|-------------|-------|
 | 聊天持久化 | 整文件覆写 | Patch-first（RFC 6902 增量更新） |
 | 聊天绑定状态 | 仅 `chat_metadata` | 新增聊天状态机制 + 楼层状态 |
-| 按角色的旁挂状态 | 无 | `getCharacterState` / `setCharacterState`（独立于角色卡 JSON） |
+| 按角色的状态 | 无 | `getCharacterState` / `setCharacterState`（独立于角色卡 JSON） |
 | 预设管理 | 直接导入内部模块 | `context.presets.*` 统一 API |
 | 提示词组装 | 需要手动拼接 | `buildPresetAwarePromptMessages()` |
 | 世界书模拟 | 无 | `simulateWorldInfoActivation()` |

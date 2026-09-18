@@ -7,8 +7,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -19,6 +17,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.text.InputType
 import android.util.Base64
 import android.util.Log
@@ -28,8 +27,10 @@ import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
+import android.webkit.ConsoleMessage
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -39,7 +40,6 @@ import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -54,11 +54,17 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.ViewCompat
 import java.io.File
+import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.ArrayDeque
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
     private val tag = "LukerMainActivity"
@@ -67,6 +73,8 @@ class MainActivity : AppCompatActivity() {
     private val messageProgressNotificationChannelId = "luker_message_progress_v1"
     private val messageNotificationId = 12001
     private val messageProgressNotificationId = 12002
+    private val streamDownloadNotificationId = 12003
+    private val streamDownloadTerminalNotificationId = 12004
     private val broadFileChooserExtensions = setOf(
         "byaf",
         "charx",
@@ -93,10 +101,20 @@ class MainActivity : AppCompatActivity() {
     private var pendingSaveBytes: ByteArray? = null
     private var pendingSaveMimeType: String? = null
     private var pendingSaveFileName: String? = null
+    private val streamRequestQueue: ArrayDeque<StreamRequest> = ArrayDeque()
+    private var activeSafRequest: StreamRequest? = null
+    private var activeDownloadRequest: StreamRequest? = null
+    @Volatile
+    private var cachedUserAgent: String? = null
+    private val streamQueueLock = Any()
     private var pendingApkDownloadId: Long? = null
     private var apkDownloadReceiverRegistered = false
     private var immersiveModeEnabled: Boolean = false
+    private var immersiveModeSource: String = "user"
     private var immersiveModeEnabledBeforeCustomView: Boolean = false
+    private var pendingBackCheck: Boolean = false
+    private var lastBackPressForExitMillis: Long = 0L
+    private val confirmExitWindowMillis: Long = 2000L
     private var fullscreenCustomView: View? = null
     private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
     private var contentRootBasePaddingLeft: Int = 0
@@ -104,28 +122,41 @@ class MainActivity : AppCompatActivity() {
     private var contentRootBasePaddingRight: Int = 0
     private var contentRootBasePaddingBottom: Int = 0
     private var lastAppliedImeOverlapBottom: Int = -1
+    @Volatile
+    private var backgroundKeepAliveEnabled: Boolean = false
+    private val forceWebViewVisibleRunnable = Runnable {
+        if (!backgroundKeepAliveEnabled || isFinishing || isDestroyed) return@Runnable
+        if (!this::webView.isInitialized) return@Runnable
+        try {
+            webView.dispatchWindowVisibilityChanged(View.VISIBLE)
+        } catch (t: Throwable) {
+            Log.w(tag, "Failed to force WebView VISIBLE for background keep-alive", t)
+        }
+    }
     private val bootstrapSequence = AtomicInteger(0)
     private val recentHttpAuthAttempts = mutableMapOf<Pair<String, String>, LukerHttpAuthStore.Credentials>()
     private val backPressedCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
             if (fullscreenCustomView != null) {
+                lastBackPressForExitMillis = 0L
                 hideCustomFullscreenView()
                 return
             }
 
-            if (immersiveModeEnabled) {
+            if (immersiveModeEnabled && immersiveModeSource == "fullscreen_api") {
+                lastBackPressForExitMillis = 0L
                 applyImmersiveMode(false)
                 syncWebImmersiveMode(false)
                 return
             }
 
             if (this@MainActivity::webView.isInitialized && webView.canGoBack()) {
+                lastBackPressForExitMillis = 0L
                 webView.goBack()
                 return
             }
 
-            isEnabled = false
-            onBackPressedDispatcher.onBackPressed()
+            tryWebHandleBackOrConfirmExit()
         }
     }
 
@@ -220,6 +251,22 @@ class MainActivity : AppCompatActivity() {
             }
         }.start()
     }
+    private val saveFileStreamLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val req: StreamRequest?
+        synchronized(streamQueueLock) {
+            req = activeSafRequest
+            activeSafRequest = null
+        }
+        val targetUri = result.data?.data
+        if (req == null || result.resultCode != RESULT_OK || targetUri == null) {
+            pumpStreamQueue()
+            return@registerForActivityResult
+        }
+        synchronized(streamQueueLock) {
+            activeDownloadRequest = req
+        }
+        Thread { performStreamDownload(req, targetUri) }.start()
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -242,6 +289,7 @@ class MainActivity : AppCompatActivity() {
             allowContentAccess = true
             mediaPlaybackRequiresUserGesture = false
         }
+        cachedUserAgent = runCatching { webView.settings.userAgentString }.getOrNull()
         contentRootBasePaddingLeft = contentRoot.paddingLeft
         contentRootBasePaddingTop = contentRoot.paddingTop
         contentRootBasePaddingRight = contentRoot.paddingRight
@@ -249,6 +297,20 @@ class MainActivity : AppCompatActivity() {
         installImeInsetsHandling()
         webView.addJavascriptInterface(LukerAndroidBridge(), "LukerAndroid")
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                if (message != null) {
+                    val level = message.messageLevel()?.name ?: "LOG"
+                    val source = message.sourceId().orEmpty()
+                    val lineNo = message.lineNumber()
+                    val text = message.message().orEmpty()
+                    LukerDebugTrail.append(
+                        "webconsole",
+                        "$level $source:$lineNo $text",
+                    )
+                }
+                return super.onConsoleMessage(message)
+            }
+
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 if (view == null) {
                     callback?.onCustomViewHidden()
@@ -378,9 +440,47 @@ class MainActivity : AppCompatActivity() {
                 installBlobDownloadBridge()
                 loadingOverlay.visibility = View.GONE
             }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                val crashed = detail?.didCrash() ?: false
+                val rendererPriority = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.rendererPriorityAtExit()
+                } else {
+                    null
+                }
+                val url = runCatching { view?.url }.getOrNull()
+                Log.w(tag, "WebView render process gone (didCrash=$crashed, url=$url)")
+                runCatching {
+                    (view?.parent as? ViewGroup)?.removeView(view)
+                    view?.destroy()
+                }
+                LukerDebugTrail.append("native", "renderProcessGone didCrash=$crashed url=$url")
+                val crash = LukerCrashCapture.captureWebViewCrash(
+                    context = applicationContext,
+                    webViewUrl = url,
+                    didCrash = crashed,
+                    rendererPriorityAtExit = rendererPriority,
+                )
+                val cdpSnapshot = LukerCdpCollector.harvestForCrash(applicationContext)
+                // Go through the shared enrichment helper instead of
+                // duplicating debug-trail + logcat + cdp-snapshot append
+                // logic here — the two paths were drifting.
+                val enriched = LukerCrashCapture.enrichCrashReport(
+                    applicationContext,
+                    crash,
+                    cdpSnapshot?.absolutePath,
+                )
+                window.decorView.post {
+                    if (isFinishing || isDestroyed) {
+                        return@post
+                    }
+                    showWebViewCrashDialog(enriched.report, enriched.reportFile)
+                }
+                return true
+            }
         }
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            enqueueDownload(url, userAgent, contentDisposition, mimeType)
+            handleWebViewDownload(url, userAgent, contentDisposition, mimeType)
         }
         registerApkDownloadReceiver()
         ensureNotificationPermissionIfNeeded()
@@ -399,12 +499,13 @@ class MainActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) {
                 return@post
             }
+            val fullReportFile = writeFullReportFile(crash.report) ?: crash.reportFile
             showReportDialog(
                 titleRes = R.string.crash_report_dialog_title,
                 introRes = R.string.crash_report_dialog_intro,
                 shareSubjectRes = R.string.crash_report_share_subject,
-                report = crash.report,
-                reportFile = crash.reportFile,
+                summary = buildCrashSummary(crash.report),
+                fullReportFile = fullReportFile,
             )
         }
     }
@@ -766,14 +867,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun downloadFileFromUrl(downloadUrl: String?) {
-            val url = downloadUrl?.trim().orEmpty()
-            if (url.isEmpty()) {
+        fun saveFileFromUrl(requestJson: String?) {
+            val req = parseSaveFileFromUrlRequest(requestJson) ?: run {
+                runOnUiThread { Toast.makeText(this@MainActivity, getString(R.string.download_failed), Toast.LENGTH_SHORT).show() }
                 return
             }
-            runOnUiThread {
-                enqueueDownload(url, null, null, null)
-            }
+            runOnUiThread { enqueueStreamRequest(req) }
         }
 
         @JavascriptInterface
@@ -800,9 +899,166 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setImmersiveModeEnabled(enabled: Boolean) {
             runOnUiThread {
+                immersiveModeSource = "user"
                 applyImmersiveMode(enabled)
             }
         }
+
+        @JavascriptInterface
+        fun setImmersiveModeEnabledWithSource(enabled: Boolean, source: String?) {
+            runOnUiThread {
+                immersiveModeSource = if (source.isNullOrBlank()) "user" else source
+                applyImmersiveMode(enabled)
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemBarsColor(statusBarColor: String?, navigationBarColor: String?) {
+            val parsedStatus = parseCssColor(statusBarColor)
+            val parsedNavigation = parseCssColor(navigationBarColor) ?: parsedStatus
+            if (parsedStatus == null && parsedNavigation == null) {
+                return
+            }
+            runOnUiThread {
+                applySystemBarsColor(parsedStatus, parsedNavigation)
+            }
+        }
+
+        @JavascriptInterface
+        fun setBackgroundKeepAliveEnabled(enabled: Boolean) {
+            runOnUiThread {
+                applyBackgroundKeepAlive(enabled)
+            }
+        }
+
+        @JavascriptInterface
+        fun setDebugRecordingEnabled(enabled: Boolean): Boolean {
+            val wasEnabled = LukerAndroidDebugConfig.isEnabled(applicationContext)
+            LukerAndroidDebugConfig.setEnabled(applicationContext, enabled)
+            LukerLogcatTail.setEnabled(applicationContext, enabled)
+            LukerDebugTrail.append("native", "debug-recording $enabled")
+
+            // Chromium's WebView debugging switch is process-global and
+            // unreversible — once armed we can't tear it down for this
+            // process. So we honor the user's *intent*: on enable, arm
+            // right now so the CDP collector is running for any future
+            // renderer; on disable, we can only stop the logcat tail
+            // and let the debug switch stay hot until the next cold
+            // start (LukerApplication.initDebugRecording reads the pref
+            // again then).
+            //
+            // Returns true iff the caller needs to prompt the user to
+            // restart the app for the change to fully take effect against
+            // the currently loaded WebView. That is: the enable path,
+            // because the current renderer was created before the
+            // devtools server was up and Chromium will not retrofit
+            // attach it. Toggling off never has a "restart to take
+            // effect" story that helps the user, so we return false.
+            return if (enabled && !wasEnabled) {
+                val app = application as? LukerApplication
+                app?.armWebViewCdp()
+                true
+            } else {
+                false
+            }
+        }
+
+        // Frontend reads this on load to reflect the *native-side* truth
+        // in the UI checkbox, instead of trusting whatever
+        // power_user.android_debug_recording happens to be in
+        // settings.json (which drifts out of sync whenever a renderer
+        // crashes before saveSettingsDebounced flushes — the old flow
+        // then silently disabled recording on next reload).
+        @JavascriptInterface
+        fun isDebugRecordingEnabled(): Boolean {
+            return LukerAndroidDebugConfig.isEnabled(applicationContext)
+        }
+
+        @JavascriptInterface
+        fun pushDebugTrail(category: String?, text: String?) {
+            LukerDebugTrail.append(category.orEmpty(), text.orEmpty())
+        }
+
+        @JavascriptInterface
+        fun exportDiagnosticsBundle() {
+            runOnUiThread {
+                exportAndShareDiagnosticsBundle(R.string.debug_export_share_subject)
+            }
+        }
+    }
+
+    private var lastAppliedStatusBarColor: Int? = null
+    private var lastAppliedNavigationBarColor: Int? = null
+
+    private fun applyBackgroundKeepAlive(enabled: Boolean) {
+        if (backgroundKeepAliveEnabled == enabled) return
+        backgroundKeepAliveEnabled = enabled
+        if (!this::webView.isInitialized) return
+        if (!enabled) {
+            webView.removeCallbacks(forceWebViewVisibleRunnable)
+        }
+    }
+
+    private fun scheduleForceWebViewVisible() {
+        if (!backgroundKeepAliveEnabled) return
+        if (!this::webView.isInitialized) return
+        webView.removeCallbacks(forceWebViewVisibleRunnable)
+        webView.postDelayed(forceWebViewVisibleRunnable, 1000L)
+    }
+
+    private fun applySystemBarsColor(statusBarColor: Int?, navigationBarColor: Int?) {
+        val opaqueStatus = statusBarColor?.let { it or 0xFF000000.toInt() }
+        val opaqueNavigation = navigationBarColor?.let { it or 0xFF000000.toInt() }
+        opaqueStatus?.let { lastAppliedStatusBarColor = it }
+        opaqueNavigation?.let { lastAppliedNavigationBarColor = it }
+        if (immersiveModeEnabled) {
+            return
+        }
+        opaqueStatus?.let { window.statusBarColor = it }
+        opaqueNavigation?.let { window.navigationBarColor = it }
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        opaqueStatus?.let { controller.isAppearanceLightStatusBars = isLightColor(it) }
+        opaqueNavigation?.let { controller.isAppearanceLightNavigationBars = isLightColor(it) }
+    }
+
+    private fun reapplyLastSystemBarsColor() {
+        if (lastAppliedStatusBarColor == null && lastAppliedNavigationBarColor == null) {
+            return
+        }
+        applySystemBarsColor(lastAppliedStatusBarColor, lastAppliedNavigationBarColor)
+    }
+
+    private fun isLightColor(color: Int): Boolean {
+        val r = ((color shr 16) and 0xFF) / 255.0
+        val g = ((color shr 8) and 0xFF) / 255.0
+        val b = (color and 0xFF) / 255.0
+        val luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return luma > 0.6
+    }
+
+    private fun parseCssColor(raw: String?): Int? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+
+        if (trimmed.startsWith("#")) {
+            return runCatching { android.graphics.Color.parseColor(trimmed) }.getOrNull()
+        }
+
+        val rgbaMatch = Regex(
+            "^rgba?\\(\\s*(\\d+)[ ,]+(\\d+)[ ,]+(\\d+)(?:[ ,/]+([0-9]*\\.?[0-9]+%?))?\\s*\\)$",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(trimmed) ?: return null
+
+        val r = rgbaMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 255) ?: return null
+        val g = rgbaMatch.groupValues[2].toIntOrNull()?.coerceIn(0, 255) ?: return null
+        val b = rgbaMatch.groupValues[3].toIntOrNull()?.coerceIn(0, 255) ?: return null
+        val alphaRaw = rgbaMatch.groupValues.getOrNull(4)?.takeIf { it.isNotEmpty() }
+        val alpha = when {
+            alphaRaw == null -> 255
+            alphaRaw.endsWith("%") -> ((alphaRaw.removeSuffix("%").toDoubleOrNull() ?: 100.0) / 100.0 * 255.0).toInt().coerceIn(0, 255)
+            else -> ((alphaRaw.toDoubleOrNull() ?: 1.0) * 255.0).toInt().coerceIn(0, 255)
+        }
+        return (alpha shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     private fun showCustomFullscreenView(view: View, callback: WebChromeClient.CustomViewCallback?) {
@@ -870,6 +1126,7 @@ class MainActivity : AppCompatActivity() {
             controller.hide(WindowInsetsCompat.Type.systemBars())
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
+            reapplyLastSystemBarsColor()
         }
         window.decorView.post {
             ViewCompat.requestApplyInsets(window.decorView)
@@ -909,6 +1166,40 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun tryWebHandleBackOrConfirmExit() {
+        if (pendingBackCheck) {
+            return
+        }
+        if (!this::webView.isInitialized) {
+            triggerExitOrConfirmToast()
+            return
+        }
+        pendingBackCheck = true
+        val script = "(function(){try{return (typeof window.__lukerHandleBack === 'function') ? String(window.__lukerHandleBack()) : 'noop';}catch(e){return 'noop';}})();"
+        webView.evaluateJavascript(script) { rawResult ->
+            runOnUiThread {
+                pendingBackCheck = false
+                val result = (rawResult ?: "").trim('"', ' ', '\n', '\r', '\t').lowercase()
+                if (result == "consumed") {
+                    lastBackPressForExitMillis = 0L
+                    return@runOnUiThread
+                }
+                triggerExitOrConfirmToast()
+            }
+        }
+    }
+
+    private fun triggerExitOrConfirmToast() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastBackPressForExitMillis != 0L && now - lastBackPressForExitMillis <= confirmExitWindowMillis) {
+            backPressedCallback.isEnabled = false
+            onBackPressedDispatcher.onBackPressed()
+            return
+        }
+        lastBackPressForExitMillis = now
+        Toast.makeText(this, getString(R.string.press_back_again_to_exit), Toast.LENGTH_SHORT).show()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && immersiveModeEnabled) {
@@ -920,6 +1211,19 @@ class MainActivity : AppCompatActivity() {
         if (hasFocus && this::contentRoot.isInitialized) {
             ViewCompat.requestApplyInsets(contentRoot)
         }
+        if (!hasFocus) {
+            scheduleForceWebViewVisible()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        scheduleForceWebViewVisible()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        scheduleForceWebViewVisible()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1175,6 +1479,35 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(script, null)
     }
 
+    private fun handleWebViewDownload(
+        url: String?,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+    ) {
+        val resolvedUrl = resolveDownloadUrl(url) ?: return
+        val resolvedUri = runCatching { Uri.parse(resolvedUrl) }.getOrNull() ?: return
+        if (!isWebViewSameOrigin(resolvedUri)) {
+            enqueueDownload(url, userAgent, contentDisposition, mimeType)
+            return
+        }
+        val fileName = sanitizeFileName(URLUtil.guessFileName(resolvedUrl, contentDisposition, mimeType))
+        val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        val req = StreamRequest(
+            id = UUID.randomUUID().toString(),
+            url = resolvedUrl,
+            method = "GET",
+            headers = emptyMap(),
+            body = null,
+            fileName = fileName,
+            mimeType = resolvedMime,
+        )
+        synchronized(streamQueueLock) {
+            streamRequestQueue.add(req)
+        }
+        pumpStreamQueue()
+    }
+
     private fun enqueueDownload(
         url: String?,
         userAgent: String?,
@@ -1262,6 +1595,338 @@ class MainActivity : AppCompatActivity() {
             pendingSaveFileName = null
             Toast.makeText(this, getString(R.string.download_failed), Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun parseSaveFileFromUrlRequest(requestJson: String?): StreamRequest? {
+        if (requestJson.isNullOrBlank()) return null
+        val obj = runCatching { JSONObject(requestJson) }.getOrNull() ?: return null
+        val url = obj.optString("url").trim()
+        if (url.isEmpty()) return null
+        val fileName = sanitizeFileName(obj.optString("fileName"))
+        val mimeRaw = obj.optString("mimeType").trim()
+        val mimeType = if (mimeRaw.isEmpty()) "application/octet-stream" else mimeRaw
+        val method = obj.optString("method").trim().ifEmpty { "GET" }.uppercase(Locale.ROOT)
+        if (method != "GET" && method != "POST") return null
+        val headers = mutableMapOf<String, String>()
+        obj.optJSONObject("headers")?.let { headersObj ->
+            headersObj.keys().forEach { key ->
+                val value = headersObj.optString(key)
+                if (key.isNotBlank()) {
+                    headers[key] = value
+                }
+            }
+        }
+        val body = obj.optString("body").takeIf { obj.has("body") && !obj.isNull("body") }
+            ?.toByteArray(Charsets.UTF_8)
+        return StreamRequest(
+            id = UUID.randomUUID().toString(),
+            url = url,
+            method = method,
+            headers = headers,
+            body = body,
+            fileName = fileName,
+            mimeType = mimeType,
+        )
+    }
+
+    private fun pumpStreamQueue() {
+        val next: StreamRequest?
+        synchronized(streamQueueLock) {
+            if (activeSafRequest != null || activeDownloadRequest != null) return
+            next = streamRequestQueue.pollFirst()
+            if (next == null) return
+            activeSafRequest = next
+        }
+        launchSafPickerFor(next!!)
+    }
+
+    private fun launchSafPickerFor(req: StreamRequest) {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = req.mimeType.ifBlank { "application/octet-stream" }
+            putExtra(Intent.EXTRA_TITLE, req.fileName)
+        }
+        try {
+            saveFileStreamLauncher.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            Log.e(tag, "No activity can handle file save intent for stream download", e)
+            synchronized(streamQueueLock) { activeSafRequest = null }
+            Toast.makeText(this, getString(R.string.download_failed), Toast.LENGTH_SHORT).show()
+            pumpStreamQueue()
+        }
+    }
+
+    private fun performStreamDownload(req: StreamRequest, targetUri: Uri) {
+        var connection: HttpURLConnection? = null
+        try {
+            val resolvedUrl = req.url
+
+            connection = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 0
+                requestMethod = req.method
+                instanceFollowRedirects = false
+            }
+
+            val cookieFromCaller = req.headers.keys.any { it.equals("Cookie", ignoreCase = true) }
+            for ((key, value) in req.headers) {
+                connection.setRequestProperty(key, value)
+            }
+            if (!cookieFromCaller) {
+                val cookies = CookieManager.getInstance().getCookie(resolvedUrl)
+                if (!cookies.isNullOrBlank()) {
+                    connection.setRequestProperty("Cookie", cookies)
+                }
+            }
+            if (req.headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                runCatching { connection.setRequestProperty("User-Agent", cachedUserAgent) }
+            }
+            // Basic Auth fallback: web-side getRequestHeaders() has no access
+            // to the credentials the user typed into the native WebView auth
+            // dialog, so /api/... requests routed through this stream path
+            // would 401 whenever basicAuthMode is enabled. Reuse the same
+            // credentials the WebView already persisted for this host.
+            if (req.headers.keys.none { it.equals("Authorization", ignoreCase = true) }) {
+                val authHost = runCatching { URL(resolvedUrl).host }.getOrNull()
+                if (!authHost.isNullOrBlank()) {
+                    val creds = LukerHttpAuthStore.loadAnyForHost(applicationContext, authHost)
+                    if (creds != null) {
+                        val basicHeader = "Basic " + Base64.encodeToString(
+                            "${creds.username}:${creds.password}".toByteArray(Charsets.UTF_8),
+                            Base64.NO_WRAP,
+                        )
+                        connection.setRequestProperty("Authorization", basicHeader)
+                    }
+                }
+            }
+
+            if (req.method == "POST" && req.body != null) {
+                connection.doOutput = true
+                connection.setFixedLengthStreamingMode(req.body.size)
+                connection.outputStream.use { it.write(req.body) }
+            }
+
+            connection.connect()
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                val errorBody = runCatching {
+                    connection.errorStream?.use { it.readBytes().toString(Charsets.UTF_8) }
+                }.getOrNull().orEmpty().take(200)
+                Log.w(tag, "Stream download non-2xx (${code}) for ${req.fileName}: $errorBody")
+                showStreamDownloadFailure(req.fileName, "HTTP $code${if (errorBody.isNotBlank()) ": $errorBody" else ""}")
+                return
+            }
+
+            val totalLength = connection.contentLengthLong.let { if (it > 0) it else -1L }
+            postStreamProgressNotification(req.fileName, 0L, totalLength)
+
+            val outStream = contentResolver.openOutputStream(targetUri, "w")
+            if (outStream == null) {
+                Log.w(tag, "openOutputStream returned null for $targetUri")
+                showStreamDownloadFailure(req.fileName, "saf open null")
+                return
+            }
+            outStream.use { out ->
+                BufferedInputStream(connection.inputStream, 16384).use { input ->
+                    val buffer = ByteArray(16384)
+                    var bytesWritten = 0L
+                    var lastNotifyAtBytes = 0L
+                    var lastNotifyAtMs = System.currentTimeMillis()
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        bytesWritten += read
+                        val now = System.currentTimeMillis()
+                        if (bytesWritten - lastNotifyAtBytes >= 200 * 1024 || now - lastNotifyAtMs >= 250) {
+                            postStreamProgressNotification(req.fileName, bytesWritten, totalLength)
+                            lastNotifyAtBytes = bytesWritten
+                            lastNotifyAtMs = now
+                        }
+                    }
+                    out.flush()
+                    postStreamProgressNotification(req.fileName, bytesWritten, totalLength)
+                }
+            }
+            postStreamSuccessNotification(req.fileName, targetUri, req.mimeType)
+            runOnUiThread {
+                Toast.makeText(this, getString(R.string.download_saved, req.fileName), Toast.LENGTH_SHORT).show()
+            }
+        } catch (t: Throwable) {
+            Log.e(tag, "Stream download failed for ${req.fileName}", t)
+            val reason = "${t.javaClass.simpleName}: ${t.message ?: "no message"}"
+            showStreamDownloadFailure(req.fileName, reason)
+        } finally {
+            runCatching { connection?.disconnect() }
+            synchronized(streamQueueLock) { activeDownloadRequest = null }
+            runOnUiThread { pumpStreamQueue() }
+        }
+    }
+
+    private fun showStreamDownloadFailure(fileName: String, reason: String? = null) {
+        postStreamFailureNotification(fileName, reason)
+        runOnUiThread {
+            val text = if (reason.isNullOrBlank()) {
+                getString(R.string.download_failed)
+            } else {
+                getString(R.string.download_failed) + " (" + reason + ")"
+            }
+            Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun postStreamProgressNotification(fileName: String, bytesWritten: Long, totalLength: Long) {
+        if (!hasPostNotificationsPermission()) return
+        ensureMessageNotificationChannels()
+        val builder = NotificationCompat.Builder(this, messageProgressNotificationChannelId)
+            .setSmallIcon(R.drawable.ic_notification_runtime)
+            .setContentTitle(fileName)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .setContentIntent(buildOpenAppPendingIntent())
+        if (totalLength > 0L) {
+            val pct = ((bytesWritten.toDouble() / totalLength.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+            builder.setContentText(getString(R.string.download_progress_with_total, formatBytes(bytesWritten), formatBytes(totalLength)))
+            builder.setProgress(100, pct, false)
+        } else {
+            builder.setContentText(getString(R.string.download_progress_bytes_only, formatBytes(bytesWritten)))
+            builder.setProgress(0, 0, true)
+        }
+        runCatching {
+            NotificationManagerCompat.from(this).notify(streamDownloadNotificationId, builder.build())
+        }.onFailure { Log.w(tag, "Failed to post stream progress notification", it) }
+    }
+
+    private fun postStreamSuccessNotification(fileName: String, targetUri: Uri, mimeType: String) {
+        if (!hasPostNotificationsPermission()) return
+        ensureMessageNotificationChannels()
+        val openIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(targetUri, mimeType.ifBlank { "application/octet-stream" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            streamDownloadNotificationId,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val builder = NotificationCompat.Builder(this, messageProgressNotificationChannelId)
+            .setSmallIcon(R.drawable.ic_notification_runtime)
+            .setContentTitle(fileName)
+            .setContentText(getString(R.string.download_saved, fileName))
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(false)
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+        runCatching {
+            val nm = NotificationManagerCompat.from(this)
+            nm.cancel(streamDownloadNotificationId)
+            nm.notify(streamDownloadTerminalNotificationId, builder.build())
+        }.onFailure { Log.w(tag, "Failed to post stream success notification", it) }
+    }
+
+    private fun postStreamFailureNotification(fileName: String, reason: String? = null) {
+        if (!hasPostNotificationsPermission()) return
+        ensureMessageNotificationChannels()
+        val text = if (reason.isNullOrBlank()) {
+            getString(R.string.download_failed)
+        } else {
+            getString(R.string.download_failed) + " (" + reason + ")"
+        }
+        val builder = NotificationCompat.Builder(this, messageProgressNotificationChannelId)
+            .setSmallIcon(R.drawable.ic_notification_runtime)
+            .setContentTitle(fileName)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(false)
+            .setAutoCancel(true)
+            .setContentIntent(buildOpenAppPendingIntent())
+        runCatching {
+            val nm = NotificationManagerCompat.from(this)
+            nm.cancel(streamDownloadNotificationId)
+            nm.notify(streamDownloadTerminalNotificationId, builder.build())
+        }.onFailure { Log.w(tag, "Failed to post stream failure notification", it) }
+    }
+
+    private fun buildOpenAppPendingIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            this,
+            0,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    private fun hasPostNotificationsPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun enqueueStreamRequest(req: StreamRequest) {
+        val resolvedUrl = resolveDownloadUrl(req.url)
+        val resolvedUri = resolvedUrl?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        if (resolvedUrl == null || resolvedUri == null || !isWebViewSameOrigin(resolvedUri)) {
+            Log.w(tag, "Rejecting stream download to non-same-origin URL: ${req.url}")
+            showStreamDownloadFailure(req.fileName, "origin reject: ${req.url}")
+            return
+        }
+        val resolved = req.copy(url = resolvedUrl)
+        synchronized(streamQueueLock) {
+            streamRequestQueue.add(resolved)
+        }
+        pumpStreamQueue()
+    }
+
+    private fun isWebViewSameOrigin(targetUri: Uri): Boolean {
+        val targetScheme = targetUri.scheme?.lowercase() ?: return false
+        if (targetScheme != "http" && targetScheme != "https") return false
+        val targetHost = targetUri.host ?: return false
+        val targetPort = effectivePort(targetScheme, targetUri.port)
+
+        val webUrl = if (this::webView.isInitialized) webView.url else null
+        if (!webUrl.isNullOrBlank()) {
+            val webUri = runCatching { Uri.parse(webUrl) }.getOrNull()
+            val webScheme = webUri?.scheme?.lowercase()
+            val webHost = webUri?.host
+            if (webUri != null && webScheme != null && webHost != null &&
+                (webScheme == "http" || webScheme == "https")
+            ) {
+                val webPort = effectivePort(webScheme, webUri.port)
+                return webScheme == targetScheme &&
+                    webHost.equals(targetHost, ignoreCase = true) &&
+                    webPort == targetPort
+            }
+        }
+
+        return LukerRuntimeManager.isSameOriginUrl(targetUri)
+    }
+
+    private fun effectivePort(scheme: String, port: Int): Int {
+        if (port != -1) return port
+        return if (scheme == "https") 443 else 80
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024) return "${bytes} B"
+        val units = arrayOf("KB", "MB", "GB", "TB")
+        var value = bytes.toDouble() / 1024.0
+        var unitIndex = 0
+        while (value >= 1024.0 && unitIndex < units.size - 1) {
+            value /= 1024.0
+            unitIndex++
+        }
+        return String.format(Locale.ROOT, "%.1f %s", value, units[unitIndex])
     }
 
     private fun registerApkDownloadReceiver() {
@@ -1512,6 +2177,27 @@ class MainActivity : AppCompatActivity() {
 
         loadingText.setText(R.string.loading_runtime)
 
+        val watchdogResult = LukerBootWatchdog.detectAndArm(
+            applicationContext,
+            LukerRuntimeManager.dataRootFor(applicationContext),
+        )
+        if (watchdogResult.tripped) {
+            Log.w(
+                tag,
+                "Boot watchdog tripped (streak=${watchdogResult.failedStreak}, sentinel=${watchdogResult.sentinelPath}). " +
+                    "Safe mode will be applied on this launch.",
+            )
+            runOnUiThread {
+                if (isBootstrapCurrent(bootstrapToken) && !isFinishing && !isDestroyed) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.safe_mode_tripped_toast),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+
         Thread {
             try {
                 if (!isBootstrapCurrent(bootstrapToken)) {
@@ -1539,7 +2225,7 @@ class MainActivity : AppCompatActivity() {
                         loadingText.setText(R.string.loading_webview)
                     }
                 }
-                waitUntilServerReady(240, 1000, bootstrapToken)
+                waitUntilServerReady(SERVER_READY_TOTAL_BUDGET_MS, SERVER_READY_POLL_DELAY_MS, bootstrapToken)
             } catch (t: Throwable) {
                 if (!isBootstrapCurrent(bootstrapToken)) {
                     return@Thread
@@ -1555,10 +2241,11 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun waitUntilServerReady(maxAttempts: Int, delayMs: Long, bootstrapToken: Int) {
-        var remaining = maxAttempts
+    private fun waitUntilServerReady(totalBudgetMs: Long, delayMs: Long, bootstrapToken: Int) {
+        val deadline = System.currentTimeMillis() + totalBudgetMs
         while (isBootstrapCurrent(bootstrapToken)) {
             if (LukerRuntimeManager.isServerReady()) {
+                LukerBootWatchdog.markBootSucceeded(applicationContext)
                 runOnUiThread {
                     if (isBootstrapCurrent(bootstrapToken)) {
                         webView.loadUrl(LukerRuntimeManager.SERVER_URL)
@@ -1574,14 +2261,13 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            if (remaining <= 0) {
+            if (System.currentTimeMillis() >= deadline) {
                 val diagnostics = LukerRuntimeManager.collectDiagnostics(applicationContext)
                 Log.e(tag, "Server readiness timed out.\n$diagnostics")
                 reportRuntimeFailure(getString(R.string.loading_failed_timeout), diagnostics)
                 return
             }
 
-            remaining -= 1
             Thread.sleep(delayMs)
         }
     }
@@ -1601,11 +2287,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleLaunchIntent(intent: Intent?) {
-        if (intent?.action != ACTION_OPEN_ENDPOINT_SETTINGS) {
-            return
+        when (intent?.action) {
+            ACTION_OPEN_ENDPOINT_SETTINGS -> {
+                intent.action = null
+                window.decorView.post { showEndpointDialog() }
+            }
+            ACTION_RELOAD_WEBVIEW -> {
+                intent.action = null
+                if (this::webView.isInitialized) {
+                    webView.reload()
+                }
+            }
         }
-        intent.action = null
-        window.decorView.post { showEndpointDialog() }
     }
 
     private fun showEndpointDialog() {
@@ -1756,12 +2449,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showRuntimeFailureDialog(report: String, reportFile: File?) {
+        val fullReportFile = writeFullReportFile(report) ?: reportFile
         showReportDialog(
             titleRes = R.string.runtime_error_dialog_title,
             introRes = R.string.runtime_error_dialog_intro,
             shareSubjectRes = R.string.runtime_error_share_subject,
-            report = report,
-            reportFile = reportFile,
+            summary = buildCrashSummary(report),
+            fullReportFile = fullReportFile,
+        )
+    }
+
+    private fun showWebViewCrashDialog(report: String, reportFile: File?) {
+        val fullReportFile = writeFullReportFile(report) ?: reportFile
+        showReportDialog(
+            titleRes = R.string.webview_crash_dialog_title,
+            introRes = R.string.webview_crash_dialog_intro,
+            shareSubjectRes = R.string.webview_crash_share_subject,
+            summary = buildCrashSummary(report),
+            fullReportFile = fullReportFile,
+            onDismiss = {
+                if (!isFinishing && !isDestroyed) {
+                    recreate()
+                }
+            },
         )
     }
 
@@ -1769,51 +2479,71 @@ class MainActivity : AppCompatActivity() {
         titleRes: Int,
         introRes: Int,
         shareSubjectRes: Int,
-        report: String,
-        reportFile: File?,
+        summary: String,
+        fullReportFile: File?,
+        onDismiss: (() -> Unit)? = null,
     ) {
-        val reportView = TextView(this).apply {
-            text = report
-            setTextIsSelectable(true)
-            typeface = android.graphics.Typeface.MONOSPACE
-            setPadding(32, 24, 32, 24)
-        }
-        val scrollView = ScrollView(this).apply {
-            addView(reportView)
-        }
-
-        val intro = buildString {
+        val message = buildString {
             append(getString(introRes))
-            if (reportFile != null) {
-                append('\n').append(getString(R.string.runtime_error_report_saved, reportFile.absolutePath))
+            append("\n\n")
+            append(summary)
+            if (fullReportFile != null) {
+                append('\n').append(getString(R.string.runtime_error_report_saved, fullReportFile.absolutePath))
+            }
+            if (!LukerAndroidDebugConfig.isEnabled(applicationContext)) {
+                append(getString(R.string.crash_dialog_debug_hint))
             }
         }
 
         AlertDialog.Builder(this)
             .setTitle(titleRes)
-            .setMessage(intro)
-            .setView(scrollView)
-            .setPositiveButton(android.R.string.ok, null)
-            .setNeutralButton(R.string.runtime_error_copy) { _, _ ->
-                val clipboard = getSystemService(ClipboardManager::class.java)
-                clipboard?.setPrimaryClip(ClipData.newPlainText("luker-runtime-error", report))
-                Toast.makeText(this, getString(R.string.runtime_error_copy_done), Toast.LENGTH_SHORT).show()
+            .setMessage(message)
+            .setPositiveButton(R.string.diagnostics_export_bundle) { _, _ ->
+                exportAndShareDiagnosticsBundle(shareSubjectRes)
             }
-            .setNegativeButton(R.string.runtime_error_share) { _, _ ->
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, getString(shareSubjectRes))
-                    putExtra(Intent.EXTRA_TEXT, report)
-                }
-                runCatching {
-                    startActivity(Intent.createChooser(shareIntent, getString(R.string.runtime_error_share)))
-                }
-            }
+            .setNegativeButton(R.string.crash_dialog_close, null)
+            .setOnDismissListener { onDismiss?.invoke() }
             .setCancelable(false)
             .show()
     }
 
+    private fun exportAndShareDiagnosticsBundle(shareSubjectRes: Int) {
+        runCatching {
+            val export = LukerDiagnosticsExporter.exportTo(applicationContext)
+            val intent = Intent(export.intent).apply {
+                putExtra(Intent.EXTRA_SUBJECT, getString(shareSubjectRes))
+            }
+            startActivity(Intent.createChooser(intent, getString(R.string.diagnostics_export_bundle)))
+            Toast.makeText(
+                this,
+                getString(R.string.diagnostics_export_saved, export.zip.absolutePath),
+                Toast.LENGTH_LONG,
+            ).show()
+        }.onFailure { t ->
+            Log.w(tag, "Failed to export diagnostics bundle", t)
+            Toast.makeText(
+                this,
+                getString(R.string.diagnostics_export_failed, t.message ?: t.javaClass.simpleName),
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
+    private fun writeFullReportFile(enriched: String): File? {
+        val target = File(filesDir, FULL_REPORT_FILE_NAME)
+        val direct = runCatching { target.writeText(enriched, Charsets.UTF_8); target }.getOrNull()
+        if (direct != null) return direct
+        return runCatching {
+            target.writeText("full report write failed: <see logcat>", Charsets.UTF_8)
+            target
+        }.getOrNull()
+    }
+
     override fun onDestroy() {
+        if (this::webView.isInitialized) {
+            webView.removeCallbacks(forceWebViewVisibleRunnable)
+        }
+        backgroundKeepAliveEnabled = false
         endpointDialog?.dismiss()
         endpointDialog = null
         httpAuthDialog?.cancel()
@@ -1836,5 +2566,19 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val ACTION_OPEN_ENDPOINT_SETTINGS = "com.luker.app.action.OPEN_ENDPOINT_SETTINGS"
+        const val ACTION_RELOAD_WEBVIEW = "com.luker.app.action.RELOAD_WEBVIEW"
+        const val FULL_REPORT_FILE_NAME = "luker-last-crash-full-report.txt"
+        private const val SERVER_READY_TOTAL_BUDGET_MS: Long = 240_000L
+        private const val SERVER_READY_POLL_DELAY_MS: Long = 100L
     }
+
+    private data class StreamRequest(
+        val id: String,
+        val url: String,
+        val method: String,
+        val headers: Map<String, String>,
+        val body: ByteArray?,
+        val fileName: String,
+        val mimeType: String,
+    )
 }

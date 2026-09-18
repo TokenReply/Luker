@@ -1,3 +1,5 @@
+import { renderPresetHelpButton } from '../preset-help.js';
+
 export function createCharacterEditorUi(deps) {
     const {
         MODULE_NAME,
@@ -124,7 +126,7 @@ export function createCharacterEditorUi(deps) {
 .popup .cea_sync_chat_tools { margin-top:8px; border:1px solid color-mix(in oklab, var(--SmartThemeBodyColor) 14%, transparent); border-radius:10px; padding:6px 10px; }
 .popup .cea_sync_chat_tools > summary { cursor:pointer; font-weight:600; opacity:0.85; list-style:none; padding:2px 0; }
 .popup .cea_sync_chat_tools > summary::-webkit-details-marker { display:none; }
-.popup .cea_sync_chat_tools > summary::before { content:'\f078'; font-family:'Font Awesome 6 Free'; font-weight:900; font-size:0.78em; display:inline-block; margin-right:6px; opacity:0.6; transition:transform 120ms; }
+.popup .cea_sync_chat_tools > summary::before { content:'\\f078'; font-family:'Font Awesome 6 Free'; font-weight:900; font-size:0.78em; display:inline-block; margin-right:6px; opacity:0.6; transition:transform 120ms; }
 .popup .cea_sync_chat_tools[open] > summary::before { transform:rotate(-180deg); }
 .popup .cea_sync_chat_tools_body { display:flex; flex-direction:column; gap:6px; margin-top:6px; }
 .popup .cea_sync_chat_toolcall { border:1px solid color-mix(in oklab, var(--SmartThemeBodyColor) 12%, transparent); border-radius:8px; padding:6px 8px; background:color-mix(in oklab, var(--SmartThemeBodyColor) 5%, transparent); }
@@ -257,11 +259,7 @@ export function createCharacterEditorUi(deps) {
                 <div class="menu_button" id="cea_open_cardapp_studio"><i class="fa-solid fa-code"></i> ${escapeHtml(i18n('CardApp Studio'))}</div>
             </div>
             <label class="checkbox_label"><input id="cea_replace_sync" type="checkbox"/> ${escapeHtml(i18n('Enable lorebook sync popup after Replace/Update'))}</label>
-            <label class="checkbox_label">
-                <input id="cea_use_streaming_transport" type="checkbox" />
-                ${escapeHtml(i18n('Use streaming transport (avoid timeout on slow APIs)'))}
-            </label>
-            <label for="cea_sync_llm_preset">${escapeHtml(i18n('Iteration AI prompt preset (params + prompt)'))}</label>
+            <label for="cea_sync_llm_preset">${escapeHtml(i18n('Iteration AI prompt preset (params + prompt)'))}${renderPresetHelpButton({ kind: 'iteration', targetSelectId: 'cea_sync_llm_preset' })}</label>
             <select id="cea_sync_llm_preset" class="text_pole"></select>
             <label for="cea_sync_api_preset">${escapeHtml(i18n('Iteration AI API preset (Connection profile)'))}</label>
             <select id="cea_sync_api_preset" class="text_pole"></select>
@@ -309,7 +307,6 @@ export function createCharacterEditorUi(deps) {
         }
         const settings = getSettings();
         root.find('#cea_replace_sync').prop('checked', Boolean(settings.replaceLorebookSyncEnabled));
-        root.find('#cea_use_streaming_transport').prop('checked', Boolean(settings.useStreamingTransport));
         root.find('#cea_tool_retries').val(String(settings.toolCallRetryMax ?? defaultSettings.toolCallRetryMax));
         root.find('#cea_editor_system_prompt').val(String(settings.editorIterationSystemPrompt || ''));
         root.find('#cea_cardapp_studio_system_prompt').val(String(settings.cardAppStudioSystemPrompt || ''));
@@ -365,12 +362,6 @@ export function createCharacterEditorUi(deps) {
         root.on('change.cea', '#cea_replace_sync', function () {
             const settings = getSettings();
             settings.replaceLorebookSyncEnabled = Boolean(jQuery(this).prop('checked'));
-            saveSettingsDebounced();
-        });
-
-        root.on('change.cea', '#cea_use_streaming_transport', function () {
-            const settings = getSettings();
-            settings.useStreamingTransport = Boolean(jQuery(this).prop('checked'));
             saveSettingsDebounced();
         });
 

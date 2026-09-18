@@ -17,31 +17,54 @@ const PREFER_REAL_IP_HEADER = !!getConfigValue('rateLimiting.preferRealIpHeader'
 const BASIC_AUTH_ATTEMPTS = getConfigValue('rateLimiting.basicAuthMaxAttempts', 5, 'number');
 const LAN_MIGRATION_TRANSFER_PATH_PATTERN = new RegExp(`^${LAN_MIGRATION_PATH_PREFIX}[a-f0-9]{64}$`, 'i');
 
+/**
+ * LAN-sync session endpoints carry their own bearer token (issued by
+ * `src/sync/session.js`) and must therefore bypass HTTP basic auth. The
+ * sibling `/api/sync/v1/health` route is intentionally excluded from this
+ * pattern — it is a reachability probe and stays gated by basic auth.
+ *
+ * `/api/sync/v1/session/offer` is also excluded: it is the route that
+ * ISSUES tokens, so it cannot itself be token-gated. The initiator hits
+ * it from their own browser with the standard per-user credentials.
+ */
+const SYNC_SESSION_PATH_PATTERN = /^\/api\/sync\/v1\/session\//i;
+const SYNC_OFFER_PATH_PATTERN = /^\/api\/sync\/v1\/session\/offer\/?$/i;
+
 const basicAuthLimiter = new RateLimiterMemory({
     points: BASIC_AUTH_ATTEMPTS > 0 ? BASIC_AUTH_ATTEMPTS : Number.MAX_SAFE_INTEGER,
     duration: 60,
 });
 
 /**
- * Marker for requests dispatched in-process by the WS proxy. Such requests
- * already crossed the WS authentication boundary and must not be re-challenged
- * by Basic Auth, which is an HTTP-layer gate the WS upgrade itself cannot
- * always carry (browsers / tunnels frequently strip Authorization on upgrade).
- *
- * Set on the mock IncomingMessage in `src/ws-proxy.js`. Symbol-keyed so it
- * cannot be smuggled in via headers or query params.
+ * Determine whether a request should skip the Basic Auth challenge because
+ * an alternative auth boundary applies (LAN-sync bearer tokens, LAN
+ * migration one-shot links, etc.).
  */
-export const WS_PROXY_AUTH_BYPASS = Symbol('WS_PROXY_AUTH_BYPASS');
-
 export function isBasicAuthExemptRequest(request) {
-    const method = String(request?.method || '').toUpperCase();
-    if (method !== 'GET') {
-        return false;
-    }
-
     const requestPath = typeof request?.path === 'string'
         ? request.path
         : String(request?.originalUrl || '').split('?')[0];
+    const method = String(request?.method || '').toUpperCase();
+
+    // LAN-sync session endpoints carry their own bearer token, so they
+    // bypass basic auth on both GET (manifest, object fetch) and POST
+    // (object upload, ref update, close). Other HTTP methods on sync
+    // paths still fall through to the basic-auth gate below.
+    //
+    // `/session/offer` is the one exception: it ISSUES tokens, so it
+    // cannot itself be token-gated and must go through basic auth so the
+    // standard user middleware can populate `request.user`.
+    if (SYNC_SESSION_PATH_PATTERN.test(requestPath)) {
+        if (SYNC_OFFER_PATH_PATTERN.test(requestPath)) {
+            return false;
+        }
+        return method === 'GET' || method === 'POST';
+    }
+
+    // LAN-migration transfer URLs are GET-only (one-shot ZIP download).
+    if (method !== 'GET') {
+        return false;
+    }
     return LAN_MIGRATION_TRANSFER_PATH_PATTERN.test(requestPath);
 }
 
@@ -116,13 +139,6 @@ export async function tryBasicAuth(request) {
 }
 
 const basicAuthMiddleware = async function (request, response, callback) {
-    // WS proxy dispatches in-process requests through app.handle(); the WS
-    // connection itself is the auth boundary (validated at the upgrade), so
-    // re-running Basic Auth here would just duplicate work.
-    if (request[WS_PROXY_AUTH_BYPASS] === true) {
-        return callback();
-    }
-
     // LAN migration tokens are one-time, high-entropy secrets with a short TTL, so this
     // public transfer route can safely rely on the token instead of a second auth challenge.
     if (isBasicAuthExemptRequest(request)) {

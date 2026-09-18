@@ -13,6 +13,7 @@ import { Popup } from './popup.js';
 import { t } from './i18n.js';
 import { showUndoToast } from './undo-toast.js';
 import { estimateTotalTokensFromCache } from './util/prompt-token-estimate.js';
+import { INJECTION_POSITION, getPromptInjectionPosition } from './prompt-injections.js';
 
 function debouncePromise(func, delay) {
     let timeoutId;
@@ -97,13 +98,7 @@ const PROMPT_SEARCH_SCOPE_ALIASES = Object.freeze({
     source: PROMPT_SEARCH_SCOPES.SOURCE,
 });
 
-/**
- * @enum {number}
- */
-export const INJECTION_POSITION = {
-    RELATIVE: 0,
-    ABSOLUTE: 1,
-};
+export { INJECTION_POSITION };
 
 /**
  * Register migrations for the prompt manager when settings are loaded or an Open AI preset is loaded.
@@ -252,7 +247,7 @@ class Prompt {
      * @param {boolean} [param0.extension] - Prompt is added by an extension.
      * @param {boolean} [param0.plugin_extra] - Exclude this prompt from plugin preset assembly.
      */
-    constructor({ identifier, role, content, name, system_prompt, position, injection_depth, injection_position, forbid_overrides, extension, injection_order, injection_trigger, plugin_extra } = {}) {
+    constructor({ identifier, role, content, name, system_prompt, position, injection_depth, injection_position, forbid_overrides, extension, injection_order, injection_trigger, plugin_extra, attach_role, attach_index, attach_side } = {}) {
         this.identifier = identifier;
         this.role = role;
         this.content = content;
@@ -266,6 +261,9 @@ class Prompt {
         this.injection_order = injection_order ?? DEFAULT_ORDER;
         this.injection_trigger = injection_trigger ?? [];
         this.plugin_extra = Boolean(plugin_extra);
+        this.attach_role = attach_role ?? 'user';
+        this.attach_index = attach_index ?? 1;
+        this.attach_side = attach_side ?? 'end';
     }
 }
 
@@ -519,8 +517,24 @@ class PromptManager {
         this.renderDebounced = debounce(this.render.bind(this), debounce_timeout.relaxed);
         this.renderRequestId = 0;
         this.deferredTryGenerateRequestId = 0;
+        /**
+         * Schedules the dry-run Generate that powers token-count display.
+         *
+         * Mobile-open-chat traces show this debounced timer firing 4× during a
+         * single chat-open burst (events fan out from CHAT_LOADED,
+         * OAI_PRESET_CHANGED_AFTER, WORLDINFO_SETTINGS_UPDATED, etc.) and each
+         * dry run dumps tens of thousands of microtasks onto the main thread,
+         * blocking it for >10s on big presets. Yielding the actual fire to a
+         * requestIdleCallback slot lets the chat-open work drain first; the
+         * 2s timeout caps additional latency. Mirrors updateTokenDisplayDebounced.
+         */
         this.scheduleDeferredTryGenerate = debounce((requestId) => {
-            void this.runDeferredTryGenerate(requestId);
+            const run = () => { void this.runDeferredTryGenerate(requestId); };
+            if (typeof globalThis.requestIdleCallback === 'function') {
+                globalThis.requestIdleCallback(run, { timeout: 2000 });
+            } else {
+                run();
+            }
         }, debounce_timeout.standard);
 
         /**
@@ -732,11 +746,17 @@ class PromptManager {
             const injectionTriggerField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_injection_trigger'));
             const depthBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_depth_block'));
             const orderBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_order_block'));
+            const attachBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_attach_block'));
+            const attachRoleField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_role'));
+            const attachIndexField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_index'));
+            const attachSideField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_side'));
             const forbidOverridesField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_forbid_overrides'));
             const forbidOverridesBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_forbid_overrides_block'));
             const pluginExtraField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_plugin_extra'));
             const entrySourceBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_source_block'));
             const entrySource = /** @type {HTMLSpanElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_source'));
+
+            const injectionPosition = getPromptInjectionPosition(prompt);
 
             nameField.value = prompt.name;
             if (!CSS.supports('field-sizing', 'content')) {
@@ -744,14 +764,18 @@ class PromptManager {
             }
             roleField.value = 'system';
             promptField.value = prompt.content ?? '';
-            injectionPositionField.value = (prompt.injection_position ?? 0).toString();
+            injectionPositionField.value = injectionPosition.toString();
             injectionDepthField.value = (prompt.injection_depth ?? DEFAULT_DEPTH).toString();
             injectionOrderField.value = (prompt.injection_order ?? DEFAULT_ORDER).toString();
             Array.from(injectionTriggerField.options).forEach(option => {
                 option.selected = false;
             });
             injectionTriggerField.dispatchEvent(new Event('change', { bubbles: true }));
-            setInjectionDepthOrderDisplay(depthBlock, orderBlock, prompt.injection_position === INJECTION_POSITION.ABSOLUTE);
+            setInjectionDepthOrderDisplay(depthBlock, orderBlock, injectionPosition === INJECTION_POSITION.ABSOLUTE);
+            attachBlock.style.display = injectionPosition === INJECTION_POSITION.ATTACH_EXISTING ? 'flex' : 'none';
+            attachRoleField.value = prompt.attach_role ?? 'user';
+            attachIndexField.value = (prompt.attach_index ?? 1).toString();
+            attachSideField.value = prompt.attach_side ?? 'end';
             forbidOverridesField.checked = prompt.forbid_overrides ?? false;
             forbidOverridesBlock.style.visibility = this.overridablePrompts.includes(prompt.identifier) ? 'visible' : 'hidden';
             pluginExtraField.checked = Boolean(prompt.plugin_extra);
@@ -1451,7 +1475,10 @@ class PromptManager {
         this.error = null;
         const requestId = ++this.renderRequestId;
 
-        waitUntilCondition(() => !is_send_press && !is_group_generating, 1024 * 1024, 100).then(async () => {
+        waitUntilCondition(() => !is_send_press && !is_group_generating, 1024 * 1024, 100).catch(() => {
+            console.log('Timeout while waiting for send press to be false');
+            throw new Error('prompt-manager-render-skip');
+        }).then(async () => {
             if (requestId !== this.renderRequestId) {
                 return;
             }
@@ -1476,8 +1503,10 @@ class PromptManager {
             if (true === afterTryGenerate) {
                 this.scheduleDeferredTryGenerate(requestId);
             }
-        }).catch(() => {
-            console.log('Timeout while waiting for send press to be false');
+        }).catch((err) => {
+            if (err?.message === 'prompt-manager-render-skip') return;
+            console.error('PromptManager render failed:', err);
+            try { toastr.error(t`Prompt manager render failed: ${String(err?.message || err)}`); } catch { /* toastr unavailable */ }
         });
     }
 
@@ -1675,11 +1704,13 @@ class PromptManager {
             : '';
 
         const encodedName = escapeHtml(prompt.name);
-        const isMarkerPrompt = prompt.marker && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE;
-        const isSystemPrompt = !prompt.marker && prompt.system_prompt && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE && !prompt.forbid_overrides;
-        const isImportantPrompt = !prompt.marker && prompt.system_prompt && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE && prompt.forbid_overrides;
-        const isUserPrompt = !prompt.marker && !prompt.system_prompt && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE;
-        const isInjectionPrompt = prompt.injection_position === INJECTION_POSITION.ABSOLUTE;
+        const injectionPosition = getPromptInjectionPosition(prompt);
+        const isMarkerPrompt = prompt.marker && injectionPosition === INJECTION_POSITION.RELATIVE;
+        const isSystemPrompt = !prompt.marker && prompt.system_prompt && injectionPosition === INJECTION_POSITION.RELATIVE && !prompt.forbid_overrides;
+        const isImportantPrompt = !prompt.marker && prompt.system_prompt && injectionPosition === INJECTION_POSITION.RELATIVE && prompt.forbid_overrides;
+        const isUserPrompt = !prompt.marker && !prompt.system_prompt && injectionPosition === INJECTION_POSITION.RELATIVE;
+        const isInjectionPrompt = injectionPosition === INJECTION_POSITION.ABSOLUTE;
+        const isAttachedPrompt = injectionPosition === INJECTION_POSITION.ATTACH_EXISTING;
         const isOverriddenPrompt = Array.isArray(this.overriddenPrompts) && this.overriddenPrompts.includes(prompt.identifier);
         const importantClass = isImportantPrompt ? `${prefix}prompt_manager_important` : '';
         const iconLookup = prompt.role === 'system' && (prompt.marker || prompt.system_prompt) ? '' : prompt.role;
@@ -1701,14 +1732,18 @@ class PromptManager {
                         ? `<span class="fa-fw fa-solid fa-asterisk ${markerHandleClass}" title="Preset Prompt"></span>`
                         : isInjectionPrompt
                             ? `<span class="fa-fw fa-solid fa-syringe ${markerHandleClass}" title="In-Chat Injection"></span>`
-                            : '<span class="fa-fw fa-solid prompt-manager-name-leading-placeholder" aria-hidden="true"></span>';
+                            : isAttachedPrompt
+                                ? `<span class="fa-fw fa-solid fa-paperclip ${markerHandleClass}" title="Attached to Existing Message"></span>`
+                                : '<span class="fa-fw fa-solid prompt-manager-name-leading-placeholder" aria-hidden="true"></span>';
         const nameTextHtml = this.isPromptInspectionAllowed(prompt)
             ? `<a title="${encodedName}" class="prompt-manager-inspect-action prompt-manager-name-text">${encodedName}</a>`
             : `<span title="${encodedName}" class="prompt-manager-name-text">${encodedName}</span>`;
+        const attachSideText = prompt.attach_side === 'start' ? t`Prepend` : t`Append`;
         const nameMetaHtml = [
             pluginExtraBadgeHtml,
             roleIcon ? `<span data-role="${escapeHtml(prompt.role)}" class="fa-xs fa-solid ${roleIcon}" title="${roleTitle}"></span>` : '',
             isInjectionPrompt ? `<small class="prompt-manager-injection-depth">@ ${escapeHtml(prompt.injection_depth.toString())}</small>` : '',
+            isAttachedPrompt ? `<small class="prompt-manager-injection-depth">${escapeHtml(attachSideText)} → ${escapeHtml(String(prompt.attach_role ?? 'user'))} #${escapeHtml(String(prompt.attach_index ?? 1))}</small>` : '',
             isOverriddenPrompt ? '<small class="fa-solid fa-address-card prompt-manager-overridden" title="Pulled from a character card"></small>' : '',
         ].filter(Boolean).join('');
 
@@ -1896,6 +1931,9 @@ class PromptManager {
         const injectionTriggerField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_injection_trigger'));
         const forbidOverridesField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_forbid_overrides'));
         const pluginExtraField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_plugin_extra'));
+        const attachRoleField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_role'));
+        const attachIndexField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_index'));
+        const attachSideField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_side'));
 
         prompt.name = nameField.value.replace(/\s*\r?\n+\s*/g, ' ').trim();
         prompt.role = roleField.value;
@@ -1906,6 +1944,9 @@ class PromptManager {
         prompt.injection_trigger = Array.from(injectionTriggerField.selectedOptions).map(option => option.value);
         prompt.forbid_overrides = forbidOverridesField.checked;
         prompt.plugin_extra = pluginExtraField.checked;
+        prompt.attach_role = attachRoleField.value;
+        prompt.attach_index = Number(attachIndexField.value) || 1;
+        prompt.attach_side = attachSideField.value;
     }
 
     /**
@@ -2039,6 +2080,7 @@ class PromptManager {
                 return;
             }
             prompt.identifier = prompt.identifier ?? this.getUuidv4();
+            if (typeof prompt.name !== 'string') prompt.name = prompt.identifier;
             prompt.plugin_extra = Boolean(prompt.plugin_extra);
         });
 
@@ -2550,16 +2592,23 @@ class PromptManager {
     cleanupEmptyGroups() {
         const groups = this.getPromptGroups();
         for (let i = groups.length - 1; i >= 0; i--) {
+            const group = groups[i];
             // Don't remove groups that have child groups
-            const hasChildren = groups.some(g => (g.parentId ?? null) === groups[i].id);
-            if (!groups[i].identifiers.length && !hasChildren) groups.splice(i, 1);
+            const hasChildren = groups.some(g => (g.parentId ?? null) === group.id);
+            if (group.identifiers.length || hasChildren) continue;
+            // Preserve sub-groups (containers created to hold prompts via drag-and-drop)
+            if (group.parentId) continue;
+            groups.splice(i, 1);
         }
     }
 
     /**
      * Validate and repair group data after prompt order changes.
-     * Removes identifiers that no longer exist in prompt_order,
-     * and splits groups whose members are no longer contiguous.
+     * Removes identifiers that no longer exist in prompt_order and
+     * clears parentId references pointing at deleted groups. Group
+     * membership itself (identifiers per group, contiguity) is rebuilt
+     * by the drag-and-drop update handler from the visual DOM order,
+     * so no re-derivation is done here.
      */
     validateGroups() {
         const promptOrder = this.getPromptOrderForCharacter(this.activeCharacter);
@@ -3232,12 +3281,18 @@ class PromptManager {
         const injectionTriggerField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_injection_trigger'));
         const injectionDepthBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_depth_block'));
         const injectionOrderBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_order_block'));
+        const attachBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_attach_block'));
+        const attachRoleField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_role'));
+        const attachIndexField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_index'));
+        const attachSideField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_side'));
         const forbidOverridesField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_forbid_overrides'));
         const forbidOverridesBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_forbid_overrides_block'));
         const pluginExtraField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_plugin_extra'));
         const entrySourceBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_source_block'));
         const entrySource = /** @type {HTMLSpanElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_source'));
         const isPulledPrompt = Object.keys(this.promptSources).includes(prompt.identifier);
+
+        const injectionPosition = getPromptInjectionPosition(prompt);
 
         nameField.value = prompt.name ?? '';
         if (!CSS.supports('field-sizing', 'content')) {
@@ -3246,14 +3301,18 @@ class PromptManager {
         roleField.value = prompt.role || 'system';
         promptField.value = prompt.content ?? '';
         promptField.disabled = prompt.marker ?? false;
-        injectionPositionField.value = (prompt.injection_position ?? INJECTION_POSITION.RELATIVE).toString();
+        injectionPositionField.value = injectionPosition.toString();
         injectionDepthField.value = (prompt.injection_depth ?? DEFAULT_DEPTH).toString();
         injectionOrderField.value = (prompt.injection_order ?? DEFAULT_ORDER).toString();
         Array.from(injectionTriggerField.options).forEach(option => {
             option.selected = Array.isArray(prompt.injection_trigger) && prompt.injection_trigger.includes(option.value);
         });
         injectionTriggerField.dispatchEvent(new Event('change', { bubbles: true }));
-        setInjectionDepthOrderDisplay(injectionDepthBlock, injectionOrderBlock, prompt.injection_position === INJECTION_POSITION.ABSOLUTE);
+        setInjectionDepthOrderDisplay(injectionDepthBlock, injectionOrderBlock, injectionPosition === INJECTION_POSITION.ABSOLUTE);
+        attachBlock.style.display = injectionPosition === INJECTION_POSITION.ATTACH_EXISTING ? 'flex' : 'none';
+        attachRoleField.value = prompt.attach_role ?? 'user';
+        attachIndexField.value = (prompt.attach_index ?? 1).toString();
+        attachSideField.value = prompt.attach_side ?? 'end';
         injectionPositionField.removeAttribute('disabled');
         forbidOverridesField.checked = prompt.forbid_overrides ?? false;
         forbidOverridesBlock.style.visibility = this.overridablePrompts.includes(prompt.identifier) ? 'visible' : 'hidden';
@@ -3283,11 +3342,17 @@ class PromptManager {
     handleInjectionPositionChange(event) {
         const injectionDepthBlock = document.getElementById(this.configuration.prefix + 'prompt_manager_depth_block');
         const injectionOrderBlock = document.getElementById(this.configuration.prefix + 'prompt_manager_order_block');
+        const attachBlock = document.getElementById(this.configuration.prefix + 'prompt_manager_attach_block');
         const injectionPosition = Number(event.target.value);
         if (injectionPosition === INJECTION_POSITION.ABSOLUTE) {
             setInjectionDepthOrderDisplay(injectionDepthBlock, injectionOrderBlock, true);
+            attachBlock.style.display = 'none';
+        } else if (injectionPosition === INJECTION_POSITION.ATTACH_EXISTING) {
+            setInjectionDepthOrderDisplay(injectionDepthBlock, injectionOrderBlock, false);
+            attachBlock.style.display = 'flex';
         } else {
             setInjectionDepthOrderDisplay(injectionDepthBlock, injectionOrderBlock, false);
+            attachBlock.style.display = 'none';
         }
     }
 
@@ -3361,6 +3426,10 @@ class PromptManager {
         const injectionOrderBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_order_block'));
         const injectionOrderField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_injection_order'));
         const injectionTriggerField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_injection_trigger'));
+        const attachBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_attach_block'));
+        const attachRoleField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_role'));
+        const attachIndexField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_index'));
+        const attachSideField = /** @type {HTMLSelectElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_attach_side'));
         const forbidOverridesField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_forbid_overrides'));
         const forbidOverridesBlock = /** @type {HTMLDivElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_forbid_overrides_block'));
         const pluginExtraField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_plugin_extra'));
@@ -3380,6 +3449,10 @@ class PromptManager {
         injectionOrderField.value = DEFAULT_ORDER.toString();
         injectionTriggerField.value = '';
         setInjectionDepthOrderDisplay(injectionDepthBlock, injectionOrderBlock, true);
+        attachBlock.style.display = 'none';
+        attachRoleField.value = 'user';
+        attachIndexField.value = '1';
+        attachSideField.value = 'end';
         forbidOverridesBlock.style.visibility = 'unset';
         forbidOverridesField.checked = false;
         pluginExtraField.checked = false;
@@ -3487,6 +3560,18 @@ class PromptManager {
         const existingAppendSelect = document.getElementById(`${this.configuration.prefix}prompt_manager_footer_append_prompt`);
         if (existingAppendSelect instanceof HTMLSelectElement) {
             selectedPromptIndex = existingAppendSelect.selectedIndex;
+        }
+        // Drop any prior Sortable instance before wiping the container —
+        // jQuery UI Sortable stashes refs to the old <li> nodes inside its
+        // own instance, so a bare innerHTML='' (followed by makeDraggable()
+        // on the freshly-built list) leaves the previous render's DOM alive
+        // as detached nodes. Heap snapshots showed 228 stale drag handles.
+        // Must run while the old list is still attached so jQuery can find it.
+        const $existingList = $(`#${this.configuration.prefix}prompt_manager_list`);
+        // @ts-ignore
+        if ($existingList.length && $existingList.sortable('instance') !== undefined) {
+            // @ts-ignore
+            $existingList.sortable('destroy');
         }
         const promptManagerDiv = this.containerElement;
         promptManagerDiv.innerHTML = '';
@@ -3597,7 +3682,7 @@ class PromptManager {
             const parentIdAttr = group.parentId ? ` data-pm-parent-id="${escapeHtml(group.parentId)}"` : '';
 
             return `
-            <li class="prompt-manager-group ${expandedClass}" data-pm-group-id="${escapeHtml(group.id)}"${parentIdAttr} data-depth="${depth}" style="--group-indent:${indentPx}px">
+            <li class="prompt-manager-group ${expandedClass}" data-pm-group-id="${escapeHtml(group.id)}"${parentIdAttr} data-depth="${depth}" style="margin-left:${indentPx}px">
         <span class="prompt-manager-group-toggle fa-solid fa-chevron-right"></span>
         <span class="prompt-manager-group-info">
             <span class="prompt-manager-group-icon fa-solid fa-folder"></span>
@@ -3690,7 +3775,6 @@ class PromptManager {
             });
 
         const groups = this.getPromptGroups();
-        const sortedGroups = this.getPromptGroupsSorted();
         const renderedGroupIds = new Set();
         const isSearching = Boolean(searchQuery);
 
@@ -3708,7 +3792,6 @@ class PromptManager {
              listItemHtml += groupHiddenClass
                  ? groupHtml.replace('prompt-manager-group ', `prompt-manager-group${groupHiddenClass} `)
                  : groupHtml;
-
              // Collect all descendant identifiers (including from child groups)
              const descendantIds = new Set();
              const collectDescendants = (g) => {
@@ -3737,7 +3820,7 @@ class PromptManager {
                  const hiddenClass = isHidden ? 'prompt-manager-group-child-hidden' : '';
                  const groupIdAttr = `data-pm-group-id="${escapeHtml(groupId)}"`;
                  const depthAttr = `data-depth="${depth}"`;
-                 const indentStyle = `style="--group-indent:${depth * 24}px"`;
+                  const indentStyle = `style="margin-left:${depth * 24 + 12}px"`;
 
                  const listEntry = this.getPromptOrderEntry(this.activeCharacter, prompt.identifier);
                  const html = this.buildPromptItemHtml(prompt, listEntry);
@@ -3766,38 +3849,62 @@ class PromptManager {
                      renderPromptItem(prompt);
                  }
              }
-        };
 
-        if (!isSearching) {
-            // Render all top-level groups and their descendants
-            const topLevelGroups = sortedGroups.filter(g => !g.parentId);
-            for (const g of topLevelGroups) {
-                renderGroupAndChildren(g.id);
+             // Emit a group-end sentinel <li>. This makes group span
+             // walking deterministic during drag-and-drop: the update
+             // handler walks the DOM and treats this marker as
+             // "current group closes here", so a prompt dropped between
+             // the group header and this marker becomes a member and a
+             // prompt dropped after it does not. Without a sentinel,
+             // the walker would either have to guess (class-based)
+             // — which breaks for newly-dropped items — or absorb every
+             // sibling until the next group header (which is wrong for
+             // the ungrouped tail).
+             const endHiddenClass = (!isSearching && this._isGroupOrAncestorCollapsed(groupId)) ? ' prompt-manager-group-end-hidden' : '';
+             listItemHtml += `<li class="prompt-manager-group-end${endHiddenClass}" data-pm-group-end="${escapeHtml(groupId)}" aria-hidden="true"></li>`;
+         };
+
+        if (isSearching) {
+            // In search mode, render all prompts flat (no group headers)
+            visiblePrompts.forEach(prompt => {
+                if (!prompt) return;
+                listItemHtml += this.buildPromptItemHtml(prompt, this.getPromptOrderEntry(this.activeCharacter, prompt.identifier));
+            });
+        } else {
+            // Interleaved rendering: groups appear at the position of their first
+            // member in the original prompt order, preserving the user's ordering.
+            // Previously groups were rendered first (pinned to top), pushing
+            // ungrouped prompts down and breaking the intended sequence.
+            const renderedGroupAncestors = (groupId) => {
+                const chain = [];
+                let cur = groups.find(g => g.id === groupId);
+                while (cur && cur.parentId) {
+                    const parent = groups.find(g => g.id === cur.parentId);
+                    if (parent && !renderedGroupIds.has(parent.id)) {
+                        chain.unshift(parent.id);
+                    }
+                    cur = parent;
+                }
+                for (const id of chain) {
+                    renderGroupAndChildren(id);
+                }
+            };
+
+            for (const prompt of visiblePrompts) {
+                if (!prompt) continue;
+                const group = this.getGroupForPrompt(prompt.identifier);
+
+                if (group && !renderedGroupIds.has(group.id)) {
+                    renderedGroupAncestors(group.id);
+                    renderGroupAndChildren(group.id);
+                } else if (!group) {
+                    const listEntry = this.getPromptOrderEntry(this.activeCharacter, prompt.identifier);
+                    listItemHtml += this.buildPromptItemHtml(prompt, listEntry);
+                }
+                // Prompts inside an already-rendered group are skipped —
+                // renderGroupAndChildren already emitted them in order.
             }
         }
-
-        // Render ungrouped prompts (and also in search mode, render everything)
-        visiblePrompts.forEach(prompt => {
-            if (!prompt) return;
-            const group = this.getGroupForPrompt(prompt.identifier);
-
-            if (isSearching) {
-                // In search mode, don't show group headers, just render all prompts
-                listItemHtml += this.buildPromptItemHtml(prompt, this.getPromptOrderEntry(this.activeCharacter, prompt.identifier));
-                return;
-            }
-
-            // Skip prompts that have already been rendered inside groups
-            if (group && renderedGroupIds.has(group.id)) {
-                // Already rendered above
-                return;
-            }
-            // Ungrouped prompts
-            if (!group) {
-                const listEntry = this.getPromptOrderEntry(this.activeCharacter, prompt.identifier);
-                listItemHtml += this.buildPromptItemHtml(prompt, listEntry);
-            }
-        });
 
         if (searchQuery && visiblePrompts.length === 0) {
             listItemHtml += `
@@ -3824,7 +3931,6 @@ class PromptManager {
     renderGroupEditModeList(searchQuery, searchClauses) {
             const { prefix } = this.configuration;
             const groups = this.getPromptGroups();
-            const sortedGroups = this.getPromptGroupsSorted();
             const groupColorMap = new Map();
             groups.forEach((g, i) => groupColorMap.set(g.id, i % 8));
 
@@ -3841,14 +3947,6 @@ class PromptManager {
             let currentGroupId = null;
             const renderedGroupLabels = new Set();
 
-            // First render groups that have prompts in the visible list, in sorted order
-            const visibleGroupIds = new Set();
-            for (const prompt of visiblePrompts) {
-                const group = this.getGroupForPrompt(prompt.identifier);
-                if (group) visibleGroupIds.add(group.id);
-            }
-
-            // Also render empty groups that have children
             const renderGroupLabel = (groupId) => {
                 if (renderedGroupLabels.has(groupId)) return;
                 renderedGroupLabels.add(groupId);
@@ -3858,7 +3956,7 @@ class PromptManager {
                 const depth = this.getGroupDepth(groupId);
                 const indentPx = depth * 24;
                 html += `
-                <li class="prompt-manager-group-edit-label" data-pm-group-id="${escapeHtml(groupId)}" data-depth="${depth}" style="--group-indent:${indentPx}px">
+                <li class="prompt-manager-group-edit-label" data-pm-group-id="${escapeHtml(groupId)}" data-depth="${depth}" style="margin-left:${indentPx}px">
                     <span class="prompt-manager-group-edit-toggle fa-solid fa-chevron-right"></span>
                     <span class="prompt-manager-group-indicator" data-group-color="${colorIdx}"></span>
         <span class="prompt-manager-group-edit-label-name">
@@ -3873,19 +3971,34 @@ class PromptManager {
     `;
             };
 
-            // Render group labels in hierarchical order
-            for (const g of sortedGroups) {
-                if (visibleGroupIds.has(g.id) || this.getGroupChildren(g.id).length > 0) {
-                    renderGroupLabel(g.id);
+            // Interleaved rendering: group labels appear at the position of their
+            // first member in the original prompt order, preserving the user's ordering.
+            const renderedGroupAncestors = (groupId) => {
+                const chain = [];
+                let cur = groups.find(g => g.id === groupId);
+                while (cur && cur.parentId) {
+                    const parent = groups.find(g => g.id === cur.parentId);
+                    if (parent && !renderedGroupLabels.has(parent.id)) {
+                        chain.unshift(parent.id);
+                    }
+                    cur = parent;
                 }
-            }
+                for (const id of chain) {
+                    renderGroupLabel(id);
+                }
+            };
 
-            // Render prompts with group indicators
             for (const prompt of visiblePrompts) {
                 if (!prompt) continue;
 
                 const group = this.getGroupForPrompt(prompt.identifier);
                 const groupId = group?.id ?? null;
+
+                // Render group label at the position of its first member
+                if (group && !renderedGroupLabels.has(group.id)) {
+                    renderedGroupAncestors(group.id);
+                    renderGroupLabel(group.id);
+                }
 
                 const isSelected = this._groupEditSelection?.has(prompt.identifier) ?? false;
                 const selectedClass = isSelected ? 'selected' : '';
@@ -3901,7 +4014,7 @@ class PromptManager {
                 const encodedName = escapeHtml(prompt.name);
 
                 html += `
-                <li class="${prefix}prompt_manager_prompt prompt-manager-group-editing ${enabledClass}" data-pm-identifier="${escapeHtml(prompt.identifier)}" data-pm-group-id="${escapeHtml(groupId ?? '')}" data-depth="${depth}" style="--group-indent:${indentPx}px">
+                <li class="${prefix}prompt_manager_prompt prompt-manager-group-editing ${enabledClass}" data-pm-identifier="${escapeHtml(prompt.identifier)}" data-pm-group-id="${escapeHtml(groupId ?? '')}" data-depth="${depth}" style="margin-left:${indentPx}px">
                     ${indicatorHtml}
         <span class="prompt-manager-group-select fa-solid ${isSelected ? 'fa-square-check' : 'fa-square'} ${selectedClass}" data-pm-identifier="${escapeHtml(prompt.identifier)}"></span>
         <span class="${prefix}prompt_manager_prompt_name" data-pm-name="${encodedName}">
@@ -4591,6 +4704,113 @@ class PromptManager {
     }
 
     /**
+     * Walk the prompt list DOM in visual order and derive both the flat
+     * prompt-identifier order and each group's membership. Group headers
+     * open a segment; group-end sentinel <li>s (data-pm-group-end="<id>")
+     * close it. Prompts get assigned to the innermost currently-open
+     * group.
+     *
+     * The renderer emits an end sentinel for every group, so the span
+     * is deterministic even when a prompt is dropped mid-group and thus
+     * lacks the group-child CSS class the renderer would otherwise add.
+     *
+     * @param {HTMLElement|null} listNode - The `<ul>` containing prompt + group `<li>`s.
+     * @returns {{
+     *   promptIdentifiersInOrder: string[],
+     *   groupMembership: Map<string, string[]>,
+     * }}
+     */
+    _walkListForOrderAndGroups(listNode) {
+        const promptIdentifiersInOrder = [];
+        const groupMembership = new Map();
+        if (!listNode) return { promptIdentifiersInOrder, groupMembership };
+
+        // Stack of currently-open group ids (innermost last).
+        const openGroups = [];
+
+        for (const child of Array.from(listNode.children)) {
+            if (!(child instanceof HTMLElement)) continue;
+
+            // Group open sentinel: header <li>.
+            if (child.classList.contains('prompt-manager-group')) {
+                const groupId = child.getAttribute('data-pm-group-id');
+                if (!groupId) continue;
+                openGroups.push(groupId);
+                if (!groupMembership.has(groupId)) groupMembership.set(groupId, []);
+                continue;
+            }
+
+            // Group close sentinel: end <li>.
+            const endGroupId = child.getAttribute('data-pm-group-end');
+            if (endGroupId) {
+                // Pop groups until we've closed the named one (defensive
+                // against a malformed DOM where an inner group has no end
+                // marker before its parent's).
+                while (openGroups.length > 0 && openGroups[openGroups.length - 1] !== endGroupId) {
+                    openGroups.pop();
+                }
+                openGroups.pop(); // remove the named group itself
+                continue;
+            }
+
+            const identifier = child.getAttribute('data-pm-identifier');
+            if (!identifier) continue;
+            promptIdentifiersInOrder.push(identifier);
+
+            // Assign this prompt to the innermost currently-open group (if any).
+            if (openGroups.length > 0) {
+                const owner = openGroups[openGroups.length - 1];
+                if (!groupMembership.has(owner)) groupMembership.set(owner, []);
+                groupMembership.get(owner).push(identifier);
+            }
+        }
+
+        return { promptIdentifiersInOrder, groupMembership };
+    }
+
+    /**
+     * Given the current sortable placeholder, walk backward through its
+     * previous siblings to find the innermost group whose segment
+     * currently contains it. Returns null if the placeholder sits
+     * outside every group segment.
+     *
+     * @param {JQuery<HTMLElement>|HTMLElement} placeholder
+     * @returns {string|null}
+     */
+    _resolvePlaceholderGroupId(placeholder) {
+        const el = placeholder instanceof HTMLElement
+            ? placeholder
+            : (placeholder && typeof placeholder.get === 'function' ? placeholder.get(0) : null);
+        if (!el) return null;
+
+        // Walk from list start up to (but not including) the placeholder,
+        // maintaining the same open-groups stack as the full walker. The
+        // top of the stack when we arrive at the placeholder is the
+        // group the drop would land inside.
+        const parent = el.parentNode;
+        if (!parent) return null;
+
+        const openGroups = [];
+        for (const node of Array.from(parent.children)) {
+            if (node === el) break;
+            if (!(node instanceof HTMLElement)) continue;
+            if (node.classList.contains('prompt-manager-group')) {
+                const gid = node.getAttribute('data-pm-group-id');
+                if (gid) openGroups.push(gid);
+                continue;
+            }
+            const endId = node.getAttribute('data-pm-group-end');
+            if (endId) {
+                while (openGroups.length > 0 && openGroups[openGroups.length - 1] !== endId) {
+                    openGroups.pop();
+                }
+                openGroups.pop();
+            }
+        }
+        return openGroups.length > 0 ? openGroups[openGroups.length - 1] : null;
+    }
+
+    /**
      * Makes the prompt list draggable and handles swapping of two entries in the list.
      * @typedef {Object} Entry
      * @property {string} identifier
@@ -4601,6 +4821,21 @@ class PromptManager {
         if (this._groupEditMode) return;
 
         const listSelector = `#${this.configuration.prefix}prompt_manager_list`;
+
+        // Destroy any prior Sortable instance attached to this list before
+        // re-initialising — re-init alone does not release the previous
+        // instance's internal references to the old <li> nodes (the
+        // renderPromptManagerListItems() path nukes <li>s via innerHTML='').
+        // @ts-ignore
+        if ($(listSelector).sortable('instance') !== undefined) {
+            // @ts-ignore
+            $(listSelector).sortable('destroy');
+        }
+
+        // Track which groups we auto-expanded during a drag so the drag can
+        // hit-test into their (previously display:none) children. Restored
+        // on stop unless the user actually dropped into that group.
+        let dragAutoExpandedGroupIds = null;
 
         $(listSelector).sortable({
             delay: this.configuration.sortableDelay,
@@ -4617,23 +4852,134 @@ class PromptManager {
             scrollSpeed: 18,
             start: (_event, ui) => {
                 stylePromptManagerDragPlaceholder(ui);
+
+                // Auto-expand every collapsed group so the sortable can
+                // hit-test drops into their bodies. Without this, dropping
+                // onto a collapsed group is impossible (children are
+                // display:none → the placeholder has no landable slots
+                // inside the group and lands as a sibling instead). We
+                // remember which groups we opened so `stop` can restore
+                // any that were not actually used as the drop target.
+                dragAutoExpandedGroupIds = new Set();
+                for (const group of this.getPromptGroups()) {
+                    if (group.collapsed) {
+                        group.collapsed = false;
+                        dragAutoExpandedGroupIds.add(group.id);
+                    }
+                }
+                if (dragAutoExpandedGroupIds.size > 0) {
+                    // Expand visually without triggering a full re-render
+                    // (which would destroy the in-flight Sortable state).
+                    const $list = $(listSelector);
+                    for (const gid of dragAutoExpandedGroupIds) {
+                        const safeId = String(gid).replace(/"/g, '\\"');
+                        $list.find(`li.prompt-manager-group[data-pm-group-id="${safeId}"]`).addClass('expanded');
+                        $list.find(`li[data-pm-group-id="${safeId}"]`).removeClass('prompt-manager-group-child-hidden prompt-manager-group-hidden');
+                    }
+                }
+            },
+            over: (_event, ui) => {
+                // Highlight the group whose body currently contains the
+                // placeholder so the user has a clear "you are dropping
+                // into this group" affordance.
+                const groupId = this._resolvePlaceholderGroupId(ui.placeholder);
+                const $list = $(listSelector);
+                $list.find('li.prompt-manager-group.is-drop-target').removeClass('is-drop-target');
+                if (groupId) {
+                    const safeId = String(groupId).replace(/"/g, '\\"');
+                    $list.find(`li.prompt-manager-group[data-pm-group-id="${safeId}"]`).addClass('is-drop-target');
+                }
+            },
+            change: (_event, ui) => {
+                // Same as `over` but fires whenever the placeholder moves
+                // (including within the same connected list), which is
+                // what actually happens in a single flat sortable.
+                const groupId = this._resolvePlaceholderGroupId(ui.placeholder);
+                const $list = $(listSelector);
+                $list.find('li.prompt-manager-group.is-drop-target').removeClass('is-drop-target');
+                if (groupId) {
+                    const safeId = String(groupId).replace(/"/g, '\\"');
+                    $list.find(`li.prompt-manager-group[data-pm-group-id="${safeId}"]`).addClass('is-drop-target');
+                }
+            },
+            beforeStop: (_event, ui) => {
+                // Snapshot which group the drop landed in *before* the
+                // helper is destroyed — used to decide which auto-opened
+                // groups to re-collapse in `stop`.
+                this._lastDragDropGroupId = this._resolvePlaceholderGroupId(ui.placeholder);
+            },
+            stop: () => {
+                const $list = $(listSelector);
+                $list.find('li.prompt-manager-group.is-drop-target').removeClass('is-drop-target');
+
+                const shouldRerender = Boolean(this._dragDidMutate);
+
+                // Re-collapse any groups we auto-expanded that were not
+                // the actual drop target. The drop-target group stays
+                // open so the user can see where their item landed.
+                if (dragAutoExpandedGroupIds && dragAutoExpandedGroupIds.size > 0) {
+                    const droppedInto = this._lastDragDropGroupId;
+                    for (const group of this.getPromptGroups()) {
+                        if (!dragAutoExpandedGroupIds.has(group.id)) continue;
+                        if (group.id === droppedInto) continue;
+                        group.collapsed = true;
+                    }
+                    this.saveServiceSettings();
+                }
+
+                // Re-render so DOM attributes (data-pm-group-id, the
+                // prompt-manager-group-child class + indent) and any
+                // collapse-state changes reflect the new membership.
+                if (shouldRerender || (dragAutoExpandedGroupIds && dragAutoExpandedGroupIds.size > 0)) {
+                    this.renderPromptManagerListItems();
+                }
+
+                dragAutoExpandedGroupIds = null;
+                this._lastDragDropGroupId = null;
+                this._dragDidMutate = false;
             },
             update: (event, ui) => {
-                const promptOrder = this.getPromptOrderForCharacter(this.activeCharacter);
-                const promptListElement = $(`#${this.configuration.prefix}prompt_manager_list`).sortable('toArray', { attribute: 'data-pm-identifier' })
-                    .filter(id => id); // Filter out group header rows (no data-pm-identifier)
-                const idToObjectMap = new Map(promptOrder.map(prompt => [prompt.identifier, prompt]));
-                const updatedPromptOrder = promptListElement.map(identifier => idToObjectMap.get(identifier)).filter(Boolean);
+                // Walk the DOM in visual order to rebuild both the flat
+                // prompt_order AND each group's identifiers list. This is
+                // what makes "drag into a group" actually stick — dropping
+                // a prompt inside a group's visual span reassigns its
+                // membership to that group (and correspondingly removes
+                // it from any previous group).
+                const listNode = document.getElementById(`${this.configuration.prefix}prompt_manager_list`);
+                const walk = this._walkListForOrderAndGroups(listNode);
 
+                // 1. Rebuild flat prompt_order.
+                const promptOrder = this.getPromptOrderForCharacter(this.activeCharacter);
+                const idToObjectMap = new Map(promptOrder.map(prompt => [prompt.identifier, prompt]));
+                const updatedPromptOrder = walk.promptIdentifiersInOrder
+                    .map(identifier => idToObjectMap.get(identifier))
+                    .filter(Boolean);
                 this.removePromptOrderForCharacter(this.activeCharacter);
                 this.addPromptOrderForCharacter(this.activeCharacter, updatedPromptOrder);
 
-                // Validate groups after reorder — remove prompts that are no longer contiguous
+                // 2. Rebuild each existing group's identifiers from the
+                //    visual walk. Groups with no walked members become
+                //    empty and will be pruned by cleanupEmptyGroups()
+                //    below (matching current behavior).
+                for (const group of this.getPromptGroups()) {
+                    const walked = walk.groupMembership.get(group.id);
+                    group.identifiers = walked ? [...walked] : [];
+                }
+
+                // 3. Prune stale identifiers / dangling parentIds / empty
+                //    leaf groups. Contiguity is now self-healing (walked
+                //    membership follows visual order), so we no longer
+                //    need to guard it here.
                 this.validateGroups();
 
                 this.log(`Prompt order updated for ${this.activeCharacter.name}.`);
 
                 this.saveServiceSettings();
+
+                // Signal to `stop` that state changed → it should re-render
+                // so DOM attributes (data-pm-group-id, prompt-manager-
+                // group-child class + indent) reflect the new membership.
+                this._dragDidMutate = true;
             },
         });
 

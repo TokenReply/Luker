@@ -10,7 +10,12 @@ import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
 import { canViewSecrets } from './secrets.js';
 import { renderTemplateAsync } from './templates.js';
 import { copyText, debounce, ensureImageFormatSupported, getBase64Async, humanFileSize } from './utils.js';
+import { downloadFromServer } from './luker-download.js';
 import { formatAnnouncementBody } from './announcements.js';
+import { buildStorageBackendCreds } from './admin-storage-backend.js';
+import { openLanSyncPanel } from './lan-sync.js';
+import { openStorageInspector, mountStorageInspector } from './storage-inspector.js';
+import { openBrowserStorageInspector } from './browser-storage-inspector.js';
 
 /**
  * @type {import('../../src/users.js').UserViewModel} Logged in user
@@ -648,6 +653,12 @@ async function createUser(form, callback) {
     }
 }
 
+function clientBackupTimestamp() {
+    const d = new Date();
+    const pad2 = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+
 /**
  * Backup a user's data.
  * @param {string} handle Handle of the user to backup
@@ -673,49 +684,25 @@ async function backupUserData(handle, callback, selection = BACKUP_DEFAULT_SELEC
             { timeOut: 0, extendedTimeOut: 0, closeButton: false, tapToDismiss: false },
         );
 
-        const androidBridge = globalThis?.LukerAndroid;
-        if (androidBridge && typeof androidBridge.downloadFileFromUrl === 'function') {
-            const query = new URLSearchParams({
-                handle: String(handle),
-                selection: JSON.stringify(selection),
-            });
-            clearProgressToast();
-            androidBridge.downloadFileFromUrl(`/api/users/backup?${query.toString()}`);
-            callback?.();
-            return;
-        }
-
-        const response = await fetch('/api/users/backup', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ handle, selection }),
-        });
-
-        if (!response.ok) {
-            const data = await response.json().catch(() => ({}));
-            toastr.error(data.error || t`Unknown error`, t`Failed to backup user data`);
-            throw new Error('Failed to backup user data');
-        }
-
         const includesSecrets = await canViewSecrets();
         if (includesSecrets === false) {
             toastr.warning('The backup will not include secrets due to a server configuration.', 'Secrets Not Included');
         }
 
-        const blob = await response.blob();
-        const header = response.headers.get('Content-Disposition') || '';
-        const fileNameMatch = /filename="?([^"]+)"?/i.exec(header);
-        const filename = fileNameMatch?.[1] || `${handle}-backup.zip`;
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        clearProgressToast();
-        a.click();
-        URL.revokeObjectURL(url);
+        const fileName = `${handle}-${clientBackupTimestamp()}.zip`;
+        await downloadFromServer({
+            url: '/api/users/backup',
+            fileName,
+            mimeType: 'application/zip',
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ handle, selection }),
+        });
         callback?.();
     } catch (error) {
         console.error('Error backing up user data:', error);
+        const message = error?.serverMessage || (error instanceof Error ? error.message : '') || t`Unknown error`;
+        toastr.error(message, t`Failed to backup user data`);
     } finally {
         clearProgressToast();
     }
@@ -739,9 +726,46 @@ function getSelectedRestoreMode(rootElement) {
     return String(selected || 'merge') === 'overwrite' ? 'overwrite' : 'merge';
 }
 
-async function restoreUserData(handle, file, selection, mode, callback, { onProgress = null } = {}) {
+function formatRestorePhaseMessage(event, archiveLabel) {
+    if (!event || typeof event !== 'object') {
+        return '';
+    }
+    const total = Number.isFinite(event.total) ? Number(event.total) : 0;
+    const current = Number.isFinite(event.current) ? Math.min(Number(event.current), total || Number.MAX_SAFE_INTEGER) : 0;
+    const pct = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
+    switch (event.phase) {
+        case 'download':
+            return t`Downloading ${archiveLabel}...`;
+        case 'analyze':
+            return total > 0
+                ? t`Analyzing ${archiveLabel}: ${current} / ${total} entries (${pct}%)`
+                : t`Analyzing ${archiveLabel}...`;
+        case 'snapshot':
+            return total > 0
+                ? t`Snapshotting existing data: ${current} / ${total} (${pct}%)`
+                : t`Snapshotting existing data...`;
+        case 'extract':
+            return total > 0
+                ? t`Restoring files: ${current} / ${total} (${pct}%)`
+                : t`Restoring files...`;
+        case 'convert': {
+            const stage = String(event.stage || '');
+            const counts = event.counts;
+            const numbers = counts
+                ? ` (settings:${counts.settings ?? 0}, presets:${counts.presets ?? 0}, worlds:${counts.worlds ?? 0}, chats:${counts.chats ?? 0})`
+                : '';
+            return t`Converting backup: ${stage}${numbers}`;
+        }
+        case 'finalize':
+            return t`Finalizing restore...`;
+        default:
+            return '';
+    }
+}
+
+async function restoreUserData(handle, file, selection, mode, callback, { onProgress = null, onPhaseProgress = null, scratchCreds = null } = {}) {
     if (file.size > BACKUP_SINGLE_UPLOAD_MAX_BYTES) {
-        return restoreUserDataInChunks(handle, file, selection, mode, callback, { onProgress });
+        return restoreUserDataInChunks(handle, file, selection, mode, callback, { onProgress, scratchCreds });
     }
 
     const formData = new FormData();
@@ -749,11 +773,43 @@ async function restoreUserData(handle, file, selection, mode, callback, { onProg
     formData.append('handle', handle);
     formData.append('mode', mode);
     formData.append('selection', JSON.stringify(selection));
+    if (scratchCreds?.mysqlUrl) formData.append('scratchMysqlUrl', scratchCreds.mysqlUrl);
+    if (scratchCreds?.postgresUrl) formData.append('scratchPostgresUrl', scratchCreds.postgresUrl);
+    if (scratchCreds?.mysqlPoolSize != null) formData.append('scratchMysqlPoolSize', String(scratchCreds.mysqlPoolSize));
+    if (scratchCreds?.postgresPoolSize != null) formData.append('scratchPostgresPoolSize', String(scratchCreds.postgresPoolSize));
 
-    const response = await uploadWithProgress('/api/users/restore-backup', formData, { onProgress });
+    const stream = createRestoreProgressStream(onPhaseProgress);
+    const response = await uploadWithProgress('/api/users/restore-backup', formData, {
+        onProgress,
+        onResponseChunk: stream.onChunk,
+        headers: { ...getRequestHeaders({ omitContentType: true }), 'Accept': 'application/x-ndjson, application/json' },
+    });
+    stream.finish(response.text);
+
+    if (stream.streamed) {
+        if (stream.error) {
+            const err = new Error(stream.error);
+            // NDJSON stream cannot carry the structured crossModeScratchRequired payload, so a
+            // creds-missing error in streaming mode surfaces as a plain message. Callers wanting
+            // the structured prompt rely on the non-streaming path (or the probe endpoint).
+            throw err;
+        }
+        if (!stream.result) {
+            throw new Error('Restore stream ended without a result.');
+        }
+        callback?.(stream.result);
+        return stream.result;
+    }
+
     const data = response.json();
     if (!response.ok) {
-        throw createBackupUploadError(response, data, 'Failed to restore backup');
+        const err = createBackupUploadError(response, data, 'Failed to restore backup');
+        // Forward the structured cross-mode payloads on the error so the UI
+        // can drive the scratch-creds prompt without parsing the message.
+        if (data?.crossModeScratchRequired) err.crossModeScratchRequired = data.crossModeScratchRequired;
+        if (data?.crossModeScratchConnection) err.crossModeScratchConnection = data.crossModeScratchConnection;
+        if (data?.crossModeFailure) err.crossModeFailure = data.crossModeFailure;
+        throw err;
     }
 
     callback?.(data);
@@ -843,7 +899,7 @@ async function abortBackupChunkUpload(handle, uploadId) {
     }).catch(() => {});
 }
 
-async function restoreUserDataInChunks(handle, file, selection, mode, callback, { onProgress = null } = {}) {
+async function restoreUserDataInChunks(handle, file, selection, mode, callback, { onProgress = null, scratchCreds = null } = {}) {
     const uploadId = createBackupUploadId();
     const chunkCount = Math.ceil(file.size / BACKUP_UPLOAD_CHUNK_BYTES);
 
@@ -856,7 +912,7 @@ async function restoreUserDataInChunks(handle, file, selection, mode, callback, 
         const response = await fetch('/api/users/restore-backup/chunk/complete', {
             method: 'POST',
             headers: getRequestHeaders(),
-            body: JSON.stringify({ handle, uploadId, mode, selection }),
+            body: JSON.stringify({ handle, uploadId, mode, selection, scratchCreds }),
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
@@ -869,6 +925,140 @@ async function restoreUserDataInChunks(handle, file, selection, mode, callback, 
         await abortBackupChunkUpload(handle, uploadId);
         throw error;
     }
+}
+
+/**
+ * Peek at a backup ZIP to find out whether the current server can restore it
+ * directly (same-mode) or needs the cross-mode conversion pipeline — and, if
+ * the source engine is mysql/postgres, whether the UI must prompt the user
+ * for a scratch DB connection string before submitting.
+ *
+ * Returns `{ engineKind, schemaVersion, sourceHandle, crossModeRequired,
+ * scratchCredsNeeded }` from POST /api/users/restore-backup/probe.
+ */
+async function probeBackupArchive(file) {
+    const formData = new FormData();
+    formData.append('avatar', file);
+    const response = await fetch('/api/users/restore-backup/probe', {
+        method: 'POST',
+        headers: { ...getRequestHeaders({ omitContentType: true }) },
+        body: formData,
+    });
+    if (!response.ok) {
+        const txt = await response.text().catch(() => '');
+        throw new Error(`Probe failed (${response.status}): ${txt}`);
+    }
+    return await response.json();
+}
+
+/**
+ * Reveal the cross-mode scratch creds block in the Backup Manager template
+ * and wait for the user to either fill it in (+ click "Use Connection") or
+ * cancel. Returns `{ ok: false }` on cancel or `{ ok: true, creds }` on
+ * confirm. The block is hidden on resolution.
+ */
+async function revealCrossModeScratchPrompt(template, kind, { focus = true } = {}) {
+    const credsBlock = template.find('.crossModeScratchCreds');
+    credsBlock.attr('hidden', null);
+    credsBlock.removeAttr('hidden');
+    template.find('.crossModeScratchFields').attr('hidden', '').addClass('displayNone');
+    const activeFields = template.find(`.crossModeScratchFields[data-scratch-kind="${kind}"]`);
+    activeFields.attr('hidden', null);
+    activeFields.removeAttr('hidden');
+    activeFields.removeClass('displayNone');
+    const input = activeFields.find('input').first();
+    if (focus) input.trigger('focus');
+    const labelText = kind === 'mysql'
+        ? t`Scratch MySQL connection URL`
+        : t`Scratch PostgreSQL connection URL`;
+    const promptHtml = `<div>
+            <p>${t`The backup is from a ${kind} engine. Provide a scratch ${labelText.toLowerCase()} so the conversion can ingest the backup before applying it to your current data.`}</p>
+            <p><small>${t`A temporary handle is created on the scratch database and removed when the restore completes.`}</small></p>
+        </div>`;
+    const result = await callGenericPopup(promptHtml, POPUP_TYPE.CONFIRM, '', {
+        okButton: t`Use Connection`,
+        cancelButton: t`Cancel`,
+        wide: false,
+        large: false,
+    });
+    if (result !== POPUP_RESULT.AFFIRMATIVE) {
+        hideCrossModeScratchPrompt(template);
+        return { ok: false };
+    }
+    const url = String(input.val() || '').trim();
+    if (!url) {
+        hideCrossModeScratchPrompt(template);
+        toastr.warning(t`No connection URL entered; cancel and retry.`, t`Cross-Mode Restore`);
+        return { ok: false };
+    }
+    const creds = kind === 'mysql' ? { mysqlUrl: url } : { postgresUrl: url };
+    return { ok: true, creds };
+}
+
+function hideCrossModeScratchPrompt(template) {
+    const credsBlock = template.find('.crossModeScratchCreds');
+    credsBlock.attr('hidden', '').addClass('displayNone');
+    template.find('.crossModeScratchFields').attr('hidden', '').addClass('displayNone');
+}
+
+/**
+ * @param {((event: any) => void)|null} onPhaseProgress
+ */
+function createRestoreProgressStream(onPhaseProgress) {
+    let buffer = '';
+    const state = { streamed: false, result: null, error: null };
+    const dispatch = typeof onPhaseProgress === 'function' ? onPhaseProgress : null;
+    const consumeLine = (raw) => {
+        const line = raw.trim();
+        if (!line || line[0] !== '{') {
+            return;
+        }
+        let payload;
+        try {
+            payload = JSON.parse(line);
+        } catch {
+            return;
+        }
+        state.streamed = true;
+        if (payload.type === 'progress' && dispatch) {
+            try { dispatch(payload); } catch { /* observer errors must not abort */ }
+        } else if (payload.type === 'result') {
+            // eslint-disable-next-line no-unused-vars -- drop the envelope tag
+            const { type, ...rest } = payload;
+            state.result = rest;
+        } else if (payload.type === 'error') {
+            state.error = String(payload.error || 'Restore failed');
+        }
+    };
+    const drain = (text) => {
+        if (typeof text !== 'string' || !text) {
+            return;
+        }
+        buffer += text;
+        let idx = buffer.indexOf('\n');
+        while (idx !== -1) {
+            const raw = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 1);
+            consumeLine(raw);
+            idx = buffer.indexOf('\n');
+        }
+    };
+    return {
+        onChunk: drain,
+        finish(finalText) {
+            if (typeof finalText === 'string' && finalText.length > 0 && !state.streamed) {
+                // Server did not stream — caller will parse the response as a single JSON document.
+                return;
+            }
+            if (buffer) {
+                consumeLine(buffer);
+                buffer = '';
+            }
+        },
+        get streamed() { return state.streamed; },
+        get result() { return state.result; },
+        get error() { return state.error; },
+    };
 }
 
 async function createLanMigrationLink(handle, selection) {
@@ -929,10 +1119,10 @@ async function getShareableLanMigrationLink(link) {
     }
 }
 
-async function importLanMigrationLink(handle, url, selection, mode, callback) {
+async function importLanMigrationLink(handle, url, selection, mode, callback, { onPhaseProgress = null } = {}) {
     const response = await fetch('/api/users/lan-migration/import', {
         method: 'POST',
-        headers: getRequestHeaders(),
+        headers: { ...getRequestHeaders(), 'Accept': 'application/x-ndjson, application/json' },
         body: JSON.stringify({
             handle,
             url,
@@ -940,6 +1130,30 @@ async function importLanMigrationLink(handle, url, selection, mode, callback) {
             mode,
         }),
     });
+
+    const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/x-ndjson') && response.body) {
+        const stream = createRestoreProgressStream(onPhaseProgress);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        for (; ;) {
+            const { value, done } = await reader.read();
+            if (done) {
+                break;
+            }
+            stream.onChunk(decoder.decode(value, { stream: true }));
+        }
+        stream.onChunk(decoder.decode());
+        stream.finish('');
+        if (stream.error) {
+            throw new Error(stream.error);
+        }
+        if (!stream.result) {
+            throw new Error('LAN migration stream ended without a result.');
+        }
+        callback?.(stream.result);
+        return stream.result;
+    }
 
     if (!response.ok) {
         const data = await response.json().catch(() => ({}));
@@ -1059,6 +1273,7 @@ async function openBackupManager(handle, callback) {
     const checkboxes = template.find('input[name="backupCategory"]');
     const summaryText = template.find('.backupCategorySummary');
     const globalExtensionsItem = template.find('.backupCategoryGlobalExtensions');
+    const lanSyncOpenButton = template.find('.backupLanSyncOpenButton');
     const lanCreateLinkButton = template.find('.backupLanCreateLinkButton');
     const lanCopyLinkButton = template.find('.backupLanCopyLinkButton');
     const lanGeneratedLink = template.find('.backupLanGeneratedLink');
@@ -1140,6 +1355,37 @@ async function openBackupManager(handle, callback) {
             return;
         }
 
+        // Probe the ZIP first to detect whether cross-mode conversion is
+        // needed and (if mysql/pg source) whether the user must supply a
+        // scratch DB URL before the actual upload starts. The probe is a
+        // separate POST that only reads the ZIP's _engine_meta.json — it
+        // doesn't kick off the snapshot/extract pipeline.
+        let scratchCreds = null;
+        try {
+            setActionBusy(true);
+            const probe = await probeBackupArchive(file);
+            if (probe?.crossModeRequired) {
+                if (probe.scratchCredsNeeded) {
+                    const reveal = await revealCrossModeScratchPrompt(template, probe.scratchCredsNeeded);
+                    if (!reveal.ok) {
+                        toastr.info(t`Restore cancelled — scratch DB connection not provided.`, t`Cross-Mode Restore`);
+                        setActionBusy(false);
+                        return;
+                    }
+                    scratchCreds = reveal.creds;
+                } else {
+                    // fs-source on db server — no creds needed; just notify.
+                    toastr.info(t`Cross-mode restore: converting backup into current storage engine.`, t`Cross-Mode Restore`);
+                }
+            }
+        } catch (err) {
+            console.warn('Probe failed (continuing with direct restore):', err);
+            // Probe failures are non-fatal — fall through to the real restore;
+            // it'll surface a definitive error if the ZIP is truly invalid.
+        } finally {
+            setActionBusy(false);
+        }
+
         let progressToast;
         const updateProgressMessage = (text) => {
             if (progressToast && typeof progressToast.find === 'function') {
@@ -1150,6 +1396,7 @@ async function openBackupManager(handle, callback) {
             const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
             return t`Uploading ${file.name}: ${pct}% (${humanFileSize(loaded, true, 1)} / ${humanFileSize(total, true, 1)})`;
         };
+        const formatRestorePhase = (event) => formatRestorePhaseMessage(event, file.name);
         try {
             progressToast = toastr.info(
                 formatUploadingStatus(0, file.size),
@@ -1165,13 +1412,23 @@ async function openBackupManager(handle, callback) {
                     }
                     updateProgressMessage(formatUploadingStatus(loaded, total));
                 },
+                onPhaseProgress: (event) => {
+                    const message = formatRestorePhase(event);
+                    if (message) {
+                        updateProgressMessage(message);
+                    }
+                },
+                scratchCreds,
             });
             toastr.clear(progressToast);
             progressToast = null;
             const diagnosticReport = buildRestoreDiagnosticReport({ handle, file, mode, selection, result });
             console.info('BACKUP_RESTORE_REPORT', diagnosticReport);
+            const crossNote = result?.crossMode
+                ? t` (cross-mode ${result.crossMode.sourceKind} → ${result.crossMode.destKind})`
+                : '';
             toastr.success(
-                t`Restored ${result.restoredCount} files. Skipped ${result.skippedCount}, rejected ${result.rejectedCount}.`,
+                t`Restored ${result.restoredCount ?? 0} files. Skipped ${result.skippedCount ?? 0}, rejected ${result.rejectedCount ?? 0}.${crossNote}`,
                 t`Backup Restored`,
             );
             if (hasRestoreWarnings(result)) {
@@ -1181,6 +1438,12 @@ async function openBackupManager(handle, callback) {
             callback?.(result);
         } catch (error) {
             console.error('Error restoring user data:', error);
+            // If the server told us we still need scratch creds (e.g. probe
+            // race or operator skipped it), reveal the prompt so they can
+            // retry from a clean state.
+            if (error?.crossModeScratchRequired?.kind) {
+                revealCrossModeScratchPrompt(template, error.crossModeScratchRequired.kind, { focus: true });
+            }
             toastr.error(String(error.message || error), t`Failed to restore backup`);
         } finally {
             if (progressToast) {
@@ -1189,6 +1452,7 @@ async function openBackupManager(handle, callback) {
             fileInput.val('');
             selectedFileText.text(t`No ZIP selected.`);
             setActionBusy(false);
+            hideCrossModeScratchPrompt(template);
         }
     };
 
@@ -1245,6 +1509,18 @@ async function openBackupManager(handle, callback) {
         const file = this instanceof HTMLInputElement ? this.files?.[0] : null;
         selectedFileText.text(file ? t`${file.name} (${humanFileSize(file.size)})` : t`No ZIP selected.`);
         updateRestoreState();
+    });
+
+    lanSyncOpenButton.on('click', async function () {
+        if ($(this).hasClass('disabled')) {
+            return;
+        }
+        try {
+            await openLanSyncPanel();
+        } catch (error) {
+            console.error('Error opening LAN Sync panel:', error);
+            toastr.error(String(error.message || error), t`Failed to open LAN Sync`);
+        }
     });
 
     lanCreateLinkButton.on('click', async function () {
@@ -1343,6 +1619,11 @@ async function openBackupManager(handle, callback) {
         }
 
         let progressToast;
+        const updateLanProgressMessage = (text) => {
+            if (progressToast && typeof progressToast.find === 'function') {
+                progressToast.find('.toast-message').text(text);
+            }
+        };
         try {
             progressToast = toastr.info(
                 t`Please wait...`,
@@ -1350,7 +1631,14 @@ async function openBackupManager(handle, callback) {
                 { timeOut: 0, extendedTimeOut: 0, closeButton: false, tapToDismiss: false },
             );
             setActionBusy(true);
-            const result = await importLanMigrationLink(handle, link, selection, mode);
+            const result = await importLanMigrationLink(handle, link, selection, mode, undefined, {
+                onPhaseProgress: (event) => {
+                    const message = formatRestorePhaseMessage(event, t`migration archive`);
+                    if (message) {
+                        updateLanProgressMessage(message);
+                    }
+                },
+            });
             toastr.clear(progressToast);
             progressToast = null;
             const diagnosticReport = buildRestoreDiagnosticReport({
@@ -2198,6 +2486,8 @@ async function openUserProfile() {
     template.find('.hasPassword').toggle(currentUser.password);
     template.find('.noPassword').toggle(!currentUser.password);
     template.find('.userSettingsSnapshotsButton').on('click', () => viewSettingsSnapshots());
+    template.find('.userStorageInspectorButton').on('click', () => openStorageInspector({ kind: 'self' }));
+    template.find('.userBrowserStorageInspectorButton').on('click', () => openBrowserStorageInspector());
     template.find('.userChangeNameButton').on('click', async () => changeName(currentUser.handle, currentUser.name, async () => {
         await getCurrentUser();
         template.find('.userName').text(currentUser.name);
@@ -2693,6 +2983,294 @@ async function openAdminPanel() {
         }
     }
 
+    async function fetchStorageBackendStatus() {
+        const response = await fetch('/api/users/storage/status', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+        });
+        if (!response.ok) {
+            throw new Error(`status ${response.status}`);
+        }
+        return response.json();
+    }
+
+    async function triggerStorageBackendMigration(targetMode, dbCreds = {}) {
+        const body = { targetMode };
+        if (targetMode === 'mysql' && dbCreds.mysql) body.mysql = dbCreds.mysql;
+        if (targetMode === 'postgres' && dbCreds.postgres) body.postgres = dbCreds.postgres;
+        const response = await fetch('/api/users/storage/migrate', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify(body),
+        });
+        const data = await response.json().catch(() => ({}));
+        return { ok: response.ok, status: response.status, data };
+    }
+
+    function collectStorageBackendDbCreds(template, targetMode) {
+        return buildStorageBackendCreds(targetMode, {
+            mysqlUrl: template.find('.storageBackendMysqlUrl').val(),
+            mysqlPoolSize: template.find('.storageBackendMysqlPoolSize').val(),
+            postgresUrl: template.find('.storageBackendPostgresUrl').val(),
+            postgresPoolSize: template.find('.storageBackendPostgresPoolSize').val(),
+        });
+    }
+
+    function updateStorageBackendDbConfigVisibility(template, targetMode) {
+        const mysqlPanel = template.find('.storageBackendDbConfigMysql');
+        const postgresPanel = template.find('.storageBackendDbConfigPostgres');
+        mysqlPanel.toggle(targetMode === 'mysql');
+        postgresPanel.toggle(targetMode === 'postgres');
+    }
+
+    function formatStorageMigrationCounts(counts) {
+        if (!counts) return '';
+        return [
+            `chats=${counts.chats ?? 0}`,
+            `presets=${counts.presets ?? 0}`,
+            `worlds=${counts.worlds ?? 0}`,
+            `named=${counts.named_docs ?? 0}`,
+            `groups=${counts.groups ?? 0}`,
+            `settings=${counts.settings ?? 0}`,
+        ].join(' ');
+    }
+
+    function renderStorageMigrationProgress(el, status) {
+        const state = status?.state;
+        if (!state || !state.perUser) {
+            el.text(t`Migration in progress. This may take several minutes.`);
+            return;
+        }
+        const handles = Object.keys(state.perUser);
+        const total = handles.length;
+        const doneCount = handles.filter(h => state.perUser[h]?.status === 'done').length;
+        const failedCount = handles.filter(h => state.perUser[h]?.status === 'failed').length;
+
+        const lines = [];
+        const headerParts = [
+            `${t`Target:`} ${state.targetMode}`,
+            `${t`Started:`} ${state.startedAt}`,
+        ];
+        if (typeof state.staleSeconds === 'number') {
+            headerParts.push(`${t`last progress`} ${state.staleSeconds}s`);
+        }
+        lines.push(headerParts.join('  ·  '));
+        lines.push(`${t`Progress:`} ${doneCount}/${total} ${t`done`}${failedCount > 0 ? `, ${failedCount} ${t`failed`}` : ''}`);
+        lines.push('');
+
+        handles.forEach((handle, idx) => {
+            const entry = state.perUser[handle] ?? { status: 'pending' };
+            const indent = `[${idx + 1}/${total}] ${handle}`;
+            if (entry.status === 'done') {
+                const counts = formatStorageMigrationCounts(entry.counts);
+                lines.push(`${indent}  ${t`done`}   ${counts}`);
+            } else if (entry.status === 'failed') {
+                lines.push(`${indent}  ${t`failed`}   ${entry.error || ''}`);
+                if (entry.counts) {
+                    lines.push(`    ${t`so far:`} ${formatStorageMigrationCounts(entry.counts)}`);
+                }
+            } else if (entry.status === 'in_flight') {
+                const stage = entry.stage ? ` ${entry.stage}` : ` ${t`starting`}`;
+                lines.push(`${indent}  ${t`in flight`}${stage}`);
+                if (entry.counts) {
+                    lines.push(`    ${t`so far:`} ${formatStorageMigrationCounts(entry.counts)}`);
+                }
+            } else {
+                lines.push(`${indent}  ${t`pending`}`);
+            }
+        });
+        el.text(lines.join('\n'));
+    }
+
+    function startStorageMigrationProgressPolling(template, { onIdle = null, intervalMs = 1000 } = {}) {
+        const resultEl = template.find('.storageBackendResult');
+        let stopped = false;
+        let timer = null;
+        const poll = async () => {
+            if (stopped) return;
+            try {
+                const status = await fetchStorageBackendStatus();
+                if (stopped) return;
+                renderStorageMigrationProgress(resultEl, status);
+                if (!status.migrationInProgress && typeof onIdle === 'function') {
+                    onIdle(status);
+                    return;
+                }
+            } catch (err) {
+                console.warn('Storage migration progress poll failed:', err);
+            } finally {
+                if (!stopped) timer = setTimeout(poll, intervalMs);
+            }
+        };
+        timer = setTimeout(poll, intervalMs);
+        return () => {
+            stopped = true;
+            if (timer != null) clearTimeout(timer);
+        };
+    }
+
+    function renderStorageMigrationResult(el, result) {
+        const lines = [];
+        if (typeof result.durationMs === 'number') {
+            lines.push(`${t`Duration:`} ${result.durationMs}ms`);
+        }
+        if (result.message) {
+            lines.push(result.message);
+        }
+        if (result.configPersisted === false && result.configPersistError) {
+            lines.push(t`Could not save to config.yaml: ${result.configPersistError}`);
+        }
+        if (result.perUser) {
+            lines.push('');
+            for (const [handle, stats] of Object.entries(result.perUser)) {
+                if (stats?.error) {
+                    lines.push(`${handle}: FAIL ${stats.error}`);
+                } else {
+                    const counts = [
+                        `chats=${stats.chats ?? 0}`,
+                        `chat_states=${stats.chat_states ?? 0}`,
+                        `settings=${stats.settings ?? 0}`,
+                        `presets=${stats.presets ?? 0}`,
+                        `preset_states=${stats.preset_states ?? 0}`,
+                        `worlds=${stats.worlds ?? 0}`,
+                        `named_docs=${stats.named_docs ?? 0}`,
+                        `groups=${stats.groups ?? 0}`,
+                        `stats=${stats.stats ?? 0}`,
+                    ].join(' ');
+                    const verifyMark = stats.verified ? 'OK' : 'UNVERIFIED';
+                    lines.push(`${handle}: ${verifyMark} ${counts}`);
+                    if (stats.backupPath) {
+                        lines.push(`  backup: ${stats.backupPath}`);
+                    }
+                }
+            }
+        }
+        el.text(lines.join('\n'));
+    }
+
+    async function renderStorageBackend() {
+        const section = template.find('.storageBackendTab');
+        const currentEl = section.find('.storageBackendCurrentMode');
+        const readOnlyEl = section.find('.storageBackendReadOnly');
+        const lastEl = section.find('.storageBackendLastMigration');
+        const targetRadios = section.find('.storageBackendTargetMode');
+        const migrateButton = section.find('.storageBackendMigrateButton');
+
+        currentEl.text(t`Loading...`);
+        readOnlyEl.text(t`Loading...`);
+        lastEl.text(t`Loading...`);
+        targetRadios.prop('disabled', true).prop('checked', false);
+        migrateButton.addClass('disabled').prop('disabled', true);
+        updateStorageBackendDbConfigVisibility(section, '');
+
+        try {
+            const status = await fetchStorageBackendStatus();
+            currentEl.text(status.currentMode || '-');
+            readOnlyEl.text(status.readOnly ? t`yes` : t`no`);
+            lastEl.text(status.lastMigration || t`(none)`);
+
+            // Enable every radio except the one matching the current mode (no self-migration).
+            targetRadios.each(function () {
+                const isCurrent = String($(this).val()) === String(status.currentMode);
+                $(this).prop('disabled', isCurrent);
+            });
+            migrateButton.removeClass('disabled').prop('disabled', false);
+
+            if (status.migrationInProgress) {
+                migrateButton.addClass('disabled').prop('disabled', true);
+                renderStorageMigrationProgress(section.find('.storageBackendResult'), status);
+                // Poll until the in-flight migration (started in another tab,
+                // or from the CLI on the same host) completes; the onIdle hook
+                // re-renders the dashboard once the server flips back to idle.
+                const stopPolling = startStorageMigrationProgressPolling(template, {
+                    onIdle: async () => {
+                        stopPolling();
+                        await renderStorageBackend();
+                    },
+                });
+            }
+        } catch (err) {
+            console.error('Failed to load storage backend status:', err);
+            currentEl.text('-');
+            readOnlyEl.text('-');
+            lastEl.text('-');
+            toastr.error(t`Failed to load storage backend status.`);
+        }
+    }
+
+    async function renderStorageManagement() {
+        const container = template.find('.storageManagementTab')[0];
+        const picker = container.querySelector('.storageInspectorAdminUserPicker');
+        const searchInput = container.querySelector('.storageInspectorAdminUserSearch');
+        const inspectorMount = container.querySelector('.storageInspectorAdminInspectorContainer');
+
+        // 加载用户列表:复用 /api/users/overview(admin only · 已返回 storageBytes)
+        picker.innerHTML = '<div class="storageInspectorLoadingRow"></div>'.repeat(3);
+        let overview;
+        try {
+            const res = await fetch('/api/users/overview', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({}),
+            });
+            if (!res.ok) throw new Error('failed');
+            overview = await res.json();
+        } catch (err) {
+            picker.innerHTML = `<div class="storageInspectorError">${t`Failed to load users.`}</div>`;
+            return;
+        }
+
+        let currentTarget = null;
+
+        function selectTarget(target, label) {
+            if (currentTarget === target) return;
+            currentTarget = target;
+            // 高亮
+            picker.querySelectorAll('.storageInspectorAdminUserRow').forEach(row => {
+                row.classList.toggle('storageInspectorAdminUserRowActive', row.dataset.target === target);
+            });
+            // Mount Inspector(replace)
+            inspectorMount.innerHTML = '';
+            const c = document.createElement('div');
+            inspectorMount.appendChild(c);
+            mountStorageInspector({ kind: 'any', target }, c);
+        }
+
+        function renderPicker(filter) {
+            picker.innerHTML = '';
+            // Virtual aggregate row
+            const aggregateRow = document.createElement('div');
+            aggregateRow.className = 'storageInspectorAdminUserRow storageInspectorAdminUserAggregate';
+            aggregateRow.dataset.target = '__all__';
+            aggregateRow.innerHTML = '<i class="fa-fw fa-solid fa-star"></i> <span data-i18n="* All Users *">* All Users *</span>';
+            aggregateRow.addEventListener('click', () => selectTarget('__all__', '* All Users *'));
+            picker.appendChild(aggregateRow);
+
+            // Per-user rows
+            const users = (overview.users ?? [])
+                .filter(u => !filter || u.handle.toLowerCase().includes(filter));
+            for (const u of users) {
+                const row = document.createElement('div');
+                row.className = 'storageInspectorAdminUserRow';
+                row.dataset.target = u.handle;
+                row.innerHTML = `
+                    <i class="fa-fw fa-solid fa-user"></i>
+                    <span class="storageInspectorAdminUserHandle">${$('<div/>').text(u.handle).html()}</span>
+                    <span class="storageInspectorAdminUserSize">${humanFileSize(u.storageBytes ?? 0)}</span>
+                    ${u.admin ? '<span class="storageInspectorAdminUserAdminBadge" data-i18n="(admin)">(admin)</span>' : ''}
+                    ${u.enabled === false ? '<span class="storageInspectorAdminUserDisabledBadge" data-i18n="(disabled)">(disabled)</span>' : ''}
+                `;
+                row.addEventListener('click', () => selectTarget(u.handle, u.handle));
+                picker.appendChild(row);
+            }
+        }
+
+        renderPicker('');
+        searchInput.addEventListener('input', (ev) => {
+            renderPicker(ev.target.value.toLowerCase().trim());
+        });
+    }
+
     async function renderUsers() {
         const users = await getUsers();
         template.find('.usersList').empty();
@@ -2770,11 +3348,76 @@ async function openAdminPanel() {
             renderRuntimeConfig();
         } else if (target === 'announcementsTab') {
             renderAnnouncements();
+        } else if (target === 'storageBackendTab') {
+            renderStorageBackend();
+        } else if (target === 'storageManagementTab') {
+            renderStorageManagement();
         }
     });
 
     template.find('.overviewRefreshButton').on('click', renderOverview);
     template.find('.refreshServerPluginsButton').on('click', renderServerPlugins);
+    template.find('.storageBackendRefreshButton').on('click', renderStorageBackend);
+
+    template.find('.storageBackendTargetMode').on('change', function () {
+        updateStorageBackendDbConfigVisibility(template, String($(this).val() || ''));
+    });
+
+    template.find('.storageBackendMigrateButton').on('click', async function () {
+        const button = $(this);
+        if (button.hasClass('disabled')) {
+            return;
+        }
+
+        const targetMode = String(template.find('.storageBackendTargetMode:checked').val() || '');
+        if (!targetMode) {
+            toastr.warning(t`Select a target backend mode.`);
+            return;
+        }
+
+        const dbCreds = collectStorageBackendDbCreds(template, targetMode);
+
+        const confirmed = await callGenericPopup(
+            t`Migrate ALL user data to ${targetMode}? A backup will be saved permanently under the data-root _storage-migrations directory. This may take several minutes for large installs and the server will reject writes until it finishes.`,
+            POPUP_TYPE.CONFIRM,
+            '',
+            { okButton: t`Migrate Now`, cancelButton: t`Cancel`, wide: false, large: false },
+        );
+        if (confirmed !== POPUP_RESULT.AFFIRMATIVE) {
+            return;
+        }
+
+        const label = button.find('.storageBackendMigrateButtonLabel');
+        const originalLabel = label.text();
+        const resultEl = template.find('.storageBackendResult');
+
+        button.addClass('disabled').prop('disabled', true);
+        label.text(t`Migration in progress, do not refresh...`);
+        resultEl.text(t`Migration in progress. This may take several minutes.`);
+
+        const stopPolling = startStorageMigrationProgressPolling(template);
+        try {
+            const response = await triggerStorageBackendMigration(targetMode, dbCreds);
+            stopPolling();
+            if (response.ok && response.data?.ok) {
+                toastr.success(t`Migration complete.`);
+                renderStorageMigrationResult(resultEl, response.data);
+            } else {
+                toastr.error(response.data?.message || t`Migration failed for one or more users. Source backend retained.`);
+                renderStorageMigrationResult(resultEl, response.data || { message: t`Migration failed.` });
+            }
+        } catch (err) {
+            stopPolling();
+            console.error('Storage migration request failed:', err);
+            toastr.error(err.message || t`Migration failed.`);
+            resultEl.text(String(err.message || err));
+        } finally {
+            stopPolling();
+            label.text(originalLabel);
+            // Refresh status — this also re-disables the radio matching the new current mode.
+            await renderStorageBackend();
+        }
+    });
 
     template.find('.saveAuthQuotaSettingsButton').on('click', async () => {
         const payload = collectAuthSettingsForm();

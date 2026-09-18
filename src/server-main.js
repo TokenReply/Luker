@@ -80,11 +80,11 @@ import {
     getCookieSecret,
     getCookieSessionName,
     ensurePublicDirectoriesExist,
+    getUserDirectories,
     getUserDirectoriesList,
     migrateSystemPrompts,
     migrateUserData,
     requireLoginMiddleware,
-    requireAdminMiddleware,
     enforceUserQuotaMiddleware,
     setUserDataMiddleware,
     shouldRedirectToLogin,
@@ -93,7 +93,10 @@ import {
     verifySecuritySettings,
     loginPageMiddleware,
     migratePublicOverrides,
+    isRequestAdmin,
 } from './users.js';
+import { initStorage, getStorageEngine } from './storage/index.js';
+import { maybeFailFast } from './storage/fail-fast.js';
 
 import getWebpackServeMiddleware from './middleware/webpack-serve.js';
 import basicAuthMiddleware from './middleware/basicAuth.js';
@@ -106,8 +109,10 @@ import cacheBuster from './middleware/cacheBuster.js';
 import corsProxyMiddleware from './middleware/corsProxy.js';
 import hostWhitelistMiddleware from './middleware/hostWhitelist.js';
 import userCssMiddleware from './middleware/userCss.js';
+import { storageErrorHandler } from './middleware/storage-errors.js';
 import {
     getVersion,
+    checkRemoteVersion,
     color,
     removeColorFormatting,
     getSeparator,
@@ -115,8 +120,10 @@ import {
     setupLogLevel,
     setWindowTitle,
     getConfigValue,
+    ensureDirectory,
 } from './util.js';
 import { installLogCapture } from './log-capture.js';
+import { getBufferForHandle as getInspectorBufferForHandle } from './request-inspector.js';
 import {
     UPLOADS_DIRECTORY,
     SERVER_PLUGINS_DIRECTORY,
@@ -126,15 +133,20 @@ import {
 
 // Routers
 import { router as usersPublicRouter } from './endpoints/users-public.js';
+import { router as syncRouter } from './endpoints/sync.js';
+import { syncInProgressMiddleware } from './sync/in-progress-gate.js';
+import { router as storageHealthRouter } from './endpoints/storage-health.js';
 import { init as statsInit, onExit as statsOnExit } from './endpoints/stats.js';
 import { checkForNewContent } from './endpoints/content-manager.js';
 import { init as settingsInit } from './endpoints/settings.js';
 import { ServerStartup, setupPrivateEndpoints } from './server-startup.js';
-import { initWsProxy } from './ws-proxy.js';
+import { verifyWsTicket } from './ws-ticket-router.js';
+import { createDeliveryServer } from './ws-delivery.js';
 import { diskCache } from './endpoints/characters.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
 import { initializeAllUserMetadata } from './endpoints/image-metadata.js';
+import { applyPendingSafeMode } from './safe-mode.js';
 
 // Work around a node v20.0.0, v20.1.0, and v20.2.0 bug. The issue was fixed in v20.3.0.
 // https://github.com/nodejs/node/issues/47822#issuecomment-1564708870
@@ -166,6 +178,10 @@ http.globalAgent = new http.Agent({ keepAlive: cliArgs.enableKeepAlive });
 https.globalAgent = new https.Agent({ keepAlive: cliArgs.enableKeepAlive });
 
 const app = express();
+// Root for Luker-shipped scaffolding (e.g. bundled skills under
+// default/skills/global/). Endpoints that consume bundled content read it
+// via req.app.get('lukerDefaultRoot') so tests can override per-request.
+app.set('lukerDefaultRoot', path.join(serverDirectory, 'default'));
 app.use(helmet({
     contentSecurityPolicy: false,
 }));
@@ -178,7 +194,7 @@ app.use((_, res, next) => {
 app.use(compression({
     filter: (req, res) => {
         const contentType = String(res.getHeader('Content-Type') || '');
-        if (contentType.includes('text/event-stream')) {
+        if (contentType.includes('text/event-stream') || contentType.includes('application/x-ndjson')) {
             return false;
         }
         return compression.filter(req, res);
@@ -283,7 +299,25 @@ if (!cliArgs.disableCsrf) {
             req.session.csrfToken = token;
         },
         skipCsrfProtection: (req) => {
-            return cliArgs.enableCorsProxy ? /^\/proxy\//.test(req.path) : false;
+            // CORS proxy passthroughs were the original carve-out.
+            if (cliArgs.enableCorsProxy && /^\/proxy\//.test(req.path)) return true;
+            // LAN sync `/session/*` is the cross-peer protocol: those
+            // routes either authenticate via bearer token (`requireSyncToken`)
+            // or via the user's basic-auth credentials forwarded by the
+            // initiating peer (`/session/offer`). CSRF protection assumes
+            // browser-driven cross-site attacks, which doesn't apply when
+            // every legitimate caller is another Luker server's fetch()
+            // (with no shared cookie jar). Without this carve-out, a server-
+            // side `/pair/accept` call to the peer's `/session/offer` is
+            // rejected with "Invalid CSRF token" — the peer has no way to
+            // know the initiator's session-bound token.
+            //
+            // Limited to `/api/sync/v1/session/*` deliberately: the admin
+            // routes (`/peers`, `/pair/start`, `/pair/accept`, etc.) are
+            // browser-driven from the user's own page and remain CSRF-
+            // gated.
+            if (/^\/api\/sync\/v1\/session\//.test(req.path)) return true;
+            return false;
         },
         size: 32,
     });
@@ -359,12 +393,132 @@ app.use(webpackMiddleware);
 app.use(userCssMiddleware);
 app.use(express.static(path.join(serverDirectory, 'public')));
 
+// Tokenizer libs and data — let the browser run tokenization directly instead
+// of going through /api/tokenizers/* for every count. Read-only static assets.
+app.use('/lib/tokenizers/web-tokenizers', express.static(
+    path.join(serverDirectory, 'node_modules/@agnai/web-tokenizers/lib'),
+    { maxAge: '7d', immutable: true },
+));
+app.use('/lib/tokenizers/js-tiktoken', express.static(
+    path.join(serverDirectory, 'node_modules/js-tiktoken/dist'),
+    { maxAge: '7d', immutable: true },
+));
+app.use('/tokenizers', express.static(
+    path.join(serverDirectory, 'src/tokenizers'),
+    { maxAge: '7d', immutable: true },
+));
+
+// js-tiktoken's chunk module does `import base64 from 'base64-js'` (bare specifier),
+// which browsers can't resolve without an import map or bundler. Synthesize a
+// single-file ESM that inlines base64-js as an IIFE shim. Computed once, cached
+// in memory, auto-updates when js-tiktoken / base64-js change on disk.
+let __tiktokenBundle = null;
+function getTiktokenBundle() {
+    if (__tiktokenBundle) return __tiktokenBundle;
+    const distDir = path.join(serverDirectory, 'node_modules/js-tiktoken/dist');
+    const chunkName = fs.readdirSync(distDir).find(f => f.startsWith('chunk-') && f.endsWith('.js'));
+    if (!chunkName) throw new Error('Could not locate js-tiktoken chunk file');
+    const base64js = fs.readFileSync(path.join(serverDirectory, 'node_modules/base64-js/index.js'), 'utf8');
+    let chunk = fs.readFileSync(path.join(distDir, chunkName), 'utf8');
+    const shim = `const base64 = (() => { const exports = {}; const module = { exports };\n${base64js}\nreturn module.exports; })();`;
+    chunk = chunk.replace(/^import base64 from 'base64-js';/m, shim);
+    __tiktokenBundle = chunk;
+    return __tiktokenBundle;
+}
+app.get('/lib/tokenizers/js-tiktoken-bundle.js', (_req, res) => {
+    try {
+        res.type('application/javascript')
+            .set('Cache-Control', 'public, max-age=3600, must-revalidate')
+            .send(getTiktokenBundle());
+    } catch (err) {
+        console.error('Failed to synthesize js-tiktoken bundle:', err);
+        res.status(500).type('text/plain').send('// js-tiktoken bundle synthesis failed: ' + err.message);
+    }
+});
+
+// @agnai/sentencepiece-js ships pure CommonJS (`var fs = require('fs')` and
+// `exports.SentencePieceProcessor = ...`), which browsers can't load natively.
+// Wrap the raw dist in an ESM module with local `require`/`exports`/`module`/
+// `__filename`/`__dirname` shims. The NODE-only branches inside Emscripten's
+// init never execute in browser, so the fs stub never gets called.
+let __sentencepieceBundle = null;
+function getSentencepieceBundle() {
+    if (__sentencepieceBundle) return __sentencepieceBundle;
+    const src = fs.readFileSync(
+        path.join(serverDirectory, 'node_modules/@agnai/sentencepiece-js/dist/index.js'),
+        'utf8',
+    );
+    const wrapped = [
+        '// Auto-synthesized ESM wrapper around @agnai/sentencepiece-js CommonJS dist.',
+        '// __spFileCache lets the adapter pre-stash model bytes by URL, so the inner',
+        '// `.load(url)` -> `fs__namespace.readFileSync(url)` sync call resolves to a',
+        '// real buffer instead of throwing.',
+        'const __spFileCache = new Map();',
+        'const __fsShim = {',
+        '    readFileSync(url) {',
+        '        const buf = __spFileCache.get(url);',
+        '        if (!buf) throw new Error("sentencepiece-js fs shim: no cached buffer for " + url + " — adapter must prefetch via __spFileCache.set() before sp.load()");',
+        '        return buf;',
+        '    },',
+        '};',
+        'const exports = {};',
+        'const module = { exports };',
+        'const __filename = "";',
+        'const __dirname = "";',
+        'const require = (id) => {',
+        '    if (id === "fs") return __fsShim;',
+        // Emscripten boilerplate at index.js:93 dereferences require("url").URL
+        // when `typeof document === "undefined"` (module-worker scope). Without
+        // this, sentencepiece init throws "require(...).URL is not a constructor"
+        // inside the worker and every encode call silently rejects.
+        '    if (id === "url") return { URL };',
+        '    if (id === "path" || id === "module") return {};',
+        '    throw new Error("sentencepiece-js bundle: unshimmed require(" + JSON.stringify(id) + ")");',
+        '};',
+        src,
+        'const __SP_Processor = exports.SentencePieceProcessor;',
+        'const __SP_cleanText = exports.cleanText;',
+        'export { __SP_Processor as SentencePieceProcessor, __SP_cleanText as cleanText, __spFileCache };',
+        'export default exports.default ?? exports;',
+    ].join('\n');
+    __sentencepieceBundle = wrapped;
+    return __sentencepieceBundle;
+}
+app.get('/lib/tokenizers/sentencepiece-js-bundle.js', (_req, res) => {
+    try {
+        res.type('application/javascript')
+            .set('Cache-Control', 'public, max-age=3600, must-revalidate')
+            .send(getSentencepieceBundle());
+    } catch (err) {
+        console.error('Failed to synthesize sentencepiece-js bundle:', err);
+        res.status(500).type('text/plain').send('// sentencepiece-js bundle synthesis failed: ' + err.message);
+    }
+});
+
 // Public API
 app.use('/api/users', usersPublicRouter);
+// Public storage probe: mounted BEFORE requireLoginMiddleware so external
+// monitors (k8s, load balancers, uptime checks) can poll without
+// credentials. Returns engine kind + latency on success, 503 on ping failure.
+app.use('/api/storage', storageHealthRouter);
+
+// LAN-sync protocol. Mounted alongside the public router so peer-to-peer
+// session traffic (`/session/*`, bearer-token auth) is reachable without a
+// logged-in browser cookie. Basic auth still applies to `/health` via the
+// upstream middleware; the `isBasicAuthExemptRequest` patch lets the
+// `/session/*` paths through on their own token.
+app.use('/api/sync/v1', syncRouter);
 
 // Everything below this line requires authentication
 app.use(requireLoginMiddleware);
 app.use(enforceUserQuotaMiddleware);
+
+// LAN-sync write-gate (spec §4.4). Returns HTTP 409 from user-initiated
+// save endpoints (`/api/chats/save`, `/api/settings/save`, etc.) while a
+// sync is mid-flight for the same user. Mounted AFTER the sync router
+// so /api/sync/v1/* is unaffected, and AFTER requireLoginMiddleware so
+// the middleware can read `request.user.profile.handle`.
+app.use(syncInProgressMiddleware());
 app.post('/api/ping', (request, response) => {
     if (request.query.extend && request.session) {
         request.session.touch = Date.now();
@@ -373,25 +527,80 @@ app.post('/api/ping', (request, response) => {
     response.sendStatus(204);
 });
 
-// Debug export endpoints
-app.get('/api/debug/backend-logs', requireAdminMiddleware, (_request, response) => {
-    response.json(backendLogBuffer);
-});
+// Debug export endpoint.
+// One-shot bundle export for troubleshooting: assembles every payload on the
+// server so the browser never has to stringify the full ring buffer. The client
+// posts its frontend-only fields (console logs, perf marks, UA/viewport, etc.)
+// and gets back a single attachment combining everything below, with secrets
+// redacted in one place.
+const DEBUG_EXPORT_REDACT_PATTERNS = [
+    { pattern: /sk-[a-zA-Z0-9]{20,}/g, replacement: 'sk-***REDACTED***' },
+    { pattern: /Bearer\s+[a-zA-Z0-9\-_.]{20,}/g, replacement: 'Bearer ***REDACTED***' },
+    { pattern: /(api[_-]?key|apikey|token|secret|password|passwd)\s*[=:]\s*["']?[^\s"',&]+/gi, replacement: '$1=***REDACTED***' },
+    { pattern: /eyJ[a-zA-Z0-9\-_]{20,}\.[a-zA-Z0-9\-_]{20,}\.[a-zA-Z0-9\-_]{20,}/g, replacement: '***JWT-REDACTED***' },
+    { pattern: /\b[a-f0-9]{40,}\b/gi, replacement: '***HEX-TOKEN-REDACTED***' },
+];
 
-app.get('/api/debug/export', requireAdminMiddleware, async (request, response) => {
+function redactDebugExportString(input) {
+    let out = String(input);
+    for (const { pattern, replacement } of DEBUG_EXPORT_REDACT_PATTERNS) {
+        out = out.replace(pattern, replacement);
+    }
+    return out;
+}
+
+function redactDebugExportValue(value) {
+    if (typeof value === 'string') return redactDebugExportString(value);
+    if (Array.isArray(value)) return value.map(redactDebugExportValue);
+    if (value && typeof value === 'object') {
+        const cleaned = {};
+        for (const [k, v] of Object.entries(value)) cleaned[k] = redactDebugExportValue(v);
+        return cleaned;
+    }
+    return value;
+}
+
+app.post('/api/debug/export', (request, response) => {
+    const handle = String(request?.user?.profile?.handle || '');
+    const isAdmin = isRequestAdmin(request);
+    const client = (request.body && typeof request.body === 'object') ? request.body : {};
+
     const bundle = {
         exportedAt: new Date().toISOString(),
-        backendLogs: backendLogBuffer,
-        runtime: {
+        scope: isAdmin ? 'admin' : 'user',
+        client: {
+            userAgent: typeof client.userAgent === 'string' ? client.userAgent : '',
+            viewport: client.viewport && typeof client.viewport === 'object' ? client.viewport : null,
+            devicePixelRatio: client.devicePixelRatio ?? null,
+            platform: typeof client.platform === 'string' ? client.platform : '',
+            language: typeof client.language === 'string' ? client.language : '',
+            online: typeof client.online === 'boolean' ? client.online : null,
+            connectionType: typeof client.connectionType === 'string' ? client.connectionType : '',
+            memoryGB: client.memoryGB ?? null,
+        },
+        frontendLogs: Array.isArray(client.frontendLogs) ? client.frontendLogs : [],
+        performanceMarks: Array.isArray(client.performanceMarks) ? client.performanceMarks : [],
+        performanceMeasures: Array.isArray(client.performanceMeasures) ? client.performanceMeasures : [],
+        requestInspector: handle ? getInspectorBufferForHandle(handle) : [],
+    };
+
+    if (isAdmin) {
+        bundle.backendLogs = backendLogBuffer;
+        bundle.runtime = {
             node: process.version,
             platform: process.platform,
             arch: process.arch,
             uptime: process.uptime(),
             memory: process.memoryUsage(),
             cwd: serverDirectory,
-        },
-    };
-    response.json(bundle);
+        };
+    }
+
+    const redacted = redactDebugExportValue(bundle);
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    response.setHeader('Content-Type', 'application/json; charset=utf-8');
+    response.setHeader('Content-Disposition', `attachment; filename="luker-debug-${ts}.json"`);
+    response.end(JSON.stringify(redacted, null, 2));
 });
 
 if (cliArgs.enableCorsProxy) {
@@ -404,9 +613,18 @@ if (cliArgs.enableCorsProxy) {
     });
 }
 
-// File uploads
+// File uploads — re-ensure destination per request so the upload doesn't
+// ENOENT if the directory is removed after process start.
 const uploadsPath = path.join(cliArgs.dataRoot, UPLOADS_DIRECTORY);
-app.use(multer({ dest: uploadsPath, limits: { fieldSize: 500 * 1024 * 1024 } }).single('avatar'));
+app.use(multer({
+    storage: multer.diskStorage({
+        destination: (_req, _file, cb) => {
+            ensureDirectory(uploadsPath);
+            cb(null, uploadsPath);
+        },
+    }),
+    limits: { fieldSize: 500 * 1024 * 1024 },
+}).single('avatar'));
 app.use(multerMonkeyPatch);
 
 app.get('/version', async function (_, response) {
@@ -414,7 +632,21 @@ app.get('/version', async function (_, response) {
     response.send(data);
 });
 
+app.post('/api/system/update-check', async function (_, response) {
+    const data = await checkRemoteVersion();
+    response.send(data);
+});
+
 setupPrivateEndpoints(app);
+
+// Storage-layer typed errors (StorageReadOnlyError / ConflictError /
+// NotFoundError) thrown or forwarded by any of the routers above are mapped
+// to clean HTTP responses here. Must come AFTER all route mounts and BEFORE
+// `apply404Middleware` (which is registered by `.then(apply404Middleware)`
+// after `preSetupTasks`) so unhandled errors don't fall through to a generic
+// 500. Anything not recognized is passed through to Express's default error
+// handler.
+app.use(storageErrorHandler);
 
 /**
  * Tasks that need to be run before the server starts listening.
@@ -430,26 +662,52 @@ async function preSetupTasks() {
         const date = new Date(version.commitDate);
         const localDate = date.toLocaleString('en-US', { timeZoneName: 'short' });
         console.log(`Running '${version.gitBranch}' (${version.gitRevision}) - ${localDate}`);
-        if (!version.isLatest && ['staging', 'release'].includes(version.gitBranch)) {
-            console.log('INFO: A newer tagged Luker version is available.');
-            console.log('      Pull latest tags/changes to update.');
-        }
+        checkRemoteVersion().then((remoteData) => {
+            if (!remoteData.isLatest && ['staging', 'release'].includes(version.gitBranch)) {
+                console.log('INFO: A newer tagged Luker version is available.');
+                console.log('      Pull latest tags/changes to update.');
+            }
+        });
     }
     console.log();
 
     const directories = await getUserDirectoriesList();
+
+    // Schema migrations must complete before downstream readers run, because
+    // diskCache.verify / initializeAllUserMetadata / settingsInit / statsInit
+    // all consume whatever shape these migrations leave behind.
     await migrateGroupChatsMetadataFormat(directories);
+
+    // Content seeding can add new characters/worlds; finish before the
+    // metadata/cache stages scan those directories.
     await checkForNewContent(directories);
-    await diskCache.verify(directories);
+
     migrateFlatSecrets(directories);
     cleanUploads();
     migrateAccessLog();
 
-    await settingsInit();
-    await statsInit();
+    // IO-bound, mutually-independent: each touches disjoint state
+    // (diskCache → character PNGs, settingsInit → settings backups,
+    // statsInit → stats DB, initializeAllUserMetadata → avatar metadata).
+    // Running serially on Android wastes hundreds of ms per user; the JS
+    // event loop happily interleaves these fs reads.
+    await Promise.all([
+        diskCache.verify(directories),
+        settingsInit(),
+        statsInit(),
+        initializeAllUserMetadata(directories),
+    ]);
 
-    // Initialize image metadata
-    await initializeAllUserMetadata(directories);
+    // If the native launcher's boot watchdog left a sentinel (i.e. the
+    // previous launch never produced a successful /api/ping), expand each
+    // user's `disabledExtensions` to cover every third-party extension on
+    // disk before any client connects. Re-enabling happens one-by-one from
+    // the regular extensions UI.
+    try {
+        await applyPendingSafeMode(globalThis.DATA_ROOT);
+    } catch (err) {
+        console.warn('safe-mode: failed to apply pending sentinel', err?.message || err);
+    }
 
     const cleanupPlugins = await loadPlugins(app, SERVER_PLUGINS_DIRECTORY);
     const consoleTitle = process.title;
@@ -528,12 +786,17 @@ async function preSetupTasks() {
  * @returns {Promise<void>}
  */
 async function postSetupTasks(result) {
-    // Initialize WebSocket proxy for stable long-running requests.
-    // The upgrade itself is gated by a single-use ticket minted via
-    // POST /api/ws-ticket (mounted in setupPrivateEndpoints), so the WS
-    // channel is the auth boundary. See src/ws-proxy.js + docs.
+    // Mount the WS delivery layer. Every /api/ws-delivery upgrade must
+    // carry a single-use ticket via `Sec-WebSocket-Protocol:
+    // luker-ws-ticket.<ticket>`. Tickets are minted on
+    // `POST /api/ws-ticket` (see wsTicketRouter mount in server-startup.js)
+    // which is gated by the full HTTP middleware stack — Basic Auth,
+    // cookieSession, setUserData, requireLogin, CSRF — so the WS channel
+    // is trusted the moment the upgrade completes.
     if (result.servers && result.servers.length > 0) {
-        initWsProxy(result.servers, app);
+        for (const server of result.servers) {
+            createDeliveryServer({ httpServer: server, verifyTicket: verifyWsTicket });
+        }
     }
 
     const browserLaunchHostname = await cliArgs.getBrowserLaunchHostname(result);
@@ -660,6 +923,37 @@ initUserStorage(globalThis.DATA_ROOT)
     .then(migrateSystemPrompts)
     .then(migratePublicOverrides)
     .then(verifySecuritySettings)
+    .then(() => initStorage({
+        mode: getConfigValue('storage.mode', 'fs'),
+        directoriesByHandle: getUserDirectories,
+        mysql: getConfigValue('storage.mysql', null),
+        postgres: getConfigValue('storage.postgres', null),
+        acquireTimeoutMs: getConfigValue('storage.acquireTimeoutMs', 30000),
+        retries: { transient: getConfigValue('storage.retries.transient', 3) },
+    }))
+    // Optional crash-on-boot: when storage.failFast=true, ping the engine
+    // once and exit(1) on failure so the server doesn't accept traffic on a
+    // broken storage stack. Default is false (lazy connect).
+    .then(() => maybeFailFast(getStorageEngine(), getConfigValue('storage.failFast', false)))
+    // Cross-mode restore scratch sweep — best-effort, runs in the background
+    // so a slow disk doesn't block server start. Removes _xrestore_<id>
+    // dirs under <dataRoot>/_storage-migrations/ older than 24h (left over
+    // when a previous cross-mode restore was SIGKILL'd mid-run).
+    .then(() => {
+        import('./storage/migration/gc-scratch.js')
+            .then(({ gcScratch }) => gcScratch({
+                dataRoot: globalThis.DATA_ROOT,
+                maxAgeMs: 24 * 3600 * 1000,
+            }))
+            .then((counts) => {
+                if (counts.scanned > 0) {
+                    console.info(`[gc-scratch] swept ${counts.removed}/${counts.scanned} stale scratch dirs (kept ${counts.kept}, errors ${counts.errors})`);
+                }
+            })
+            .catch((err) => {
+                console.warn('[gc-scratch] sweep failed (non-fatal):', err?.message || err);
+            });
+    })
     .then(preSetupTasks)
     .then(apply404Middleware)
     .then(() => new ServerStartup(app, cliArgs).start())

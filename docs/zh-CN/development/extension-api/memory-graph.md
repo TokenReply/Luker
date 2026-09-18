@@ -84,6 +84,118 @@ orchestrator 的 `memory_*` loop 工具会把 `null` 会话翻译成 `ToolError(
 
 `getMemoryGraphReadApi(store, context)` 与 `getMemoryGraphWriteApi(store, context)` 仍然导出，供已经持有 store 引用的内部调用方使用（例如原生 `chooseRecallRoute` 流水线）。第三方扩展应优先使用 `openSession` —— 会话外观把 store 加载、空聊天兜底、通过 Luker 标准 extension api 的注册都收在了一处。
 
+## 角色级 override 访问器
+
+除了 `openSession`，`'memory-graph'` 这个 extension api 还发布了六个访问器，给其他插件用于读取或写入活动角色卡上的 character-bound override。CardApp 的 `ctx.getMemoryGraphSchema` / `setMemoryGraphSchema` / `setMemoryGraphAdvanced`，以及 CardApp Studio 的工具 `character_get_memory_graph` / `character_update_memory_graph_schema` / `character_update_memory_graph_advanced` 都走这同一套接口。
+
+```js
+const mg = ctx.getExtensionApi('memory-graph');
+if (!mg) { /* 记忆图未安装 */ return; }
+
+const schemaInfo = mg.getSchemaScopeInfo(ctx);
+const advancedInfo = mg.getAdvancedScopeInfo(ctx);
+
+await mg.persistCharacterSchemaOverride(ctx, avatar, schema);
+await mg.removeCharacterSchemaOverride(ctx, avatar);
+
+await mg.persistCharacterAdvancedOverride(ctx, avatar, advancedSettings);
+await mg.removeCharacterAdvancedOverride(ctx, avatar);
+```
+
+| 方法 | 返回 | 用途 |
+| --- | --- | --- |
+| `getSchemaScopeInfo(ctx, settings?)` | `{ avatar, hasAvatar, characterName, hasOverride, scope, schema }` | 解析活动角色当前生效的节点类型 schema；`scope` 字段标记是 `'character'` override 还是回退到 `'global'`。 |
+| `getAdvancedScopeInfo(ctx, settings?)` | `{ avatar, hasAvatar, characterName, hasOverride, scope, settings }` | 同样的形状，针对的是高级设置（召回布局、压缩参数等）。 |
+| `persistCharacterSchemaOverride(ctx, avatar, schema)` | `Promise<boolean>` | 把 `schema` 作为 `avatar` 的角色级 override 写入；写入前会先过 `normalizeNodeTypeSchema`。 |
+| `removeCharacterSchemaOverride(ctx, avatar)` | `Promise<boolean>` | 删除 schema override，回退到全局 schema。 |
+| `persistCharacterAdvancedOverride(ctx, avatar, advanced)` | `Promise<boolean>` | 把 `advanced` 作为角色级高级设置 override 写入；写入前会先过 `normalizeAdvancedSettings`。 |
+| `removeCharacterAdvancedOverride(ctx, avatar)` | `Promise<boolean>` | 删除高级 override，回退到全局高级设置。 |
+
+这些访问器只动角色卡（`character.data.extensions.memory_graph.{schemaOverride,advancedOverride}`），从来不修改全局记忆图设置。
+
+## 查询 API
+
+除了 `openSession` 和 override 访问器，`'memory-graph'` extension api 还发布了一组查询方法，供外部前端（例如内联消息 UI、侧栏查看器）和任何想做定向节点 / 边访问、又不想开整套 session 的扩展使用，提供对当前聊天 store 的只读、冻结访问。
+
+所有返回值都遵守 `openSession` 读面同一套 `NodeView` / `EdgeView` 冻结契约 —— 调用方永远拿不到可变的 store 引用。
+
+```js
+const mg = ctx.getExtensionApi('memory-graph');
+if (!mg) { /* 记忆图未安装 */ return; }
+
+const node = await mg.getNodeById(ctx, 'n_42');
+const nodes = await mg.getNodesByIds(ctx, ['n_42', 'n_43']);
+
+const event = await mg.findEventBySeq(ctx, 17);
+const bundle = await mg.findEventBundleBySeq(ctx, 17);
+// bundle = { event, location: NodeView|null, characters: NodeView[] }
+
+const seq = mg.getAssistantSeqForMessageIndex(ctx, messageIndex);
+const injection = mg.getCurrentInjection(ctx);
+const projection = await mg.getLastRecallProjection(ctx);
+```
+
+| 方法 | 返回 | 用途 |
+| --- | --- | --- |
+| `getNodeById(ctx, id)` | `Promise<NodeView \| null>` | 按 id 解析单个节点。 |
+| `getNodesByIds(ctx, ids)` | `Promise<Array<NodeView \| null>>` | 批量解析；返回数组与输入顺序对齐，`null` 表示该 id 缺失或非法。 |
+| `findEventBySeq(ctx, seq)` | `Promise<NodeView \| null>` | 找到 `floorRange` 覆盖 `seq` 的非归档 `event` 节点；多个范围在 `seq` 上重叠时，取 `seqTo` 最大者。 |
+| `findEventBundleBySeq(ctx, seq)` | `Promise<{ event: NodeView, location: NodeView \| null, characters: NodeView[] } \| null>` | 与 `findEventBySeq` 同一次查找，并把通过 `occurred_at` 关联的 `location_state` 与通过 `involved_in` 关联的 `character_sheet` 一起取回。 |
+| `getAssistantSeqForMessageIndex(ctx, messageIndex)` | `number \| null` | 把聊天消息索引翻译为"到 `messageIndex` 为止可抽取 assistant 消息的 1-based 计数"；`messageIndex` 之前没有可抽取的 assistant 消息时返回 `null`。 |
+| `getCurrentInjection(ctx)` | `InjectionState \| null` | 当前主流注入状态的防御性拷贝；见 [InjectionState](#injectionstate)。 |
+| `getLastRecallProjection(ctx)` | `Promise<LastRecallProjection \| null>` | 上一轮召回实际注入的 `corePacket` + `focusPacket` 文本的冻结快照；见 [LastRecallProjection](#lastrecallprojection)。 |
+
+每次查询都会针对活动 store 打开一个短生命周期的 read-api 工厂。一次性发起多次查询的调用方应改走 `openSession()` —— 一个工厂可以服务所有读取。
+
+### 读取上一轮召回投影
+
+`getLastRecallProjection(ctx)` 返回的数据与"查看最近注入"UI 按钮显示的一致 —— 就是上一轮召回时记忆图交给主聊天 prompt 的那段文本。第三方扩展想要复用与主 LLM 相同的记忆上下文时非常有用（例如内联插图生成器希望图像 prompt LLM 看到与主 LLM 相同的世界状态）。
+
+```js
+const mg = ctx.getExtensionApi('memory-graph');
+const projection = await mg?.getLastRecallProjection?.(ctx);
+if (projection) {
+    // projection.blocks.corePacket  —— always-inject 文本（持久记忆）
+    // projection.blocks.focusPacket —— 召回选中文本（markdown 表格）
+    // projection.at                 —— 召回落地时的毫秒时间戳
+}
+```
+
+runtime store 无法加载或该聊天从未跑过召回时返回 `null`。返回对象为冻结的防御性拷贝；`blocks` 的两个字段始终为字符串（packet 为空时也是空串，不会是 `undefined`）。
+
+## 变更订阅
+
+`'memory-graph'` extension api 还发布了两个观察者钩子，供想响应 store / 注入变化、又不想轮询的调用方使用。
+
+```js
+const mg = ctx.getExtensionApi('memory-graph');
+if (!mg) return;
+
+const offCommit = mg.onStoreCommit(({ chatKey }) => {
+    // store 已提交 —— 通过查询 API 重新查询最新数据。
+    // 注意：原始 store 引用不会被暴露。
+});
+
+const offInjection = mg.onInjectionChanged(state => {
+    console.log('injection settled', state.alwaysInjectIds.size, state.recallSelectedIds.size);
+});
+
+// 之后：
+offCommit();
+offInjection();
+// 或者用对称的 remover：
+mg.offStoreCommit(callback);
+```
+
+| 方法 | 回调入参 | 用途 |
+| --- | --- | --- |
+| `onStoreCommit(cb)` | `{ chatKey: string }` | 在 session 写入或召回回放提交落地之后触发；返回幂等的退订函数。 |
+| `offStoreCommit(cb)` | — | `onStoreCommit` 的对称移除；返回 `boolean`。 |
+| `onInjectionChanged(cb)` | [`InjectionState`](#injectionstate) | 主流召回流水线确定新的注入决策时触发；返回幂等的退订函数。 |
+
+监听器抛错会被捕获并日志化；一个坏订阅者无法阻塞其他订阅者。
+
+
 ## 概览
 
 记忆图扩展驱动 Luker 的长期召回 —— 它把精选后的节点池（`character_sheet`、`event`、`relationship`、……）加上每个节点的 `edge_summary` 喂给一个"路由"LLM，由它挑出下一轮要注入哪些记忆。原生流水线（`main.js` 中的 `chooseRecallRoute` / `collectRootCandidates`）通过一组内部 helper —— `buildProjectedEdges`、`getNearestVisibleAncestorId`、`formatNodeBrief` 等等 —— 构造出 LLM 输入。
@@ -198,6 +310,20 @@ interface InjectionState {
 ```
 
 注入侧的观察面。`alwaysInjectIds` 是被节点类型 `alwaysInject` 标志固定下来的节点。`recallSelectedIds` 是路由 LLM 为上一轮选中的节点。`visibleIds` 是路由 LLM 看到的候选池 —— *在召回流水线至少跑过一次之前为空*。
+
+### LastRecallProjection
+
+```ts
+interface LastRecallProjection {
+    at: number;                     // 召回落地时的毫秒时间戳
+    blocks: {
+        corePacket: string;         // always-inject 文本（持久记忆）
+        focusPacket: string;        // 召回选中文本（markdown 表格）
+    };
+}
+```
+
+上一轮召回时记忆图实际注入到主聊天 prompt 的预渲染文本。`corePacket` 承载 always-inject 节点，`focusPacket` 承载被召回选中的节点（markdown 表格形式）。两个字符串始终存在（packet 为空时也是空串）。通过 [`getLastRecallProjection`](#读取上一轮召回投影) 获取。
 
 ### SchemaSpecView
 
@@ -948,3 +1074,4 @@ if (groups.length > 0) {
 - 原生召回路径：`public/scripts/extensions/memory-graph/main.js`（`chooseRecallRoute`、`collectRootCandidates`、`expandRouteCandidates`）
 - 配套：orchestrator 通过 `getExtensionApi('memory-graph').openSession(context)` 打开一个会话，并把它挂在 `__memoryGraphSession` 上供自身的 `memory_*` loop 工具消费 —— 见 [Director 运行时](/zh-CN/features/orchestrator/director)。
 - 相关扩展 API:[插件集成](/zh-CN/development/extension-api/plugin-integration)，介绍了与其他扩展入口一并发布 `'memory-graph'` 的扩展 API 注册表。
+- 要从你的扩展往编排器注册自定义工具（memory-graph 自己就是这样发布它的读 / 写工具的），参见 [编排器工具 API](./orchestrator-tools.md)。

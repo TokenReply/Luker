@@ -88,23 +88,24 @@ loop.finalize -> out
 关键字段：
 
 - **Loop 系统提示词**:Agent 的角色与任务说明。要明确告诉它「何时该调 `finalize`」——多数翻车都来自 agent 不知道何时收尾。
-- **Loop 最大轮次**（默认 20，上限 50）：一轮 = 一次 LLM 请求 + 处理它返回的 tool call。
+- **Loop 最大轮次**（默认 20）：一轮 = 一次 LLM 请求 + 处理它返回的 tool call。
 - **Loop 墙钟预算**（默认 300 秒）：整个 loop 的墙钟上限，无论已跑多少轮，到点 break。
 - **工具开关**：勾掉的命名空间不会出现在 agent 的工具 schema 里。`finalize` 强制启用、不可关闭。
 - **Loop API 预设 / Loop 提示词预设**：留空 = 用全局编排预设。和 spec / agenda 的预设路由一致，能让 loop 单独走更便宜的模型。
 
 ## 内置工具
 
-工具走 OpenAI function-calling 协议，结果以 `role: tool` 消息形式回到 Agent 的下一轮上下文。共 23 个可选工具 + 1 个强制 `finalize`:
+工具走 OpenAI function-calling 协议，结果以 `role: tool` 消息形式回到 Agent 的下一轮上下文。共 24 个可选工具 + 1 个强制 `finalize`:
 
 | 工具 | 作用 | 简单示例（RP 场景） |
 |---|---|---|
 | `note_open(text)` | 开启一条**剧情作者线索**（伏笔、承诺、章节大纲）。笔记会在之后每次 loop 启动时出现在 agent 的 "## Open Notes" 块，直到被关闭。单条上限 16KB。 | agent 发现自己刚埋了一个设定，调 `note_open('林晚:外祖母在洛阳——下次见面兑现')`；之后几轮 loop 都能看到这条线索。 |
 | `note_close(id, reason?)` | 按 id 关闭一条已开启的笔记（已兑现、不再需要等）。笔记从 "## Open Notes" 块中消失，但仍归档保留。 | 章节节拍落地后，`note_close('o_a3f2', '林晚见到外祖母,floor 73')`。 |
 | `chat_read_range(start, end)` | 读 chat 楼层范围。负数从末尾倒数，单次最多 50 楼。 | `chat_read_range(-10, -1)` 读最近 10 楼复习上下文。 |
-| `chat_search(query, limit)` | 全聊天 substring 搜索（大小写不敏感），返回楼层 + 内容预览。 | `chat_search('青冥剑')` 找出之前所有提到「青冥剑」的楼层。 |
-| `lorebook_search(query, limit)` | 在所有启用的世界书里 substring 搜索条目。**默认排除本回合已激活的条目**（那些已经被注入主上下文，再返回会浪费 token）。返回 `entries` + `excluded_active_count`。 | `lorebook_search('落雁城')` 翻出未激活的「落雁城」相关设定。 |
+| `chat_search(pattern, flags?)` | 对所有楼层做正则搜索。返回 grep `-n` 风格的命中行，每行一条结果：`floor_N [role]:lineno: line`。`flags` 默认 `gm`，`g` 缺省时会自动补上。配合 `chat_read_range` 拉回完整楼层内容。 | `chat_search({ pattern: '宴会\|庆典', flags: 'gm' })` 翻出所有提到「宴会」或「庆典」的楼层。 |
+| `lorebook_search(pattern, flags?, book?)` | 在所有启用的世界书条目里做正则搜索。返回 grep `-n` 风格的命中行：`[book] entry_name:lineno: line`。**默认排除本回合已激活的条目**——那些已经被注入主上下文，再返回会浪费 token。传入 `book` 可按世界书名收窄到单本。 | `lorebook_search({ pattern: '李府', book: 'main' })` 在 `main` 世界书里找出所有提到「李府」的设定行。 |
 | `lorebook_get(entry_key)` | 按 key 拉取条目全文。**不去重**——允许 agent 精确引用某条已激活条目以保持术语一致。 | `lorebook_get('落雁城-主城')` 把这一条全文调出来引用。 |
+| `lorebook_force_activate(book_name, uids)` | **写工具，默认关闭。** 把一条或多条本回合未激活的世界书条目强行塞进主模型的 `<world_info>` 通道；主模型分不出强行注入和自然激活的差别。**绕过世界书 token 预算**——塞得太多会悄悄挤掉聊天历史，只塞这一轮真正需要的。也不会触发递归 key 扫描。适合让 agent 按场景动态决定主模型这一轮看到哪些设定（例如「在聊到这个 NPC 时把对应人物档案拉出来」）。Loop / Spec / Agenda 都能用；Director 用不了（时序——Director 主代理跑的时候 WI 已经焊死在 prompt 里）。 | 聊到议会时 `lorebook_force_activate({ book_name: 'main', uids: [42, 87] })` 把长老会档案 + 贸易路线注释顶上去。 |
 | `memory_list_candidates(seq_window?, types?, exclude_recent_messages?)` | 枚举可见的记忆图候选池——与记忆图自身召回 LLM 看到的同一组。返回 `{ candidates: [{ id, type, level, title, seqTo, semanticDepth }] }`，按时间倒序。**召回流水线的第一步**。 | `memory_list_candidates({ types: ['event'] })` 返回召回 LLM 会考虑的最近事件节点。 |
 | `memory_keyword_search(query, types?, k?)` | 按 token 匹配 title + 字段值，无需 profile。返回 `{ results: [{ id, type, title, seqTo, score, scoreMode: 'keyword' }] }`，按 score 降序。按关键词或短语查时用。 | `memory_keyword_search({ query: 'family secret', k: 8 })` |
 | `memory_vector_search(query, types?, k?)` | 按配置的 embedding profile 做语义相似度搜索。未配置 embedding profile 时直接抛 `NO_EMBEDDING_PROFILE`，不静默 fallback；需要时手动回落到 `memory_keyword_search`。 | `memory_vector_search({ query: 'the moment she chose forgiveness', k: 5 })` |
@@ -120,65 +121,36 @@ loop.finalize -> out
 | `memory_edge_summary(node_id, edge_types?, limit?)` | 仅返回边摘要 `{ degree, relations, sample_neighbors }`。只想判断"这是不是个 hub"而不要整个 brief 时用。 | `memory_edge_summary({ node_id: 'evt_42' })` 只取拓扑信号。 |
 | `memory_expand_seeds(seed_ids, hops?, edge_types?, include_children?)` | 从种子 id 沿子节点 + 投影边做 BFS 扩展。当某节点主题相关但具体细节大概率在子节点或相关 rollup 时用。 | `memory_expand_seeds({ seed_ids: ['evt_42'], hops: 1, include_children: true })` 浮现 `evt_42` 的子节点。 |
 | `memory_schema()` | 一轮一次：有哪些节点类型，哪些字段是 key vs detail，哪些类型走 hierarchical compression。让你能正确解读其他 memory_* 工具的返回。 | 召回开始前 `memory_schema()` 一次，了解可用的类型集。 |
-| `search_search(query)` | **联网搜索**，转发给 [Search Tools](/zh-CN/features/search-tools) 插件（DuckDuckGo / SearXNG / Brave）。默认开启，但需要 search-tools 扩展已加载并配好 provider——否则 Agent 会收到 `SEARCH_UNAVAILABLE` / `SEARCH_DISABLED` 并自行改用其他工具。 | `search_search('某某新闻最新进展')` 返回 provider 形态的结果（通常是 `{title, url, snippet}` 列表）。 |
+| `search_search(query)` | **联网搜索**，转发给 [Search Tools](/zh-CN/features/search-tools) 插件（DuckDuckGo / SearXNG / Brave）。需要 search-tools 扩展已加载并配好 provider；否则 Agent 会收到 `SEARCH_UNAVAILABLE` 并自行改用其他工具。 | `search_search('某某新闻最新进展')` 返回 provider 形态的结果（通常是 `{title, url, snippet}` 列表）。 |
 | `search_visit(url)` | 抓取 `search_search` 命中的某个页面，返回可读正文。 | 拿到搜索结果后，`search_visit('https://example.com/article')` 把整篇正文拉回来。 |
 | `finalize(capsule_text)` | **终止信号**（强制启用）。`capsule_text` 直接注入主模型 prompt。 | `finalize('林晚此刻心情焦虑:刚得知外祖母身世,可能在下一句对白中引出洛阳话题。')` |
 
 工具调用结束后，结果以浅黄色 `工具结果` 块挂在对话流里，agent 下一段 `助手` 块的思考就能直接基于它继续推进。这种「调工具 → 看结果 → 继续 → 适时 finalize」的节奏正是 loop 与 spec / agenda 拉开差距的地方：整段上下文留在 messages 里，没有 stage 之间的断流。
 
-![Loop 对话流：工具结果回到 agent 下一轮思考](/images/orchestrator/real-loop-conversation-tool.png)
+如果你的 agent 需要内置之外的能力，参见[自定义工具](./custom-tools.md)。
 
 ## 失控保护（5 层，按触发优先级）
 
 1. **abort signal**：用户点「停止」 / 上层取消 → 立即中止；trace 记 `cancelled`，**不**注入半成品 capsule。
 2. **wall_clock_budget_ms**：到点立即 break。
-3. **max_rounds**：硬轮次上限（默认 20，最多 50）。
+3. **max_rounds**：轮次上限（默认 40）。
 4. **Agent 不调工具**：连续 3 轮没调任何工具 → 提前 break（防止 agent「光说话不动手」耗光预算）。任意一轮调到工具，streak 归零。
 
 触发任一兜底时，loop 会把最后一次 agent 的自然文本作为 capsule 兜底，保证至少有产出送给主模型。
 
-## Trace 面板
+## 看一次 loop 跑
 
-主回复出来后在编排器面板点 **查看运行态轨迹** 就能打开 loop run 的 trace 弹窗。它把整次 loop 拆成几块呈现——顶部元信息、Agent 对话、流程事件时间线、原始数据——下面按面板顺序逐块看。
+[运行面板](/zh-CN/features/orchestrator/#step-4) 会实时显示每次 loop 运行。Agent 每一轮推理是一张卡片，展开就能看 agent 当时怎么想、调了哪些工具。Loop 模式可以重点关注：
 
-### 面板概览
+- **每轮思考 + 工具调用** —— 该轮 agent 的思考，跟着是它派发的工具。工具参数就地展开，不用看 raw JSON。
+- **工具结果反哺下一轮** —— 每个工具的返回也在这张卡片里。对照 system prompt 找 agent 跑岔的位置。
+- **`finalize`** —— agent 调用 `finalize` 工具时 loop 结束。它的 `capsule_text` 参数就是注入主模型的那段文本。
+- **兜底** —— 任一兜底触发（`max_rounds` / 墙钟超时 / 连续不调工具）时，面板会直接显示具体原因，loop 会用 agent 上一次的自然文本作为 capsule 兜底。
 
-最上面一行是状态摘要：状态（已完成 / 取消 / 预算耗尽）、模式（`loop`）、生成类型（`normal` / `continue` / `regenerate` / `swipe` / `impersonate`）、目标楼、节点执行次数、REVIEW 重跑次数、更新时间。
-
-![Loop trace 面板顶部元信息](/images/orchestrator/real-loop-meta.png)
-
-### Agent 对话
-
-「Agent 对话」一栏按消息顺序铺出整轮 loop 的 messages 数组——`系统` 块是 system prompt，`助手` 块是 agent 那一轮的思考与工具调用（参数直接展开，不用看 raw json），后接 `工具结果` 块。整次 loop 的所有上下文都在这里看，对照 prompt 找 agent 跑岔的根因。
-
-![Agent 对话：system 提示词 + 第一轮思考 + chat_read_range 工具调用](/images/orchestrator/real-loop-conversation-system.png)
-
-下一轮里 agent 拿到上一次工具的返回，补一段思考，调 `finalize`。`finalize` 也走 tool_call 通道，`capsule_text` 直接展开成结构化文本——就是会注入主模型的那段。
-
-![Agent 对话：finalize 调用与 capsule_text 全文](/images/orchestrator/real-loop-conversation-assistant.png)
-
-### 流程事件
-
-「流程事件」一栏按时间序号排出每个 trace event，带 ISO 时间戳。run 起止、每轮 llm_request / llm_response、每次 tool_call / tool_result / tool_error 都各占一行；触发兜底时会有 `budget_exhausted` 行，带具体 reason。
-
-![Loop 流程事件：run_started → llm_request/response → tool_call/result → Run completed](/images/orchestrator/real-loop-events.png)
-
-事件类型速查：
-
-- `run_started` / `run_finished`:run 开始 / 结束（含状态：`completed` / `budget_exhausted` / `cancelled`）
-- `llm_request` / `llm_response`：每轮的请求 / 响应（含 `message_count`、`tool_call_count`）
-- `tool_call` / `tool_result` / `tool_error`：每次工具调用的输入和结果（`finalize` 也走这条；空 `capsule_text` 报 `code: FINALIZE_EMPTY`）
-- `agent_no_tool_call`:agent 这一轮没调工具（含连续计数）
-- `budget_exhausted`：触发兜底时的具体 reason(`max_rounds` / `wall_clock` / `no_tool_call_streak`)
-
-### 原始轨迹 / 导出
-
-面板最底下「最新注入文本」是 capsule 终态；接着的「原始运行态轨迹」是整次 run 的 JSON 形态——`runId`、`chatKey`、`generationType`、`capsuleText` 等顶层字段都在这里。报 bug 时点「导出本次 run」会下载这份 JSON 的 jsonl 形式，直接附给开发者。
-
-![Loop 原始轨迹 JSON 与最新注入文本](/images/orchestrator/real-loop-rawtrace.png)
+面板顶部的**导出**按钮把整次 run 下载为 JSON（便于回报问题）。
 
 ::: warning persistTrace 是实验性开关
-设置里的 `persistTrace` 可以让所有 run 自动落盘到扩展数据目录。**目前是实验性的**——没有跨平台稳定的写盘 helper，开关默认关。日常用按需导出就够；只有需要持续追踪某个 chat 的 loop 行为时才打开。
+设置里的 `persistTrace` 可以让所有 run 自动落盘到扩展数据目录。**目前是实验性的**——没有跨平台稳定的写盘 helper，开关默认关。日常用运行面板的按需导出就够；只有需要持续追踪某个 chat 的 loop 行为时才打开。
 :::
 
 ## AI 迭代工作台用法
@@ -214,7 +186,7 @@ Loop popup 当前没有 **导出 Profile** / **导入 Profile** 按钮，跨电�
 
 | 设置 | 说明 |
 |---|---|
-| `max_rounds` | loop 最多跑多少轮（默认 20，上限 50） |
+| `max_rounds` | loop 最多跑多少轮（默认 40） |
 | `wall_clock_budget_ms` | 整个 loop 的墙钟预算（默认 300000 ms / 5 分钟） |
 | `system_prompt` | loop agent 的 system 指令 |
 | `tools.<namespace>.<verb>` | 每个工具的启用开关（`finalize` 强制 true） |
@@ -240,8 +212,8 @@ A：不会——笔记保存在当前 chat 的持久化状态里。floor-state �
 **Q：连续 3 轮不调工具被打断了怎么办？**
 A：检查 system prompt 是否给了 agent 明确的「产出格式」。多数情况是 agent 在「思考」但不知道何时该 finalize；在 prompt 里加一条「当你掌握的信息足以写出 capsule 时，立即调用 finalize」通常能解决。
 
-**Q：勾选了 `search_search`，Agent 却收到 `SEARCH_UNAVAILABLE` / `SEARCH_DISABLED`?**
-A:web 工具是把请求转发给 [Search Tools](/zh-CN/features/search-tools) 插件的。`SEARCH_UNAVAILABLE` 表示插件没加载；`SEARCH_DISABLED` 表示插件加载了但被关掉了。打开 search-tools 设置面板，选好 provider（DuckDuckGo / SearXNG / Brave）、把总开关打开，再重试即可。
+**Q：勾选了 `search_search`，Agent 却收到 `SEARCH_UNAVAILABLE`?**
+A：web 工具是把请求转发给 [Search Tools](/zh-CN/features/search-tools) 插件的，而该插件未加载。装好并启用 search-tools 扩展、配好 provider（DuckDuckGo / SearXNG / Brave）后重试即可。
 
 ## 性能 trade-off
 
@@ -265,3 +237,9 @@ Loop 模式与 spec / agenda 在性能上有结构性差异：
 - [Function Call Runtime](/zh-CN/improvements/function-call-runtime) — loop 工具调用走的运行时
 - [记忆图](/zh-CN/features/memory-graph) — `memory.*` 工具背后的数据源
 - [Notes](/zh-CN/features/orchestrator/notes) — open/close 笔记模型的面板使用与概念详解
+- [自定义工具](./custom-tools.md) — 自己注册工具或把 SillyTavern function tool 桥接进 loop
+
+## 预设
+
+本模式的配置可以保存为命名预设，并在编辑面板中切换。完整工作流见
+[编排预设](./presets.md)。

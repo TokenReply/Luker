@@ -31,7 +31,7 @@
  *      the editor-only fields (`avatar`, `enabled`).
  */
 
-import { extension_settings } from '../../extensions.js';
+const extension_settings = Luker.getContext().extensionSettings;
 import {
     ORCH_EXECUTION_MODE_AGENDA,
     defaultAgendaAgents,
@@ -41,21 +41,24 @@ import {
     sanitizeIdentifierToken,
     sanitizePresetMap,
 } from './editable-spec.js';
-import { sanitizeOptionalAgentToolFlags } from './persistence.js';
+import { sanitizeAgentToolFlags, seedDefaultLayer2Customs } from './persistence.js';
 import { toReadableYamlText } from './output-formatting.js';
+import { sanitizeCustomTools } from './custom-tools-sanitize.js';
+import { seedDefaultCustomToolsIfNeeded } from './seed-default-custom-tools.js';
+import { sanitizeLorebookFilter } from './lorebook-filter.js';
 
 const MODULE_NAME = 'orchestrator';
 
 export function getAgendaPlannerMaxRounds(source = extension_settings[MODULE_NAME]) {
-    return Math.max(1, Math.min(20, Math.floor(Number(source?.agendaPlannerMaxRounds) || 6)));
+    return Math.max(1, Math.floor(Number(source?.agendaPlannerMaxRounds) || 6));
 }
 
 export function getAgendaMaxConcurrentAgents(source = extension_settings[MODULE_NAME]) {
-    return Math.max(1, Math.min(12, Math.floor(Number(source?.agendaMaxConcurrentAgents) || 3)));
+    return Math.max(1, Math.floor(Number(source?.agendaMaxConcurrentAgents) || 3));
 }
 
 export function getAgendaMaxTotalRuns(source = extension_settings[MODULE_NAME]) {
-    return Math.max(1, Math.min(200, Math.floor(Number(source?.agendaMaxTotalRuns) || 24)));
+    return Math.max(1, Math.floor(Number(source?.agendaMaxTotalRuns) || 24));
 }
 
 export function buildAgendaAvailableAgentsText(profile = {}) {
@@ -106,17 +109,63 @@ export function sanitizeAgendaWorkingProfile(workingProfile = null) {
             ? finalAgentId
             : (agents.finalizer ? 'finalizer' : (Object.keys(agents)[0] || 'finalizer')),
         limits: {
-            plannerMaxRounds: Math.max(1, Math.min(20, Math.floor(Number(limitsSource?.plannerMaxRounds) || 6))),
-            maxConcurrentAgents: Math.max(1, Math.min(12, Math.floor(Number(limitsSource?.maxConcurrentAgents) || 3))),
-            maxTotalRuns: Math.max(1, Math.min(200, Math.floor(Number(limitsSource?.maxTotalRuns) || 24))),
+            plannerMaxRounds: Math.max(1, Math.floor(Number(limitsSource?.plannerMaxRounds) || 6)),
+            maxConcurrentAgents: Math.max(1, Math.floor(Number(limitsSource?.maxConcurrentAgents) || 3)),
+            maxTotalRuns: Math.max(1, Math.floor(Number(limitsSource?.maxTotalRuns) || 24)),
         },
         // null = no profile-level default (every agent inherits the
         // mode's all-off built-in unless they set their own `tools`).
         // An object = "use these flags as the fallback for any agent
         // that doesn't override". Per-agent `tools` lives on
         // `agents[id].tools` and takes precedence.
-        defaultTools: sanitizeOptionalAgentToolFlags(source?.defaultTools),
+        //
+        // Fresh profile (defaultTools key missing from source) gets the
+        // Layer-2 customs seed so memory + search ship enabled out of
+        // the box. Explicit null is preserved as-is so callers that
+        // really want a no-tools default keep that option.
+        defaultTools: sanitizeAgendaProfileDefaultTools(source),
+        ...(() => {
+            const seeded = seedDefaultCustomToolsIfNeeded(source, sanitizeCustomTools(source?.customTools));
+            return {
+                customTools: seeded.customTools,
+                seededDefaultCustomTools: seeded.seededDefaultCustomTools,
+            };
+        })(),
+        // Mode-level skills. Defaults to wildcard so all installed skills
+        // are visible to every agent until the user narrows. Inline shape
+        // normalizer; see director-defaults.js for rationale on not
+        // importing skill-resolution.js here.
+        skills: source?.skills && typeof source.skills === 'object'
+            ? {
+                visible: Array.isArray(source.skills.visible) ? source.skills.visible.slice() : ['*'],
+                deny: Array.isArray(source.skills.deny) ? source.skills.deny.slice() : [],
+            }
+            : { visible: ['*'], deny: [] },
+        lorebookFilter: sanitizeLorebookFilter(source?.lorebookFilter),
     };
+}
+
+function sanitizeAgendaProfileDefaultTools(source) {
+    const hasKey = source && Object.prototype.hasOwnProperty.call(source, 'defaultTools');
+    if (!hasKey) {
+        // Fresh profile — seed the Layer-2 customs default-on so
+        // memory + search are available to every agent unless overridden.
+        const seeded = seedDefaultLayer2Customs({});
+        return sanitizeAgentToolFlags(seeded);
+    }
+    const raw = source.defaultTools;
+    if (raw === null) {
+        // Explicit caller-chosen null — preserve.
+        return null;
+    }
+    if (raw === undefined) {
+        // Explicit undefined behaves like missing.
+        const seeded = seedDefaultLayer2Customs({});
+        return sanitizeAgentToolFlags(seeded);
+    }
+    // Object form: merge customs seed in (caller's explicit keys win).
+    const seeded = seedDefaultLayer2Customs(raw);
+    return sanitizeAgentToolFlags(seeded);
 }
 
 export function ensureAgendaEditorIntegrity(editor) {
@@ -129,6 +178,9 @@ export function ensureAgendaEditorIntegrity(editor) {
     editor.finalAgentId = normalized.finalAgentId;
     editor.limits = normalized.limits;
     editor.defaultTools = normalized.defaultTools;
+    editor.customTools = normalized.customTools;
+    editor.skills = normalized.skills;
+    editor.lorebookFilter = normalized.lorebookFilter;
     if ('avatar' in editor) {
         editor.avatar = String(editor.avatar || '');
     }
@@ -172,5 +224,6 @@ export function buildAgendaProfileForRuntime(workingProfile = null) {
             maxTotalRuns: profile.limits.maxTotalRuns,
         },
         defaultTools: profile.defaultTools,
+        skills: profile.skills,
     };
 }

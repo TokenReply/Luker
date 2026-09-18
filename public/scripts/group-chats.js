@@ -88,6 +88,7 @@ import {
     buildChatMetadataPatchOperationsAsync,
     buildChatMessagePatchOperations,
     applyIntegrityFromWritePayloadToTarget,
+    consumePendingForceOverwrite,
     refreshChatWriteSnapshotsFromServer,
     refreshSnapshotIntegrityFromActiveLive,
     resolveChatWriteConflictForTarget,
@@ -332,6 +333,16 @@ export async function getGroupChat(groupId, reload = false) {
             await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message');
         }
         await saveGroupChat(groupId, false);
+        // saveGroupChat rotates BE's integrity slug and writes the rotated value
+        // back to live chat_metadata via applyIntegrityFromWritePayloadToTarget.
+        // Our local `metadata` is a separate object that still holds the
+        // pre-save client-minted UUID; pull the rotated slug back into it so
+        // the updateChatMetadata stomp below doesn't revert chat_metadata to
+        // a stale integrity (which would then 409 the first user-message
+        // append against BE's rotated value).
+        if (chat_metadata?.integrity) {
+            metadata.integrity = chat_metadata.integrity;
+        }
     } else if (Array.isArray(data) && data.length) {
         chat.splice(0, chat.length, ...data);
         chat.forEach(ensureMessageMediaIsArray);
@@ -655,6 +666,22 @@ function resetSelectedGroup() {
  * @returns {Promise<void>} A promise that resolves when the group chat has been saved.
  */
 async function saveGroupChatInternal(groupId, shouldSaveGroup, force = false, retryAttempt = 0, context = null) {
+    // Data-loss guard: refuse to save when chat is not fully loaded.
+    // chat_metadata.integrity is filled in getGroupChat's success path; if
+    // the fetch failed (5xx / network abort / OOM), chat_metadata stays
+    // empty. Writing now ships an empty body to /api/chats/group/save whose
+    // null-integrity path skips the integrity check and overwrites server
+    // data. See saveChatInternal (script.js) for the full rationale.
+    if (!chat_metadata?.integrity) {
+        console.error('[ChatWrite] Group save refused: chat not fully loaded (integrity missing).');
+        toastr.error(
+            t`Refusing to save: chat is not fully loaded. Reload the page to prevent data loss.`,
+            t`Chat save aborted`,
+            { timeOut: 15000, preventDuplicates: true },
+        );
+        return;
+    }
+
     const saveContext = context && typeof context === 'object' ? context : null;
     const resolvedGroupId = String(saveContext?.groupId || groupId || '').trim();
     const group = groups.find(x => String(x?.id || '') === resolvedGroupId);
@@ -689,13 +716,21 @@ async function saveGroupChatInternal(groupId, shouldSaveGroup, force = false, re
         character_name: 'unused',
     };
     const target = saveContext?.target || { is_group: true, id: chatId };
+    // Consume the force-overwrite marker set by a prior 409 recovery so this
+    // save carries force:true — the server skips its integrity check and
+    // accepts the overwrite. See saveChatInternal (script.js) for full
+    // rationale. Consumed once per save; the recursive retry below re-runs
+    // saveGroupChatInternal which consumes its own marker if a fresh 409
+    // sets one.
+    const forceRecovery = consumePendingForceOverwrite(target);
+    const effectiveForce = force || Boolean(forceRecovery);
     const previousMessages = getChatMessageSnapshot(target);
     let response = null;
     /** @type {{endpoint: string, opSummary: string|null} | null} */
     let requestSummary = null;
 
-    if (!force && Array.isArray(previousMessages)) {
-        const operations = buildChatMessagePatchOperations(previousMessages, messagesSnapshot);
+    if (!effectiveForce && Array.isArray(previousMessages)) {
+        const operations = await buildChatMessagePatchOperations(previousMessages, messagesSnapshot);
         if (operations.length > 0) {
             // Pull live integrity in case a concurrent save advanced it after our
             // saveContext was captured (see script.js helper jsdoc).
@@ -715,7 +750,7 @@ async function saveGroupChatInternal(groupId, shouldSaveGroup, force = false, re
                     operations,
                     chat_metadata: { ...metadataSnapshot },
                     integrity: metadataSnapshot?.integrity,
-                    force: force,
+                    force: effectiveForce,
                     luker_generation_id: getLastLukerGenerationIdForApi(),
                 }),
             });
@@ -736,7 +771,7 @@ async function saveGroupChatInternal(groupId, shouldSaveGroup, force = false, re
                         id: chatId,
                         operations: metadataOperations,
                         integrity: metadataSnapshot?.integrity,
-                        force: force,
+                        force: effectiveForce,
                     }),
                 });
             }
@@ -758,7 +793,7 @@ async function saveGroupChatInternal(groupId, shouldSaveGroup, force = false, re
         response = await fetch('/api/chats/group/save', {
             method: 'POST',
             headers: getRequestHeaders(),
-            body: JSON.stringify({ id: chatId, chat: [chatHeader, ...messagesSnapshot], force: force }),
+            body: JSON.stringify({ id: chatId, chat: [chatHeader, ...messagesSnapshot], force: effectiveForce }),
         });
     }
 
@@ -770,7 +805,7 @@ async function saveGroupChatInternal(groupId, shouldSaveGroup, force = false, re
     }
 
     if (!response.ok) {
-        const conflictResolution = !force
+        const conflictResolution = !effectiveForce
             ? await resolveChatWriteConflictForTarget(response, target, metadataSnapshot, retryAttempt, {
                 endpoint: requestSummary?.endpoint ?? 'group save',
                 opSummary: requestSummary?.opSummary ?? null,
@@ -882,7 +917,7 @@ export async function renameGroupMember(oldAvatar, newAvatar, newName) {
 
                     if (hadChanges) {
                         await eventSource.emit(event_types.CHARACTER_RENAMED_IN_PAST_CHAT, messages, oldAvatar, newAvatar);
-                        const operations = buildChatMessagePatchOperations(previousMessages, messages.slice(1));
+                        const operations = await buildChatMessagePatchOperations(previousMessages, messages.slice(1));
                         if (operations.length === 0) {
                             continue;
                         }

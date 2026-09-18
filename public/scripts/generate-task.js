@@ -6,8 +6,8 @@
  */
 
 function getDefaultResolver() {
-    const ctx = typeof globalThis.SillyTavern?.getContext === 'function'
-        ? globalThis.SillyTavern.getContext()
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
         : null;
     return ctx?.connectionProfiles?.resolve || null;
 }
@@ -15,39 +15,76 @@ function getDefaultResolver() {
 const SUPPORTED_APIS = new Set(['openai', 'kobold', 'koboldhorde', 'novel', 'textgenerationwebui']);
 
 function getDefaultRawPromptBuilder() {
-    const ctx = typeof globalThis.SillyTavern?.getContext === 'function'
-        ? globalThis.SillyTavern.getContext()
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
         : null;
     return typeof ctx?.createRawPrompt === 'function' ? ctx.createRawPrompt : null;
 }
 
 function getDefaultBuilder() {
-    const ctx = typeof globalThis.SillyTavern?.getContext === 'function'
-        ? globalThis.SillyTavern.getContext()
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
         : null;
     return typeof ctx?.buildPresetAwarePromptMessages === 'function' ? ctx.buildPresetAwarePromptMessages : null;
 }
 
 function getDefaultWorldInfoResolver() {
-    const ctx = typeof globalThis.SillyTavern?.getContext === 'function'
-        ? globalThis.SillyTavern.getContext()
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
         : null;
     return typeof ctx?.resolveWorldInfoForMessages === 'function' ? ctx.resolveWorldInfoForMessages : null;
 }
 
 function getDefaultSenders() {
-    const ctx = typeof globalThis.SillyTavern?.getContext === 'function'
-        ? globalThis.SillyTavern.getContext()
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
         : null;
     if (!ctx) return null;
     return ctx.generateTaskSenders || null;
 }
 
 function getDefaultSubstituteParams() {
-    const ctx = typeof globalThis.SillyTavern?.getContext === 'function'
-        ? globalThis.SillyTavern.getContext()
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
         : null;
     return typeof ctx?.substituteParams === 'function' ? ctx.substituteParams : null;
+}
+
+/**
+ * Read `stream_openai` from the preset named by `llmPresetName` (canonical
+ * lookup against `openai_setting_names`); fall back to the currently selected
+ * chat-completion preset's `oai_settings.stream_openai` when the name is empty
+ * or unknown.
+ *
+ * The OpenAI senders treat `type='quiet'` requests as non-streaming unless the
+ * caller flips `allowStreamingForQuiet:true`. `generateTask` always sends
+ * 'quiet', so without this lookup every plugin request collapsed to
+ * one-shot transport regardless of preset. Reading the flag here lets the
+ * caller's selected preset drive transport (SSE vs one-shot POST) without
+ * surfacing it as a separate API parameter.
+ *
+ * Returns `false` when the runtime is unavailable so generate-task degrades
+ * gracefully in tests / non-browser contexts.
+ *
+ * @param {object|null} openAiRuntime  { oai_settings, openai_settings, openai_setting_names }
+ * @param {string} llmPresetName
+ * @returns {boolean}
+ */
+export function resolveOpenAiStreamFlag(openAiRuntime, llmPresetName = '') {
+    if (!openAiRuntime || typeof openAiRuntime !== 'object') {
+        return false;
+    }
+    const presetName = String(llmPresetName || '').trim();
+    if (presetName) {
+        const settingNames = openAiRuntime.openai_setting_names || {};
+        const settingsList = openAiRuntime.openai_settings || [];
+        const presetIndex = settingNames[presetName];
+        const presetSource = Number.isInteger(presetIndex) ? settingsList[presetIndex] : null;
+        if (presetSource && typeof presetSource === 'object' && Object.hasOwn(presetSource, 'stream_openai')) {
+            return Boolean(presetSource.stream_openai);
+        }
+    }
+    return Boolean(openAiRuntime.oai_settings?.stream_openai);
 }
 
 /**
@@ -165,7 +202,7 @@ export class GenerateTaskError extends Error {
  * injection seam so tests can mock the resolver without setting up live settings.
  *
  * Fully synchronous: when `options.resolver` is omitted, the default resolver is
- * looked up at call time via `globalThis.SillyTavern.getContext().connectionProfiles.resolve`.
+ * looked up at call time via `globalThis.Luker.getContext().connectionProfiles.resolve`.
  *
  * @param {string} apiPresetName
  * @param {object} [options]
@@ -183,7 +220,7 @@ export function resolveProfile(apiPresetName, {
     if (typeof effectiveResolver !== 'function') {
         throw new GenerateTaskError(
             'unknown',
-            'No connection-profile resolver available (SillyTavern.getContext().connectionProfiles.resolve missing). Inject `resolver` or call generateTask after Luker boot.',
+            'No connection-profile resolver available (Luker.getContext().connectionProfiles.resolve missing). Inject `resolver` or call generateTask after Luker boot.',
         );
     }
     const resolution = effectiveResolver({
@@ -322,7 +359,7 @@ export function assembleMessages({
  * - any other requestApi: throws unsupported_api
  *
  * The default rawPromptBuilder is looked up at runtime via
- * globalThis.SillyTavern.getContext().createRawPrompt (wired in Task 0.9).
+ * globalThis.Luker.getContext().createRawPrompt (wired in Task 0.9).
  * Tests must inject `rawPromptBuilder`.
  *
  * @param {string} requestApi
@@ -347,7 +384,7 @@ export function renderForApi(requestApi, messages, { rawPromptBuilder = null } =
     if (typeof builder !== 'function') {
         throw new GenerateTaskError(
             'unsupported_api',
-            `requestApi '${requestApi}' folding requires a rawPromptBuilder (createRawPrompt). Inject one or expose it via SillyTavern.getContext().createRawPrompt.`,
+            `requestApi '${requestApi}' folding requires a rawPromptBuilder (createRawPrompt). Inject one or expose it via Luker.getContext().createRawPrompt.`,
         );
     }
     return builder(messages, requestApi, false, false, '', '');
@@ -376,6 +413,7 @@ export async function dispatchToSender({
     toolChoice = 'auto',
     jsonSchema = null,
     llmPresetName = '',
+    apiPresetName = '',
     apiSettingsOverride = null,
     functionCallMode = 'auto',
     functionCallOptions = null,
@@ -400,6 +438,13 @@ export async function dispatchToSender({
             replaceTools: hasTools,
             jsonSchema,
             llmPresetName: String(llmPresetName || '').trim(),
+            // apiPresetName is forwarded (not just apiSettingsOverride) so
+            // profile-scoped knobs read by name — RPM throttle
+            // (openai.js:sendOpenAIRequest) and per-profile max-request-retries
+            // (postChatCompletionGenerateRequest → getMaxRequestRetries) —
+            // resolve against the caller's target profile, not the active
+            // main-chat profile.
+            apiPresetName: String(apiPresetName || '').trim(),
             apiSettingsOverride: apiSettingsOverride && typeof apiSettingsOverride === 'object' ? apiSettingsOverride : null,
             requestScope: 'extension_internal',
             functionCallMode: String(functionCallMode || 'auto'),
@@ -495,6 +540,7 @@ export function dispatchToSenderStreaming({
     toolChoice = 'auto',
     jsonSchema = null,
     llmPresetName = '',
+    apiPresetName = '',
     apiSettingsOverride = null,
     functionCallMode = 'auto',
     functionCallOptions = null,
@@ -530,6 +576,10 @@ export function dispatchToSenderStreaming({
                 replaceTools: hasTools,
                 jsonSchema,
                 llmPresetName: String(llmPresetName || '').trim(),
+                // See dispatchToSender: forward apiPresetName so RPM throttle
+                // and per-profile max-request-retries resolve against the
+                // caller's target profile.
+                apiPresetName: String(apiPresetName || '').trim(),
                 apiSettingsOverride: apiSettingsOverride && typeof apiSettingsOverride === 'object' ? apiSettingsOverride : null,
                 requestScope: 'extension_internal',
                 functionCallMode: String(functionCallMode || 'auto'),
@@ -567,6 +617,12 @@ export function dispatchToSenderStreaming({
 
             const finalText = lastText;
             const finalReasoning = lastReasoning;
+            const finalReasoningBlocks = Array.isArray(lastFrame?.state?.reasoningBlocks)
+                ? lastFrame.state.reasoningBlocks.filter(Boolean)
+                : [];
+            const finalReasoningDetails = Array.isArray(lastFrame?.state?.reasoningDetails)
+                ? lastFrame.state.reasoningDetails.filter(Boolean)
+                : [];
             // openai.js's streamData accumulates tool calls as a 2D array
             // shaped `toolCalls[choiceIndex][toolCallIndex]`. The
             // non-streaming response shape (which `normalizeResponse`
@@ -602,6 +658,8 @@ export function dispatchToSenderStreaming({
                     message: {
                         content: finalText,
                         ...(finalReasoning ? { reasoning_content: finalReasoning } : {}),
+                        ...(finalReasoningBlocks.length > 0 ? { reasoning_blocks: finalReasoningBlocks } : {}),
+                        ...(finalReasoningDetails.length > 0 ? { reasoning_details: finalReasoningDetails } : {}),
                         tool_calls: finalToolCalls,
                     },
                     finish_reason: lastFrame?.state?.finishReason || 'stop',
@@ -679,6 +737,8 @@ function emptyResultShape(raw) {
         toolCalls: [],
         jsonData: null,
         reasoning: null,
+        reasoningBlocks: null,
+        reasoningDetails: null,
         finishReason: 'stop',
         usage: null,
         raw: raw ?? null,
@@ -714,7 +774,7 @@ function coerceFinishReason(value, fallback = 'stop') {
  * @param {string} args.requestApi
  * @param {'text'|'tool'|'json'} args.mode
  * @param {*} args.raw
- * @returns {object} { assistantText, toolCalls, jsonData, reasoning, finishReason, usage, raw }
+ * @returns {object} { assistantText, toolCalls, jsonData, reasoning, reasoningBlocks, reasoningDetails, finishReason, usage, raw }
  */
 export function normalizeResponse({ requestApi, mode, raw }) {
     const result = emptyResultShape(raw);
@@ -766,6 +826,12 @@ export function normalizeResponse({ requestApi, mode, raw }) {
         result.reasoning = message.reasoning_content
             ? String(message.reasoning_content)
             : (message.reasoning ? String(message.reasoning) : null);
+        result.reasoningBlocks = Array.isArray(message.reasoning_blocks) && message.reasoning_blocks.length > 0
+            ? message.reasoning_blocks
+            : null;
+        result.reasoningDetails = Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0
+            ? message.reasoning_details
+            : null;
         result.finishReason = coerceFinishReason(choice.finish_reason);
         result.usage = extractOpenAiUsage(raw.usage);
 
@@ -843,9 +909,6 @@ const RESPONSE_MODES = { TEXT: 'text', TOOL: 'tool', JSON: 'json' };
  * sender dispatch, and unified response normalization. Extensions should
  * never directly call sendOpenAIRequest / buildPresetAwarePromptMessages /
  * resolveChatCompletionRequestProfile.
- *
- * See `docs/superpowers/specs/2026-05-06-generate-task-design.md` for the
- * full surface description and design rationale.
  *
  * @param {object} params
  * @param {Array}   [params.taskMessages]
@@ -956,21 +1019,52 @@ export async function generateTask({
     const payload = renderForApi(profile.requestApi, messages, { rawPromptBuilder });
 
     // ── 7. Dispatch ──
+    // OpenAI-family: when the resolved preset has `stream_openai: true`, run
+    // the streaming sender and accumulate frames into the same chat-completion
+    // shape `normalizeResponse` expects. This keeps the wire-level transport
+    // tied to the user-selected preset while leaving `generateTask`'s contract
+    // — `Promise<terminal>` — unchanged. `generateTaskStream` remains the
+    // entry point for callers that want chunk-by-chunk delivery.
     const mode = hasJsonSchema ? RESPONSE_MODES.JSON : (hasTools ? RESPONSE_MODES.TOOL : RESPONSE_MODES.TEXT);
+    const useStreamingTransport = profile.requestApi === 'openai'
+        && resolveOpenAiStreamFlag(senders?.getOpenAiRuntime?.(), effectiveLlmPresetName);
     let raw;
     try {
-        raw = await dispatchToSender({
-            requestApi: profile.requestApi,
-            payload,
-            tools,
-            toolChoice,
-            jsonSchema,
-            llmPresetName: effectiveLlmPresetName,
-            apiSettingsOverride: profile.apiSettingsOverride,
-            functionCallMode,
-            functionCallOptions,
-            abortSignal,
-        }, { senders });
+        if (useStreamingTransport) {
+            const { stream: innerStream, rawTerminal } = dispatchToSenderStreaming({
+                requestApi: profile.requestApi,
+                payload,
+                tools,
+                toolChoice,
+                jsonSchema,
+                llmPresetName: effectiveLlmPresetName,
+                apiPresetName,
+                apiSettingsOverride: profile.apiSettingsOverride,
+                functionCallMode,
+                functionCallOptions,
+                abortSignal,
+            }, { senders });
+            // Drain inner stream so the producer is not blocked waiting for a
+            // consumer (chunks are dropped per channel spec when no consumer
+            // attaches, but we attach defensively to avoid back-pressure
+            // surprises if that contract ever changes).
+            (async () => { try { for await (const _ of innerStream) { /* drop */ } } catch { /* surfaced via rawTerminal */ } })();
+            raw = await rawTerminal;
+        } else {
+            raw = await dispatchToSender({
+                requestApi: profile.requestApi,
+                payload,
+                tools,
+                toolChoice,
+                jsonSchema,
+                llmPresetName: effectiveLlmPresetName,
+                apiPresetName,
+                apiSettingsOverride: profile.apiSettingsOverride,
+                functionCallMode,
+                functionCallOptions,
+                abortSignal,
+            }, { senders });
+        }
     } catch (e) {
         throw _wrapSenderError(e, abortSignal);
     }
@@ -1082,6 +1176,7 @@ export function generateTaskStream({
                 toolChoice,
                 jsonSchema,
                 llmPresetName: effectiveLlmPresetName,
+                apiPresetName,
                 apiSettingsOverride: profile.apiSettingsOverride,
                 functionCallMode,
                 functionCallOptions,

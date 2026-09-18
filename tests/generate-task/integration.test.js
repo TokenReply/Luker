@@ -32,8 +32,10 @@ describe('generateTask end-to-end', () => {
 
     test('apiPresetName resolves apiSettingsOverride and reaches sender', async () => {
         let capturedOverride = null;
+        let capturedPresetName = null;
         const fakeOpenAI = async (type, msgs, signal, opts) => {
             capturedOverride = opts.apiSettingsOverride;
+            capturedPresetName = opts.apiPresetName;
             return { choices: [{ message: { content: 'x' }, finish_reason: 'stop' }] };
         };
         await generateTask({
@@ -41,6 +43,10 @@ describe('generateTask end-to-end', () => {
             apiPresetName: 'P1',
         }, { _injected: baseInjected({ senders: { sendOpenAIRequest: fakeOpenAI } }) });
         expect(capturedOverride).toEqual({ reverse_proxy: 'http://x' });
+        // Forwarded verbatim so downstream profile-scoped knobs (RPM throttle,
+        // per-profile max-request-retries) resolve against the caller's target
+        // profile, not the active main-chat profile.
+        expect(capturedPresetName).toBe('P1');
     });
 
     test('AbortError from sender wraps to code=aborted', async () => {
@@ -189,6 +195,62 @@ describe('generateTask end-to-end', () => {
         expect(capturedMessages).toEqual([{ role: 'user', content: 'Hi {{user}}' }]);
         expect(substituteCalls).toBe(0);
     });
+
+    test('openai preset with stream_openai=true routes through streaming dispatcher and returns same shape', async () => {
+        // openai.js's streaming sender returns a generator factory yielding
+        // cumulative { text, toolCalls, state } frames; dispatchToSenderStreaming
+        // accumulates them into a chat-completion shape for normalizeResponse.
+        const fakeOpenAI = async (type, payload, signal, opts) => {
+            expect(opts.allowStreamingForQuiet).toBe(true); // streaming branch reached
+            return async function* () {
+                yield { text: 'hel', toolCalls: [], state: { reasoning: '' } };
+                yield { text: 'hello', toolCalls: [], state: { reasoning: '', finishReason: 'stop' } };
+            };
+        };
+        const result = await generateTask({
+            taskMessages: [{ role: 'user', content: 'hi' }],
+            llmPresetName: 'Streamy',
+        }, {
+            _injected: baseInjected({
+                senders: {
+                    sendOpenAIRequest: fakeOpenAI,
+                    getOpenAiRuntime: () => ({
+                        oai_settings: { stream_openai: false },
+                        openai_settings: [{ stream_openai: true }],
+                        openai_setting_names: { Streamy: 0 },
+                    }),
+                },
+            }),
+        });
+        expect(result.assistantText).toBe('hello');
+        expect(result.finishReason).toBe('stop');
+        expect(result.toolCalls).toEqual([]);
+    });
+
+    test('openai preset with stream_openai=false stays on one-shot dispatcher', async () => {
+        let allowFlag = null;
+        const fakeOpenAI = async (type, payload, signal, opts) => {
+            allowFlag = opts.allowStreamingForQuiet;
+            return { choices: [{ message: { content: 'plain' }, finish_reason: 'stop' }] };
+        };
+        const result = await generateTask({
+            taskMessages: [{ role: 'user', content: 'hi' }],
+            llmPresetName: 'Plain',
+        }, {
+            _injected: baseInjected({
+                senders: {
+                    sendOpenAIRequest: fakeOpenAI,
+                    getOpenAiRuntime: () => ({
+                        oai_settings: { stream_openai: true },
+                        openai_settings: [{ stream_openai: false }],
+                        openai_setting_names: { Plain: 0 },
+                    }),
+                },
+            }),
+        });
+        expect(result.assistantText).toBe('plain');
+        expect(allowFlag).toBeFalsy(); // one-shot dispatcher does not set this
+    });
 });
 
 import { generateTaskStream } from '../../public/scripts/generate-task.js';
@@ -257,6 +319,25 @@ describe('generateTaskStream — openai happy path', () => {
 
         const final = await result;
         expect(final.assistantText).toBe('partial-final');
+    });
+
+    test('apiPresetName forwards through streaming dispatch to sender', async () => {
+        // Regression guard: dispatchToSenderStreaming used to drop
+        // apiPresetName, so profile-scoped knobs (RPM throttle, per-profile
+        // max-request-retries) fell back to the active main-chat profile.
+        let capturedPresetName = null;
+        const fakeStreamingOpenAI = async (type, msgs, signal, opts) => {
+            capturedPresetName = opts.apiPresetName;
+            return async function* gen() {
+                yield { text: 'ok', toolCalls: [], state: { reasoning: '', signature: '', images: [], toolSignatures: {} } };
+            };
+        };
+        const { result } = generateTaskStream({
+            taskMessages: [{ role: 'user', content: 'hi' }],
+            apiPresetName: 'P1',
+        }, { _injected: baseInjected({ senders: { sendOpenAIRequest: fakeStreamingOpenAI } }) });
+        await result;
+        expect(capturedPresetName).toBe('P1');
     });
 
     test('jsonSchema mode parses streamed content into result.jsonData', async () => {

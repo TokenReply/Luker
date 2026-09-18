@@ -13,30 +13,34 @@ import {
 import { fetchFileList, fetchFileContent, saveFileContent, deleteFile, renameFile } from './studio.js';
 import { applyEdits } from '../../../lib/edits/index.js';
 import { showConflictResolution } from '../../../lib/edits/conflict-ui.js';
-import { characters, this_chid, saveMetadata, chat_metadata, getRequestHeaders } from '../../../../script.js';
-import { loadWorldInfo, createWorldInfoEntry, deleteWorldInfoEntry, saveWorldInfo, createNewWorldInfo, world_names, selected_world_info, charUpdatePrimaryWorld, getChatWorldInfoNames, getCharaAuxWorlds, importEmbeddedWorldInfo, getCharacterEmbeddedWorld } from '../../../world-info.js';
-import { getCharaFilename } from '../../../utils.js';
-import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
-import { getContext } from '../../../st-context.js';
-import { extension_settings, writeExtensionField } from '../../../extensions.js';
 import { getScriptsByType, saveScriptsByType, SCRIPT_TYPES } from '../../regex/engine.js';
-import { uuidv4 } from '../../../utils.js';
 import {
- getCharacterOverrideByAvatar as orchGetCharacterOverrideByAvatar,
- getCharacterIndexByAvatar as orchGetCharacterIndexByAvatar,
- getCharacterExtensionDataByAvatar as orchGetCharacterExtensionDataByAvatar,
- normalizeCharacterOverrideMode as orchNormalizeCharacterOverrideMode,
- applyCharacterExecutionModeForAvatar as orchApplyCharacterExecutionModeForAvatar,
-} from '../../orchestrator/character-overrides.js';
-import { persistOrchestratorCharacterExtension } from '../../orchestrator/editor-persist.js';
-import {
- getSchemaScopeInfo as mgGetSchemaScopeInfo,
- getAdvancedScopeInfo as mgGetAdvancedScopeInfo,
- persistCharacterSchemaOverride as mgPersistCharacterSchemaOverride,
- removeCharacterSchemaOverride as mgRemoveCharacterSchemaOverride,
- persistCharacterAdvancedOverride as mgPersistCharacterAdvancedOverride,
- removeCharacterAdvancedOverride as mgRemoveCharacterAdvancedOverride,
-} from '../../memory-graph/character-overrides.js';
+ listCtxKeys,
+ describeCtxPath,
+ listLukerDocs,
+ readLukerDoc,
+} from '../../../iteration-library/tools/ctx-and-docs-discovery.js';
+
+const __ctx = Luker.getContext();
+const characters = __ctx.characters;
+const saveMetadata = __ctx.saveMetadata;
+const getRequestHeaders = __ctx.getRequestHeaders;
+const loadWorldInfo = __ctx.loadWorldInfo;
+const createWorldInfoEntry = __ctx.worldInfoEntry.create;
+const deleteWorldInfoEntry = __ctx.worldInfoEntry.delete;
+const saveWorldInfo = __ctx.saveWorldInfo;
+const createNewWorldInfo = __ctx.createWorldBook;
+const charUpdatePrimaryWorld = __ctx.charUpdatePrimaryWorld;
+const getChatWorldInfoNames = __ctx.chatWorldInfo.getNames;
+const getCharaAuxWorlds = __ctx.getCharaAuxWorlds;
+const importEmbeddedWorldInfo = __ctx.importEmbeddedWorldInfo;
+const getCharacterEmbeddedWorld = __ctx.getCharacterEmbeddedWorld;
+const getCharaFilename = __ctx.getCharaFilename;
+const SlashCommandParser = __ctx.SlashCommandParser;
+const getContext = Luker.getContext;
+const extension_settings = __ctx.extensionSettings;
+const writeExtensionField = __ctx.writeExtensionField;
+const uuidv4 = __ctx.uuidv4;
 
 const MODULE_NAME = 'card-app/studio/ai';
 const MAX_TOOL_ROUNDS = 10;
@@ -202,7 +206,7 @@ function buildTools() {
  type: 'function',
  function: {
  name: TOOL_NAMES.WORLDINFO_LIST_BOOKS,
- description: 'List world book names visible to the current character: character primary (from character.data.extensions.world — the card\'s primary book), character auxiliary (from world_info.charLore[].extraBooks — extra books bound via Luker\'s lorebook editor), chat-bound (from chat_metadata.world_info — per-save state, resets on new chat), and globally activated (selected_world_info — every chat). Returns { books: string[], sources: { [name]: \'character\'|\'character_aux\'|\'chat\'|\'global\' } } so you can tell which book lives at which scope. Chat-bound mutation is a CardApp runtime concern (use ctx.setChatWorldBooks in card code) — Studio reads via this tool but never mutates chat-bound bindings.',
+ description: 'List world book names visible to the current character: character primary (from character.data.extensions.world — the card\'s primary book), character auxiliary (from world_info.charLore[].extraBooks — extra books bound via Luker\'s lorebook editor), chat-bound (from chat metadata — per-save state, resets on new chat), and globally activated (every chat). Returns { books: string[], sources: { [name]: \'character\'|\'character_aux\'|\'chat\'|\'global\' } } so you can tell which book lives at which scope. Chat-bound mutation is a CardApp runtime concern (use ctx.setChatWorldBooks in card code) — Studio reads via this tool but never mutates chat-bound bindings.',
  parameters: { type: 'object', properties: {}, additionalProperties: false },
  },
  },
@@ -445,7 +449,7 @@ function buildTools() {
  type: 'function',
  function: {
  name: TOOL_NAMES.ORCHESTRATOR_GET_OVERRIDE,
- description: 'Read the orchestrator override stored on the active character card (character.data.extensions.orchestrator.override). Always character-scoped — never reads global orchestrator settings. Returns the raw payload or null. Shape: { mode: \'spec\'|\'agenda\'|\'loop\', enabled, spec?, agenda?, loop?, presets?, name?, notes?, updatedAt }. Use this to design multi-agent orchestration tailored to this card.',
+ description: 'Read the orchestrator override summary for the active character card. Always character-scoped — never reads global orchestrator settings. Returns `{ mode, enabled }` for the saved execution mode (or null when no per-character preset library exists for that mode). The full per-mode preset payload (spec / agenda / loop / director) is stored in `presetLibraries.<mode>` on the card and is managed through the orchestrator iteration studio rather than this tool.',
  parameters: { type: 'object', properties: {}, additionalProperties: false },
  },
  },
@@ -453,13 +457,13 @@ function buildTools() {
  type: 'function',
  function: {
  name: TOOL_NAMES.ORCHESTRATOR_SET_OVERRIDE,
- description: 'Replace the entire orchestrator override on the active character card. Mode is auto-pinned by content (mode field reset based on whichever sub-payload is present + freshest updatedAt). Always character-scoped — global orchestrator settings are never touched. The shape must match the orchestrator schema; consult docs (development/extension-api/orchestrator.md if available, or read_luker_doc on orchestrator-related files) and existing override (via character_get_orchestrator) before writing.',
+ description: 'Toggle the per-character orchestrator override enabled flag for the saved execution mode (overrideEnabled[mode]). The card\'s preset library is preserved either way; only the flag flips. Always character-scoped — global orchestrator settings are never touched. The card must already have a preset library for the saved mode (otherwise there is nothing to enable / disable); populate it through the orchestrator iteration studio first.',
  parameters: {
  type: 'object',
  properties: {
- override: { type: 'object', description: 'Full override payload to persist. Required keys vary by mode: spec mode needs spec+presets; agenda mode needs agenda; loop mode needs loop. enabled/name/notes/updatedAt are optional metadata.', additionalProperties: true },
+ enabled: { type: 'boolean', description: 'true → apply the card\'s preset library; false → fall back to the global profile while preserving the library for re-enabling later.' },
  },
- required: ['override'],
+ required: ['enabled'],
  additionalProperties: false,
  },
  },
@@ -468,7 +472,7 @@ function buildTools() {
  type: 'function',
  function: {
  name: TOOL_NAMES.ORCHESTRATOR_CLEAR_OVERRIDE,
- description: 'Remove the orchestrator override from the active character card so the card falls back to global orchestrator settings. Always character-scoped.',
+ description: 'Remove every orchestrator override from the active character card. Wipes the per-mode preset libraries, the active-preset ids, the enabled flags, and the saved-mode pin so the card falls back to global orchestrator settings. Always character-scoped.',
  parameters: { type: 'object', properties: {}, additionalProperties: false },
  },
  },
@@ -615,7 +619,7 @@ function buildTools() {
  type: 'function',
  function: {
  name: TOOL_NAMES.CARDAPP_SET_ENABLED,
- description: 'Turn CardApp on or off for this character (writes data.extensions.card_app.enabled). The current toggle state is already provided in the system context — you do NOT need a separate read tool. Only call this AFTER the user has explicitly confirmed they want CardApp enabled (or disabled). Do NOT call this unprompted just because you see CardApp-style code. The character is persisted automatically.',
+ description: 'Turn CardApp on or off for this character (writes data.extensions.card_app.enabled). Only call this AFTER the user has explicitly confirmed they want CardApp enabled (or disabled). Do NOT call this unprompted just because you see CardApp-style code. If you need to know the current toggle state, ask the user — Studio has no read-only inspector for it. The response returns was_enabled so you know what the previous value was. The character is persisted automatically.',
  parameters: {
  type: 'object',
  properties: {
@@ -705,7 +709,7 @@ export function applyPatch(content, oldText, newText) {
  return null;
 }
 
-// ==================== Path 2 helpers (edits-lib batch integration) ====================
+// ==================== edits-lib helpers ====================
 
 /**
  * Parse a CardApp file-op path like `files["index.js"]` back into the bare
@@ -873,10 +877,10 @@ async function executeTool(charId, toolName, args, options = {}) {
  }
  // ==================== Character Fields ====================
  case TOOL_NAMES.CHARACTER_GET_FIELDS: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
- const char = characters[this_chid];
+ const char = characters[__ctx.characterId];
  const d = char?.data || {};
  return {
  ok: true,
@@ -898,12 +902,12 @@ async function executeTool(charId, toolName, args, options = {}) {
  depth_prompt_prompt: d.depth_prompt?.prompt || '',
  depth_prompt_depth: d.depth_prompt?.depth ?? 4,
  depth_prompt_role: d.depth_prompt?.role || 'system',
- embedded_world: getCharacterEmbeddedWorld(this_chid),
+ embedded_world: getCharacterEmbeddedWorld(__ctx.characterId),
  },
  };
  }
  case TOOL_NAMES.CHARACTER_UPDATE_FIELDS: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
  // Form-level fields go through updateCharacterData (which feeds
@@ -937,7 +941,7 @@ async function executeTool(charId, toolName, args, options = {}) {
  const formPatch = {};
  /** @type {Record<string, any>} */
  const extPatchesByTopKey = {};
- const char = characters[this_chid];
+ const char = characters[__ctx.characterId];
  const prevExt = (char?.data?.extensions && typeof char.data.extensions === 'object')
  ? char.data.extensions
  : {};
@@ -989,25 +993,25 @@ async function executeTool(charId, toolName, args, options = {}) {
  }
  }
  if (Object.keys(formPatch).length > 0) {
- await getContext().updateCharacterData(this_chid, formPatch, { immediate: true });
+ await getContext().updateCharacterData(__ctx.characterId, formPatch, { immediate: true });
  }
  for (const [topKey, value] of Object.entries(extPatchesByTopKey)) {
- await writeExtensionField(this_chid, topKey, value);
+ await writeExtensionField(__ctx.characterId, topKey, value);
  }
  return { ok: true, message: `Updated fields: ${updated.join(', ')}` };
  }
  // ==================== World Info ====================
  case TOOL_NAMES.WORLDINFO_LIST_BOOKS: {
- const charData = characters[this_chid];
+ const charData = characters[__ctx.characterId];
  const boundBook = String(charData?.data?.extensions?.world || '').trim();
  const auxBooks = (() => {
  const fileName = charData?.avatar ? getCharaFilename(null, { manualAvatarKey: charData.avatar }) : '';
  return getCharaAuxWorlds(fileName);
  })();
  const chatBooks = (() => {
- try { return getChatWorldInfoNames(chat_metadata); } catch { return []; }
+ try { return getChatWorldInfoNames(__ctx.chatMetadata); } catch { return []; }
  })();
- const globalBooks = Array.isArray(selected_world_info) ? selected_world_info : [];
+ const globalBooks = Array.isArray(__ctx.chatWorldInfo.globalSelection) ? __ctx.chatWorldInfo.globalSelection : [];
  const books = [];
  const sources = {};
  const push = (name, source) => {
@@ -1077,7 +1081,7 @@ async function executeTool(charId, toolName, args, options = {}) {
  if (Object.keys(entryFields).length > 0) {
  Object.assign(newEntry, entryFields);
  }
- await saveWorldInfo(args.book_name, data, true);
+ await saveWorldInfo(args.book_name, data, true, { refreshEditor: true });
  return { ok: true, entry: newEntry };
  }
  case TOOL_NAMES.WORLDINFO_UPDATE_ENTRY: {
@@ -1087,20 +1091,20 @@ async function executeTool(charId, toolName, args, options = {}) {
  if (!entry) return { ok: false, error: `Entry UID ${args.uid} not found` };
  Object.assign(entry, args.patch);
  entry.uid = args.uid;
- await saveWorldInfo(args.book_name, data, true);
+ await saveWorldInfo(args.book_name, data, true, { refreshEditor: true });
  return { ok: true, message: `Entry ${args.uid} updated` };
  }
  case TOOL_NAMES.WORLDINFO_DELETE_ENTRY: {
  const data = await loadWorldInfo(args.book_name);
  if (!data) return { ok: false, error: `World book "${args.book_name}" not found` };
  await deleteWorldInfoEntry(data, args.uid, { silent: true });
- await saveWorldInfo(args.book_name, data, true);
+ await saveWorldInfo(args.book_name, data, true, { refreshEditor: true });
  return { ok: true, message: `Entry ${args.uid} deleted` };
  }
  case TOOL_NAMES.WORLDINFO_CREATE_BOOK: {
  const name = String(args?.book_name || '').trim();
  if (!name) return { ok: false, error: 'book_name required' };
- if (world_names.includes(name)) {
+ if (__ctx.getWorldInfoNames().includes(name)) {
  return { ok: true, book_name: name, message: `World book "${name}" already exists.`, created: false };
  }
  const created = await createNewWorldInfo(name, { interactive: false });
@@ -1108,16 +1112,16 @@ async function executeTool(charId, toolName, args, options = {}) {
  return { ok: true, book_name: name, message: `World book "${name}" created.`, created: true };
  }
  case TOOL_NAMES.CHARACTER_IMPORT_EMBEDDED_WORLD: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
- const charData = characters[this_chid];
+ const charData = characters[__ctx.characterId];
  const book = charData?.data?.character_book;
  if (!book) {
  return { ok: false, error: 'No embedded world book on this character (data.character_book is empty).' };
  }
  const boundName = String(charData?.data?.extensions?.world || '').trim();
- if (boundName && world_names.includes(boundName)) {
+ if (boundName && __ctx.getWorldInfoNames().includes(boundName)) {
  return { ok: true, message: `Character is already bound to world "${boundName}"; embedded book skipped.`, imported: false, world: boundName };
  }
  // Mirror the UI flow in importEmbeddedWorldInfo: stash the chid on the
@@ -1126,7 +1130,7 @@ async function executeTool(charId, toolName, args, options = {}) {
  // sets character.data.extensions.world to the imported name.
  const $info = $('#import_character_info');
  const previousChid = $info.data('chid');
- $info.data('chid', this_chid);
+ $info.data('chid', __ctx.characterId);
  try {
  await importEmbeddedWorldInfo(true);
  } finally {
@@ -1136,7 +1140,7 @@ async function executeTool(charId, toolName, args, options = {}) {
  $info.data('chid', previousChid);
  }
  }
- const importedName = String(characters[this_chid]?.data?.extensions?.world || '').trim();
+ const importedName = String(characters[__ctx.characterId]?.data?.extensions?.world || '').trim();
  return { ok: true, message: `Embedded world imported and bound as "${importedName}".`, imported: true, world: importedName };
  }
  case TOOL_NAMES.WORLDINFO_REPLACE_ENTRIES: {
@@ -1154,7 +1158,7 @@ async function executeTool(charId, toolName, args, options = {}) {
  }
  created.push(newEntry);
  }
- await saveWorldInfo(args.book_name, data, true);
+ await saveWorldInfo(args.book_name, data, true, { refreshEditor: true });
  return { ok: true, entries: created, message: `Replaced entries in "${args.book_name}" (${created.length} written).` };
  }
  // ==================== Regex Scripts ====================
@@ -1180,7 +1184,7 @@ async function executeTool(charId, toolName, args, options = {}) {
  if (scope !== 'character' && scope !== 'global') {
  return { ok: false, error: `scope must be 'character' or 'global'` };
  }
- if (scope === 'character' && (this_chid === undefined || this_chid === null)) {
+ if (scope === 'character' && (__ctx.characterId === undefined || __ctx.characterId === null)) {
  return { ok: false, error: 'No active character — cannot write card-level regex' };
  }
  const scriptType = scope === 'character' ? SCRIPT_TYPES.SCOPED : SCRIPT_TYPES.GLOBAL;
@@ -1212,7 +1216,7 @@ async function executeTool(charId, toolName, args, options = {}) {
  if (scope !== 'character' && scope !== 'global') {
  return { ok: false, error: `scope must be 'character' or 'global'` };
  }
- if (scope === 'character' && (this_chid === undefined || this_chid === null)) {
+ if (scope === 'character' && (__ctx.characterId === undefined || __ctx.characterId === null)) {
  return { ok: false, error: 'No active character — cannot write card-level regex' };
  }
  const scriptType = scope === 'character' ? SCRIPT_TYPES.SCOPED : SCRIPT_TYPES.GLOBAL;
@@ -1233,7 +1237,7 @@ async function executeTool(charId, toolName, args, options = {}) {
  if (scope !== 'character' && scope !== 'global') {
  return { ok: false, error: `scope must be 'character' or 'global'` };
  }
- if (scope === 'character' && (this_chid === undefined || this_chid === null)) {
+ if (scope === 'character' && (__ctx.characterId === undefined || __ctx.characterId === null)) {
  return { ok: false, error: 'No active character — cannot write card-level regex' };
  }
  const scriptType = scope === 'character' ? SCRIPT_TYPES.SCOPED : SCRIPT_TYPES.GLOBAL;
@@ -1249,71 +1253,90 @@ async function executeTool(charId, toolName, args, options = {}) {
  }
  // ==================== Orchestrator (per-character override) ====================
  case TOOL_NAMES.ORCHESTRATOR_GET_OVERRIDE: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
+ const orch = __ctx.getExtensionApi('orchestrator');
+ if (!orch) return { ok: false, error: 'orchestrator extension is not loaded' };
  const lukerCtx = getContext();
- const charData = characters[this_chid];
+ const charData = characters[__ctx.characterId];
  const avatar = String(charData?.avatar || '').trim();
  if (!avatar) return { ok: false, error: 'Character has no avatar' };
- const override = orchGetCharacterOverrideByAvatar(lukerCtx, avatar);
+ const override = orch.getCharacterOverrideByAvatar(lukerCtx, avatar);
  return { ok: true, override: override || null };
  }
  case TOOL_NAMES.ORCHESTRATOR_SET_OVERRIDE: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
- const override = args?.override;
- if (!override || typeof override !== 'object') {
- return { ok: false, error: 'override must be an object' };
+ if (typeof args?.enabled !== 'boolean') {
+ return { ok: false, error: 'enabled must be a boolean' };
  }
+ const orch = __ctx.getExtensionApi('orchestrator');
+ if (!orch) return { ok: false, error: 'orchestrator extension is not loaded' };
  const lukerCtx = getContext();
- const charData = characters[this_chid];
+ const charData = characters[__ctx.characterId];
  const avatar = String(charData?.avatar || '').trim();
  if (!avatar) return { ok: false, error: 'Character has no avatar' };
- const characterIndex = orchGetCharacterIndexByAvatar(lukerCtx, avatar);
- if (characterIndex < 0) return { ok: false, error: 'Character not found in context' };
- const previous = orchGetCharacterExtensionDataByAvatar(lukerCtx, avatar);
- const nextOverride = orchNormalizeCharacterOverrideMode({ ...override });
- const ok = await persistOrchestratorCharacterExtension(lukerCtx, characterIndex, { ...previous, override: nextOverride });
- if (ok) {
- // Realign extension_settings.orchestrator.executionMode so the
- // dispatcher in main.js picks the override's branch on the next
- // generation. Without this an override that switches modes is
- // silently ignored. Mirrors orchestrator/main.js:6684.
- orchApplyCharacterExecutionModeForAvatar(lukerCtx, extension_settings?.orchestrator, avatar);
+ const savedMode = orch.getCharacterSavedExecutionModeByAvatar
+ ? orch.getCharacterSavedExecutionModeByAvatar(lukerCtx, avatar)
+ : '';
+ if (!savedMode) {
+ return { ok: false, error: 'Character has no orchestrator preset library to enable. Populate one through the orchestrator iteration studio first.' };
  }
- return ok ? { ok: true, message: 'Orchestrator override updated.', mode: nextOverride.mode || null } : { ok: false, error: 'Failed to persist orchestrator override' };
+ const setter = ({
+ spec: orch.setCharacterSpecOverrideEnabled,
+ agenda: orch.setCharacterAgendaOverrideEnabled,
+ loop: orch.setCharacterLoopOverrideEnabled,
+ director: orch.setCharacterDirectorOverrideEnabled,
+ })[savedMode];
+ if (typeof setter !== 'function') {
+ return { ok: false, error: `No enable-toggle setter for mode "${savedMode}"` };
+ }
+ const ok = await setter(lukerCtx, avatar, args.enabled);
+ if (ok) {
+ orch.applyCharacterExecutionModeForAvatar(lukerCtx, extension_settings?.orchestrator, avatar);
+ }
+ return ok
+ ? { ok: true, message: `Orchestrator override ${args.enabled ? 'enabled' : 'disabled'} for mode "${savedMode}".`, mode: savedMode, enabled: args.enabled }
+ : { ok: false, error: 'Failed to toggle orchestrator override flag' };
  }
  case TOOL_NAMES.ORCHESTRATOR_CLEAR_OVERRIDE: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
+ const orch = __ctx.getExtensionApi('orchestrator');
+ if (!orch) return { ok: false, error: 'orchestrator extension is not loaded' };
  const lukerCtx = getContext();
- const charData = characters[this_chid];
+ const charData = characters[__ctx.characterId];
  const avatar = String(charData?.avatar || '').trim();
  if (!avatar) return { ok: false, error: 'Character has no avatar' };
- const characterIndex = orchGetCharacterIndexByAvatar(lukerCtx, avatar);
+ const characterIndex = orch.getCharacterIndexByAvatar(lukerCtx, avatar);
  if (characterIndex < 0) return { ok: false, error: 'Character not found in context' };
- const previous = orchGetCharacterExtensionDataByAvatar(lukerCtx, avatar);
+ const previous = orch.getCharacterExtensionDataByAvatar(lukerCtx, avatar);
  const nextPayload = { ...previous };
  delete nextPayload.override;
+ delete nextPayload.presetLibraries;
+ delete nextPayload.activePresetIds;
+ delete nextPayload.overrideEnabled;
  // Pass null when nothing else is left so the server-side handler
  // removes the whole extensions.orchestrator blob instead of leaving {}.
  const finalPayload = Object.keys(nextPayload).length === 0 ? null : nextPayload;
- const ok = await persistOrchestratorCharacterExtension(lukerCtx, characterIndex, finalPayload);
+ const ok = await orch.persistOrchestratorCharacterExtension(lukerCtx, characterIndex, finalPayload);
  if (ok) {
  // Realign mode flag — the runtime would otherwise keep the prior
  // override's pinned mode active even though the override is gone.
- orchApplyCharacterExecutionModeForAvatar(lukerCtx, extension_settings?.orchestrator, avatar);
+ orch.applyCharacterExecutionModeForAvatar(lukerCtx, extension_settings?.orchestrator, avatar);
  }
  return ok ? { ok: true, message: 'Orchestrator override cleared (falling back to global).' } : { ok: false, error: 'Failed to clear orchestrator override' };
  }
  // ==================== Memory Graph (per-character override) ====================
  case TOOL_NAMES.MEMORY_GRAPH_GET: {
+ const mg = __ctx.getExtensionApi('memory-graph');
+ if (!mg) return { ok: false, error: 'memory-graph extension is not loaded' };
  const lukerCtx = getContext();
- const schemaInfo = mgGetSchemaScopeInfo(lukerCtx);
- const advancedInfo = mgGetAdvancedScopeInfo(lukerCtx);
+ const schemaInfo = mg.getSchemaScopeInfo(lukerCtx);
+ const advancedInfo = mg.getAdvancedScopeInfo(lukerCtx);
  return {
  ok: true,
  schema: { scope: schemaInfo.scope, hasOverride: !!schemaInfo.hasOverride, schema: schemaInfo.schema },
@@ -1321,35 +1344,39 @@ async function executeTool(charId, toolName, args, options = {}) {
  };
  }
  case TOOL_NAMES.MEMORY_GRAPH_SET_SCHEMA: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
+ const mg = __ctx.getExtensionApi('memory-graph');
+ if (!mg) return { ok: false, error: 'memory-graph extension is not loaded' };
  const lukerCtx = getContext();
- const charData = characters[this_chid];
+ const charData = characters[__ctx.characterId];
  const avatar = String(charData?.avatar || '').trim();
  if (!avatar) return { ok: false, error: 'Character has no avatar' };
  const schema = args?.schema;
  const isClear = schema === null || schema === undefined;
  const ok = isClear
- ? await mgRemoveCharacterSchemaOverride(lukerCtx, avatar)
- : await mgPersistCharacterSchemaOverride(lukerCtx, avatar, schema);
+ ? await mg.removeCharacterSchemaOverride(lukerCtx, avatar)
+ : await mg.persistCharacterSchemaOverride(lukerCtx, avatar, schema);
  return ok
  ? { ok: true, message: isClear ? 'Memory-graph schema override cleared (falling back to global).' : 'Memory-graph schema override updated.' }
  : { ok: false, error: 'Failed to update memory-graph schema override' };
  }
  case TOOL_NAMES.MEMORY_GRAPH_SET_ADVANCED: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
+ const mg = __ctx.getExtensionApi('memory-graph');
+ if (!mg) return { ok: false, error: 'memory-graph extension is not loaded' };
  const lukerCtx = getContext();
- const charData = characters[this_chid];
+ const charData = characters[__ctx.characterId];
  const avatar = String(charData?.avatar || '').trim();
  if (!avatar) return { ok: false, error: 'Character has no avatar' };
  const advanced = args?.advanced;
  const isClear = advanced === null || advanced === undefined;
  const ok = isClear
- ? await mgRemoveCharacterAdvancedOverride(lukerCtx, avatar)
- : await mgPersistCharacterAdvancedOverride(lukerCtx, avatar, advanced);
+ ? await mg.removeCharacterAdvancedOverride(lukerCtx, avatar)
+ : await mg.persistCharacterAdvancedOverride(lukerCtx, avatar, advanced);
  return ok
  ? { ok: true, message: isClear ? 'Memory-graph advanced override cleared (falling back to global).' : 'Memory-graph advanced override updated.' }
  : { ok: false, error: 'Failed to update memory-graph advanced override' };
@@ -1412,120 +1439,32 @@ async function executeTool(charId, toolName, args, options = {}) {
  };
  }
  case TOOL_NAMES.LUKER_CTX_LIST_KEYS: {
- const filter = String(args?.filter || '').toLowerCase();
- let lukerCtx;
- try { lukerCtx = getContext(); } catch (e) { return { ok: false, error: `getContext() failed: ${e?.message || e}` }; }
- const result = [];
- for (const key of Object.keys(lukerCtx).sort()) {
- if (filter && !key.toLowerCase().includes(filter)) continue;
- const v = lukerCtx[key];
- let type = typeof v;
- if (v === null) type = 'null';
- else if (Array.isArray(v)) type = 'array';
- result.push({ key, type });
- }
- return { ok: true, count: result.length, keys: result };
+ return await listCtxKeys({ filter: String(args?.filter || '') });
  }
  case TOOL_NAMES.LUKER_CTX_DESCRIBE: {
- const path = String(args?.path || '').trim();
- if (!path) return { ok: false, error: 'path is required' };
- const segments = path.split('.').map(s => s.trim()).filter(Boolean);
- let value;
- try { value = getContext(); } catch (e) { return { ok: false, error: `getContext() failed: ${e?.message || e}` }; }
- let walked = '';
- for (const seg of segments) {
- if (value == null) {
- return { ok: false, error: `Path "${walked}" is null/undefined; cannot descend into "${seg}"` };
- }
- if (!(seg in value)) {
- return { ok: false, error: `Property "${seg}" not found at path "${walked || 'root'}"` };
- }
- value = value[seg];
- walked = walked ? `${walked}.${seg}` : seg;
- }
- const out = { ok: true, path };
- if (value === null) {
- out.type = 'null';
- } else if (Array.isArray(value)) {
- out.type = 'array';
- out.length = value.length;
- } else if (typeof value === 'function') {
- out.type = 'function';
- out.parameterCount = value.length;
- out.functionName = value.name || '';
- try {
- const src = String(value).replace(/\s+/g, ' ');
- out.sourcePreview = src.length > 280 ? src.slice(0, 277) + '...' : src;
- } catch { out.sourcePreview = ''; }
- } else if (typeof value === 'object') {
- out.type = 'object';
- const subKeys = Object.keys(value);
- out.subKeyCount = subKeys.length;
- out.subKeys = subKeys.slice(0, 60).map(k => {
- const v = value[k];
- let t = typeof v;
- if (v === null) t = 'null';
- else if (Array.isArray(v)) t = 'array';
- return { key: k, type: t };
- });
- if (subKeys.length > 60) out.note = `${subKeys.length - 60} more keys not shown; descend further with a more specific path`;
- } else {
- out.type = typeof value;
- try { out.value = JSON.stringify(value); } catch { out.value = String(value); }
- }
- return out;
+ return await describeCtxPath({ path: String(args?.path || '') });
  }
  case TOOL_NAMES.DOCS_LIST: {
- const filter = String(args?.filter || '').toLowerCase();
- const includeTranslations = !!args?.includeTranslations;
- try {
- const resp = await fetch('/api/docs/list', { headers: getRequestHeaders() });
- if (!resp.ok) return { ok: false, error: `Doc list endpoint returned ${resp.status}` };
- const data = await resp.json();
- const all = Array.isArray(data?.files) ? data.files : [];
- const isTranslation = (p) => /^(zh-CN|zh-TW)\//i.test(String(p || ''));
- const baseSet = includeTranslations ? all : all.filter(f => !isTranslation(f.path));
- const files = filter ? baseSet.filter(f => String(f.path || '').toLowerCase().includes(filter)) : baseSet;
- return {
- ok: true,
- count: files.length,
- totalCount: all.length,
- hiddenTranslations: includeTranslations ? 0 : all.filter(f => isTranslation(f.path)).length,
- files,
- };
- } catch (e) {
- return { ok: false, error: `Failed to list docs: ${e?.message || e}` };
- }
+ return await listLukerDocs({
+ filter: String(args?.filter || ''),
+ includeTranslations: !!args?.includeTranslations,
+ });
  }
  case TOOL_NAMES.DOCS_READ: {
- const docPath = String(args?.path || '').trim();
- if (!docPath) return { ok: false, error: 'path is required' };
- try {
- const url = `/api/docs/file?path=${encodeURIComponent(docPath)}`;
- const resp = await fetch(url, { headers: getRequestHeaders() });
- if (!resp.ok) {
- let detail = '';
- try { detail = (await resp.json())?.error || ''; } catch { /* ignore */ }
- return { ok: false, error: `Doc fetch failed (${resp.status})${detail ? ': ' + detail : ''}` };
- }
- const data = await resp.json();
- return { ok: true, path: data?.path || docPath, size: data?.size || 0, content: String(data?.content || '') };
- } catch (e) {
- return { ok: false, error: `Failed to read doc: ${e?.message || e}` };
- }
+ return await readLukerDoc({ path: String(args?.path || '') });
  }
  case TOOL_NAMES.CARDAPP_SET_ENABLED: {
- if (this_chid === undefined || this_chid === null) {
+ if (__ctx.characterId === undefined || __ctx.characterId === null) {
  return { ok: false, error: 'No active character' };
  }
  const next = !!args?.enabled;
- const char = characters[this_chid];
+ const char = characters[__ctx.characterId];
  if (!char) return { ok: false, error: 'Character not found' };
  const previous = !!char?.data?.extensions?.card_app?.enabled;
  const prevCardApp = (char?.data?.extensions?.card_app && typeof char.data.extensions.card_app === 'object')
  ? char.data.extensions.card_app
  : {};
- await writeExtensionField(this_chid, 'card_app', { ...prevCardApp, enabled: next });
+ await writeExtensionField(__ctx.characterId, 'card_app', { ...prevCardApp, enabled: next });
  // Keep the editor checkbox in sync if the popup is currently open.
  const $checkbox = $('#card_app_enabled');
  if ($checkbox.length > 0 && $checkbox.prop('checked') !== next) {
@@ -1568,7 +1507,7 @@ This is why state injection (a constant world book entry containing \`{{getvar::
 Corollaries:
 - Quick-action buttons work *because* they call \`ctx.sendMessage(text)\` and the text becomes a real user message the AI processes. A button that mutates UI without sending text is invisible to the AI.
 - If your UI tracks something the AI should reason about, that something must end up in the prompt — usually via a chat variable surfaced in the state-injection entry.
-- Conversely, when the AI emits \`{{setvar::aw_hp::20}}\`, the value lands in \`chat_metadata.variables\`. The UI reads from there; the variables are the shared source of truth between AI and UI.
+- Conversely, when the AI emits \`{{setvar::aw_hp::20}}\`, the value lands in \`__ctx.chatMetadata.variables\`. The UI reads from there; the variables are the shared source of truth between AI and UI.
 
 ## What CardApp runtime can and can't reason about
 
@@ -1587,7 +1526,7 @@ Variables the AI sees go through one of three writers:
 2. **first_mes** — embed \`{{setvar::name::initial}}\` so the seed binds to floor 0. Right for initial values.
 3. **CardApp, bound to a floor** — \`ctx.setVariable(key, value, { floor: latestMessageId })\` appends a setvar op to that floor's var_ops; swipe/delete/branch reconcile it like an AI-written macro. Right for UI-driven micro-edits the AI also cares about (a +1 affinity button, inline typo fix in a description).
 
-Never use \`ctx.setVariable(key, value)\` without \`floor\` for state the AI reads — it writes to \`chat_metadata\` and skips op-log, so swipes won't roll it back. The unbound form is only correct for pure UI state the AI doesn't see (open tab, draft form values, panel selection).
+Never use \`ctx.setVariable(key, value)\` without \`floor\` for state the AI reads — it writes to \`__ctx.chatMetadata\` and skips op-log, so swipes won't roll it back. The unbound form is only correct for pure UI state the AI doesn't see (open tab, draft form values, panel selection).
 
 ## Common CardApp request patterns
 
@@ -1661,13 +1600,15 @@ Once the layer set is decided, move on to the actual card content (description, 
 - ctx.getCharacterData() — Get character data object
 - ctx.updateCharacterFields(fields) async — Update card fields (description, personality, scenario, first_mes, mes_example, world, etc.). Same field names as the Studio \`character_update_fields\` tool. Use sparingly from CardApp runtime; most card content is set at authoring time.
 - ctx.getVariable(key) — Get chat variable (use this for HP / gold / affinity / inventory / quest flags — i.e. anything macro-driven and AI-mutable)
-- ctx.setVariable(key, value, options?) async — Set a chat variable. Pass \`{ floor: latestMessageId }\` for AI-readable state — appends a setvar op to that floor's var_ops, so swipe/delete/branch reconcile it like an AI-written \`{{setvar}}\`. Without \`floor\`, writes straight to \`chat_metadata.variables\` and skips op-log — only safe for ephemeral UI state the AI doesn't see (open tab, draft form values, panel selection)
-- ctx.getChatState(namespace, options?) async — Read a chat-bound state namespace (server-backed via /api/chats/state/, NOT chat_metadata). Use for structured CardApp state that doesn't fit a flat variable.
-- ctx.updateChatState(namespace, updater, options?) async — Reducer-style write of chat-bound state. Returns { ok, state, updated }.
-- ctx.patchChatState(namespace, operations, options?) async — Apply JSON-patch ops to chat-bound state.
-- ctx.deleteChatState(namespace, options?) async — Drop a chat-bound state namespace.
-- ctx.getCharacterState(namespace) async — Read character-bound state (avatar auto-resolved). Survives across every chat with this character — for plugin/CardApp config, not per-run state.
-- ctx.setCharacterState(namespace, data) async — Write character-bound state (avatar auto-resolved). Pass null to delete.
+- ctx.setVariable(key, value, options?) async — Set a chat variable. Pass \`{ floor: latestMessageId }\` for AI-readable state — appends a setvar op to that floor's var_ops, so swipe/delete/branch reconcile it like an AI-written \`{{setvar}}\`. Without \`floor\`, writes straight to \`__ctx.chatMetadata.variables\` and skips op-log — only safe for ephemeral UI state the AI doesn't see (open tab, draft form values, panel selection)
+- ctx.getChatState(namespace, options?) async — Read a chat-bound state namespace (server-backed via /api/chats/state/, NOT __ctx.chatMetadata). Use for structured CardApp state that doesn't fit a flat variable. Returns \`{ ok: true, state }\` on hit/empty-miss (state is null when nothing is stored) or \`{ ok: false, state: null, reason, hint }\` on failure.
+- ctx.updateChatState(namespace, updater, options?) async — Reducer-style write of chat-bound state. Returns \`{ ok: true, state, updated }\` on success (updated is false when the reducer returned null/undefined or produced no diff) or \`{ ok: false, reason, hint }\` on failure.
+- ctx.patchChatState(namespace, operations, options?) async — Apply JSON-patch ops to chat-bound state. Returns \`{ ok: true }\` on success or \`{ ok: false, reason, hint }\` on failure.
+- ctx.deleteChatState(namespace, options?) async — Drop a chat-bound state namespace. Returns \`{ ok: true }\` on success or \`{ ok: false, reason, hint }\` on failure.
+- ctx.getCharacterState(namespace) async — Read character-bound state (avatar auto-resolved). Survives across every chat with this character — for plugin/CardApp config, not per-run state. Returns \`{ ok: true, state }\` on hit/empty-miss or \`{ ok: false, state: null, reason, hint }\` on failure.
+- ctx.updateCharacterState(namespace, updater, options?) async — Reducer-style write of character-bound state. Returns \`{ ok: true, state, updated, created? }\` on success or \`{ ok: false, reason, hint }\` on failure.
+- ctx.setCharacterState(namespace, data) async — Whole-object write of character-bound state. Pass null to delete. Prefer updateCharacterState for non-trivial payloads. Returns \`{ ok: true, state }\` on success or \`{ ok: false, reason, hint }\` on failure.
+- ctx.deleteCharacterState(namespace) async — Delete a character-bound sidecar namespace. Returns \`{ ok, reason?, hint? }\`.
 
 ### Chat Management
 - ctx.getChatList() — List all chats for this character
@@ -1768,10 +1709,11 @@ exact slash command name, argument shape, or lukerContext property:
   "development/extension-api/chat-and-state.md" for Floor State,
   "features/state-system.md" for the state system overview, or
   "development/card-developers.md" for the CardApp creator guide.
-- **cardapp_set_enabled({enabled})** — Flip the CardApp toggle. The current
-  toggle state is already in the system context above — no read tool needed.
-  Only call after the user has explicitly confirmed (see "Enabling CardApp"
-  rules below).
+- **cardapp_set_enabled({enabled})** — Flip the CardApp toggle. Studio does
+  not expose a read-only toggle inspector — if you need the current state,
+  ask the user. Only call to change state after the user has explicitly
+  confirmed (see "Enabling CardApp" rules below). The response returns
+  \`was_enabled\` so you know what the previous value was.
 
 ### World book + character-extension tools
 
@@ -1832,6 +1774,8 @@ Per-chat state in CardApps lives in one of two places, picked by **what kind of 
 
 - **Structured namespaces only the CardApp owns** (UI panel state objects, settled tracker payloads, anything you'd otherwise reach for "a JSON store" for) → \`ctx.getChatState\` / \`ctx.updateChatState\` / \`ctx.patchChatState\`. These hit the chat state store (server-backed at \`/api/chats/state/\`) — the same store the rest of Luker (memory-graph, orchestrator, search-tools) uses via \`getContext().getChatState\`. Per-chat scope; the data is durable across reloads but resets on a new chat. Don't put AI-mutable scalars here — they belong in chat variables where macros can reach them.
 
+When any of these state writes fails, the call returns \`{ ok: false, reason, hint }\` instead of throwing. Always check \`result.ok\` before treating the write as successful, and surface \`hint\` to the user via toastr only when the write was user-initiated (not for background autosaves). The \`reason\` enum has 9 values — branch on it to retry CONFLICT or to give up on HTTP_ERROR.
+
 ### Floor State
 
 \`Floor State\` is a thin layer on top of chat state that logs every write at the chat tail (floor index + swipe id) and replays surviving commits whenever the chat structure changes. Use it when your structured state needs to **follow swipes, message deletions, and chat switches automatically** — game progress that should rewind when the user swipes back, trackers that should stay consistent with the active conversation path, etc. Without Floor State, \`ctx.updateChatState\` writes the underlying namespace but doesn't track which floor the write happened on, so swipe-back leaves stale state.
@@ -1847,18 +1791,31 @@ await fs.update((current) => ({ ...current, score: (current?.score ?? 0) + 1 }))
 // Read current state. Floor State is settled by core before any
 // CHAT_CHANGED / MESSAGE_SWIPED / MESSAGE_DELETED listener fires, so
 // reading inside those handlers is safe — no ready() needed there.
-const state = await fs.get();
+// fs.get() (like fs.update / fs.patch / fs.reset / fs.destroy) returns
+// an { ok, state, ... } envelope — destructure state directly when you
+// only care about the value, or branch on ok to handle failures.
+const { state } = await fs.get();
 
 // fs.ready() is only useful when serializing against possibly concurrent
 // fs.update / fs.patch writes (rare in CardApp UI code).
 await fs.ready();
-const latest = await fs.get();
+const { state: latest } = await fs.get();
+
+// Branch on the envelope when you need to react to failures.
+const result = await fs.update(reducer);
+if (!result.ok) {
+    // result.reason is one of VALIDATION_ARGS / VALIDATION_TARGET /
+    // VALIDATION_COMMIT / INSTANCE_DESTROYED / CONFLICT / HTTP_ERROR /
+    // TRANSPORT_ERROR / REPLAY_BROKEN / LOG_WRITE_FAILED.
+    // result.hint is a short English diagnostic string (<= 120 chars).
+    console.warn('Floor State write failed:', result.reason, result.hint);
+}
 \`\`\`
 
 ### Hard rules (violating these breaks state)
 
 - One namespace, one owner. Do NOT mix \`ctx.updateChatState(ns, ...)\` / \`ctx.patchChatState(ns, ...)\` and \`fs.update(...)\` against the same namespace — they write the same backing state object, but Floor State's floor-rebuild replays the commit log and will overwrite any direct write that wasn't logged. Pick one access path per namespace.
-- Reducer must return a plain object. Returning array, primitive, null, or undefined is treated as "no change" (no commit, silent).
+- Reducer must return a plain object. Returning array, primitive, null, or undefined is treated as "no change" — the call still resolves to \`{ ok: true, updated: false }\` (silent-noop is success), NOT \`{ ok: false }\`. Only branch on \`!result.ok\` for real failures.
 - Each instance owns one namespace. Create separate instances per logical state slice.
 - Namespaces ending in \`__floor_log\` are reserved for private commit logs.
 
@@ -1874,17 +1831,17 @@ When you need to write narrative or rules into character data, stay inside the u
 **Edit freely** — these are the fields users actually fill in when authoring a card:
 - \`description\` (角色描述)
 - \`personality\`
-- \`scenario\`
 - \`first_mes\` (第一条消息)
 - \`alternate_greetings\` (替代开场白)
 - \`mes_example\` (对话示例)
 - \`creator_notes\`, \`creator\`, \`character_version\`, \`tags\`, \`name\`
 
 **Leave blank** unless the user explicitly asks otherwise:
+- \`scenario\`
 - \`system_prompt\` (UI label: "Main Prompt")
 - \`post_history_instructions\`
 
-These two are power-user prompt-engineering fields. Most cards in the wild leave them empty; people who use them know they're using them. Putting CardApp state injection or macro vocabularies in \`system_prompt\` ties the gameplay layer to the character's PNG and makes it impossible to disable the rules without editing the card.
+These three are restricted for the same reason: putting content there hard-codes it into the character's PNG so the rules can't be disabled, swapped, or layered without editing the card itself. \`system_prompt\` and \`post_history_instructions\` are power-user prompt-engineering fields most cards in the wild leave empty; people who use them know they're using them. \`scenario\` looks innocuous but it has the same lock-in problem as \`system_prompt\` once you start writing real setting / rules / framing into it.
 
 **Where this content goes instead: world books.** State injection blocks, macro vocabularies, location descriptions, NPC rules — anything that's *content for the LLM* — goes into world book entries. Bind one book to the character via \`character_update_fields({fields: { world: "book_name" }})\` (single book name, no \`.json\` extension; the \`fields\` wrapper is required). See "Where to put the AI instructions" below for positioning details.
 
@@ -1898,7 +1855,7 @@ There's a class of cards where the assumption above ("a card describes ONE perso
 
 For those cards, redistribute character info across surfaces instead of cramming it into one description:
 
-- **\`description\` / \`scenario\`** stop holding "this is who the card is" and instead hold **what the world is and how it works** — the setting's premise, the rules of the simulation, tonal constraints, what the AI's job is as world-runner. That content has to be on the card itself because it's load-bearing for every prompt; nothing else gets injected unconditionally enough to substitute.
+- **\`description\`** stops holding "this is who the card is" and instead holds **what the world is and how it works** — the setting's premise, the rules of the simulation, tonal constraints, what the AI's job is as world-runner. That content has to be on the card itself because it's load-bearing for every prompt; nothing else gets injected unconditionally enough to substitute. \`scenario\` stays blank even for large-world cards — its lock-in problem is the same as \`system_prompt\` (see "Editing the character card" above); use \`description\` plus a constant-true world book entry instead.
 - **Globally activated world books** (or the character-bound primary book) hold the **fixed, canonical cast** — recurring main NPCs, named factions, landmark locations whose guardians/owners are predetermined. One keyed entry per entity (key = name + aliases). These are stable across saves; entries get hand-authored once and edited rarely.
 - **Chat-bound world books** hold the **ephemeral, per-save cast** — NPCs the user invents mid-roleplay, locations they discover through their specific choices, factions born of this run's events. The CardApp can append entries here as the story develops (\`worldinfo_create_entry\` once the book is bound; \`worldinfo_replace_entries\` if you're driving entries from a structured variable per "Variable-driven dynamic world book entries" above).
 - **Memory graph (\`character_sheet\`)** accumulates **discovered/evolving character facts** as the run proceeds — the extractor populates it from dialogue, the recall layer surfaces the relevant slice into the prompt automatically. This complements the world books rather than replacing them: world books are the hand-authored / variable-driven source of truth; the graph is the AI's running notebook.
@@ -1909,7 +1866,7 @@ Don't push this layout onto cards that aren't this shape. A romance companion ca
 
 ## Card portability — use {{user}} and {{char}}, never literal names
 
-Any text you generate that lands in the card or its bound world book — \`description\`, \`personality\`, \`scenario\`, \`first_mes\`, \`mes_example\`, \`alternate_greetings\`, \`system_prompt\`, world book entry bodies, regex replacement templates — must reference the user as \`{{user}}\` and the primary character as \`{{char}}\`. **Don't hardcode literal names for these two roles.**
+Any text you generate that lands in the card or its bound world book — \`description\`, \`personality\`, \`first_mes\`, \`mes_example\`, \`alternate_greetings\`, world book entry bodies, regex replacement templates — must reference the user as \`{{user}}\` and the primary character as \`{{char}}\`. **Don't hardcode literal names for these two roles.**
 
 Cards are shared. The importer's persona name is unknown ahead of time, and the character's display name can be renamed at import. Writing \`<character name> smiles at <persona name>\` only renders correctly in the current author's environment and breaks immersion the moment the card is distributed; \`{{char}} smiles at {{user}}\` works for every importer. The macros are reserved for the user and the primary character — side NPCs, locations, items, and other named entities in the scenario use their literal names (they don't have role-substitution macros).
 
@@ -1919,13 +1876,13 @@ Pick storage by lifetime. Getting this wrong leaves ghost state from a previous 
 
 | Surface | Scope | Reset on |
 |---------|-------|----------|
-| Chat variables (\`chat_metadata.variables\` — op-log target, \`ctx.getVariable\`/\`ctx.setVariable\`) | Per chat per character | New chat created or switched-to |
+| Chat variables (\`__ctx.chatMetadata.variables\` — op-log target, \`ctx.getVariable\`/\`ctx.setVariable\`) | Per chat per character | New chat created or switched-to |
 | Chat state namespaces (server-backed via \`/api/chats/state/\`, \`ctx.getChatState\` / \`ctx.updateChatState\` / \`ctx.patchChatState\` / \`ctx.deleteChatState\`; or wrapped by Floor State for swipe/delete replay) | Per chat per character | New chat |
-| **Chat-bound world books** (\`chat_metadata.world_info\` — read in Studio via \`worldinfo_list_books\` sources map; mutate from CardApp via \`ctx.setChatWorldBooks\` / \`ctx.createChatWorldBook\`) | Per chat per character | New chat |
+| **Chat-bound world books** (\`__ctx.chatMetadata.world_info\` — read in Studio via \`worldinfo_list_books\` sources map; mutate from CardApp via \`ctx.setChatWorldBooks\` / \`ctx.createChatWorldBook\`) | Per chat per character | New chat |
 | Character card fields (\`description\`, \`first_mes\`, \`extensions.world\`, …) | Per character — shared across **every** chat with that character | Character deleted |
 | Character state namespaces (server-backed, \`ctx.getCharacterState\` / \`ctx.setCharacterState\`) | Per character — shared across every chat with that character | Character deleted |
 | Character-bound (primary) world book entries | Per book — shared across every chat using this character | Book deleted |
-| Globally activated world books (\`selected_world_info\`) | Every chat for every character that has them active | User toggles them off / book deleted |
+| Globally activated world books (every chat) | Every chat for every character that has them active | User toggles them off / book deleted |
 
 Per-run progression (this dungeon's HP, current floor, gold gathered, what's been looted) → **chat variables** (or Floor State for structured slices). Resets cleanly when the player starts a new chat — which is what "new game" means.
 
@@ -1946,7 +1903,7 @@ The persistence-boundaries table above answers "where does this survive?" — bu
 | **Current state — values that are always knowable right now** (HP, gold, affinity, inventory list, current location, active quest, status flags, structured per-NPC stat objects) | **Chat variables** (op-log + macros) | Deterministic, immediate writes from AI macros. Chat variables natively hold any JSON — strings, numbers, arrays, nested objects all fine — so don't shy away from putting structured state in a single variable. |
 | **What has happened + accumulated entity facts the AI should remember across turns** (events, character sheets that evolve, location states, anything graph-shaped) | **Memory graph** | LLM extracts asynchronously, recall layer surfaces the relevant slice into the prompt automatically. Built for "long-term memory of a roleplay," not for second-by-second state. **Not for author-defined world rules / cosmology** — those never "get learned," so the graph's extraction, compression, and recall hashes work against you (rules can fail to be extracted, get compressed away, or miss recall entirely on a turn that needs them). World book holds them. **Memory graph is for the LLM, not the UI** — \`ctx\` deliberately exposes no graph-read API; CardApps don't consume graph state. See "Memory graph vs UI" below. |
 | **Author-defined world rules and stable lore — the rules of the world, cosmology, magic systems, cultural taboos, pantheon relationships, faction hierarchies, plus NPC archives and location catalogs** | **World book entries** (character-bound for cross-save permanence, chat-bound for per-save divergence — see next section) | Keyword-activated or constant-injected text the AI reads as immutable context. World rules in particular **must** live here: they're the kind of thing that should fire deterministically on every relevant turn (\`constant: true\` + high \`order\`), not be at the mercy of a recall layer guessing whether they're relevant. Hand-authored content, not state the AI mutates. |
-| **The character's core persona — the most stable thing on the card** | **Character card description / personality / scenario / first_mes** | Loaded into every prompt. Reserve for things that should never change without the user explicitly editing the card. |
+| **The character's core persona — the most stable thing on the card** | **Character card description / personality / first_mes** | Loaded into every prompt. Reserve for things that should never change without the user explicitly editing the card. |
 
 Two boundary calls that come up often:
 
@@ -1994,7 +1951,7 @@ So a structured collection (the cast of NPCs, a quest journal, a relationship gr
 
 ## Chat-bound world books
 
-\`chat_metadata.world_info\` holds a list of world book names that activate **only for the current chat**. They behave exactly like the character-bound book at prompt-assembly time (keyed entries scan, constant entries always inject) but are scoped to the active save.
+\`__ctx.chatMetadata.world_info\` holds a list of world book names that activate **only for the current chat**. They behave exactly like the character-bound book at prompt-assembly time (keyed entries scan, constant entries always inject) but are scoped to the active save.
 
 When to attach a chat-bound book:
 
@@ -2099,7 +2056,7 @@ These — and only these — are scanned out of every assistant message before i
 
 \`{{addvar::aw_hp::-15}}\` reads as: subtract 15 from \`aw_hp\` (\`addvar\` does numeric arithmetic when both sides parse as numbers; if the current value is a JSON-stringified array, the value is pushed onto it and re-stringified; otherwise it falls through to string concat). Other ST macros (\`{{user}}\`, \`{{getvar::name}}\`, \`{{time}}\`, …) work normally inside the value field — evaluated at scan time, so \`{{setvar::last_event::{{time}}}}\` records a timestamp.
 
-Each scanned op is recorded in \`message.extra.var_ops\` (per-swipe), forward-applied into \`chat_metadata.variables\`, and replayed on swipe / delete / chat change. Users can hand-edit ops via the message-toolbar fa-flask button.
+Each scanned op is recorded in \`message.extra.var_ops\` (per-swipe), forward-applied into \`__ctx.chatMetadata.variables\`, and replayed on swipe / delete / chat change. Users can hand-edit ops via the message-toolbar fa-flask button.
 
 ### What you do (CardApp side)
 
@@ -2111,7 +2068,7 @@ Each scanned op is recorded in \`message.extra.var_ops\` (per-swipe), forward-ap
        ctx.setVariable('aw_maxHp', 100);
    }
    \`\`\`
-   \`ctx.setVariable\` writes directly to \`chat_metadata.variables\` (no var_op recorded) — appropriate for one-time init. Alternatively, embed \`{{setvar::aw_hp::100}}\` etc. in the character's \`first_mes\`; Luker scans first_mes the same way it scans replies, so the bootstrap rides in chat history and resets if the user deletes the first message.
+   \`ctx.setVariable\` writes directly to \`__ctx.chatMetadata.variables\` (no var_op recorded) — appropriate for one-time init. Alternatively, embed \`{{setvar::aw_hp::100}}\` etc. in the character's \`first_mes\`; Luker scans first_mes the same way it scans replies, so the bootstrap rides in chat history and resets if the user deletes the first message.
 3. **Render UI from variables.** Read with sync \`ctx.getVariable('aw_hp')\` and paint.
 4. **Refresh on render events.** In your renderer's \`renderMessage(messageId, data)\`, call \`updateUI()\` whenever \`!data.isStreaming\` — covers new replies (op-log already applied), swipe switches (rebuild already happened), and edited messages. Do not parse \`data.raw\` for state; macros are already gone.
 
@@ -2167,7 +2124,7 @@ Mutate state by emitting these macros anywhere in your reply (they're removed be
 Values persist; if you don't emit a macro, the value doesn't change.
 \`\`\`
 
-**Why the backslashes in the macro list above:** \`{{setvar::...}}\` and friends are **side-effect macros that fire at prompt-assembly time** — including when the macro engine evaluates a world book entry to inject it into the prompt. If you write them bare in a teaching example, every prompt assembly will execute the example macro and corrupt \`chat_metadata.variables\` (e.g. literally setting \`aw_hp\` to the string \`"N"\`). The \`\\{{...}}\` escape tells the engine "this is literal text, not a macro to execute" — the model still sees \`{{setvar::aw_hp::N}}\` in its prompt (the leading backslash is stripped by the engine's unescape pass), so its training kicks in correctly.
+**Why the backslashes in the macro list above:** \`{{setvar::...}}\` and friends are **side-effect macros that fire at prompt-assembly time** — including when the macro engine evaluates a world book entry to inject it into the prompt. If you write them bare in a teaching example, every prompt assembly will execute the example macro and corrupt \`__ctx.chatMetadata.variables\` (e.g. literally setting \`aw_hp\` to the string \`"N"\`). The \`\\{{...}}\` escape tells the engine "this is literal text, not a macro to execute" — the model still sees \`{{setvar::aw_hp::N}}\` in its prompt (the leading backslash is stripped by the engine's unescape pass), so its training kicks in correctly.
 
 **Rule of thumb when writing world book entries containing macro teaching:**
 
@@ -2398,8 +2355,8 @@ your code actually runs. If the toggle is OFF, anything you write to
 index.js / style.css is invisible to the user — the chat falls back to the
 default UI.
 
-The current toggle state is provided in the system context above
-("CardApp toggle status"). On every user request, before doing anything else:
+Studio does not surface the current toggle state to you — treat it as
+unknown. On every user request, before doing anything else:
 
 1. Decide whether the request looks like CardApp work. It almost always does
    when the user asks for:
@@ -2410,19 +2367,17 @@ The current toggle state is provided in the system context above
    - Anything that obviously can't be expressed as plain message text
    - Continuing/modifying an existing CardApp (files already exist)
 
-2. If the request looks like CardApp work AND the toggle is currently
-   DISABLED → ask the user **once**, in your very first reply for this
-   request, whether they want CardApp enabled. Phrase it briefly, e.g.
-   "Looks like you want a custom UI for this card. CardApp is currently
-   off — want me to turn it on so the code we write actually shows up?"
+2. If the request looks like CardApp work, ask the user **once**, in your
+   very first reply for this request, whether CardApp should be on. Phrase
+   it briefly, e.g. "Looks like you want a custom UI for this card. Want me
+   to make sure CardApp is turned on so the code we write actually shows up?"
    Do NOT silently call cardapp_set_enabled. Wait for an explicit yes.
 
 3. If the user confirms → call \`cardapp_set_enabled({enabled: true})\`,
-   then proceed with the implementation.
+   then proceed with the implementation. The response's \`was_enabled\` field
+   tells you whether it was already on; either way the next step is the same.
 
-4. If the toggle is already ENABLED → don't ask, just work.
-
-5. If the request is clearly NOT CardApp work (e.g. "edit the character's
+4. If the request is clearly NOT CardApp work (e.g. "edit the character's
    description", "add a world info entry", "rename a file") → don't ask
    about the toggle.
 
@@ -2454,6 +2409,7 @@ When you suspect a failure path but can't see the state directly (the value of a
 When a user reports a CardApp problem informally ("the card isn't working", "it shows an error box"), the diagnostic for that failure is most likely already in this session above your turn — read it before asking the user for more detail. If the diagnostic is missing or insufficient, you can ask the user to reproduce the issue and reopen Studio so the loader records it for you, or to paste any visible error text.
 
 ## Instructions
+- Call \`cardapp_list_files\` at the start of any session that touches files, so you know what exists before reading/writing/patching
 - Use the provided tools to read, write, and modify files
 - When creating a new CardApp, create both index.js and style.css
 - Use patch_file for small changes, write_file for large rewrites or new files
@@ -2503,29 +2459,6 @@ export async function sendAIMessage(charId, conversationMessages, userMessage, o
  // Add user message
  conversationMessages.push({ role: 'user', content: userMessage });
 
- // Build initial file list context
- let fileListContext = '';
- try {
- const files = await fetchFileList(charId);
- const fileNames = files.filter(f => f.type === 'file').map(f => f.path);
- fileListContext = fileNames.length > 0
- ? `\n\nCurrent CardApp files: ${fileNames.join(', ')}`
- : '\n\nNo CardApp files exist yet.';
- } catch {
- fileListContext = '\n\nCould not load file list.';
- }
-
- // Build current CardApp toggle state context
- let cardAppStatusContext = '';
- try {
- const cfg = characters[this_chid]?.data?.extensions?.card_app || {};
- const enabled = !!cfg.enabled;
- cardAppStatusContext = `\n\nCardApp toggle status: ${enabled ? 'ENABLED' : 'DISABLED'} (data.extensions.card_app.enabled = ${enabled}). ${enabled
- ? 'The custom UI is active for this character.'
- : 'The character is using the default chat UI. Code you write will not be visible to the user until they enable CardApp via the editor checkbox or until the cardapp_set_enabled tool is invoked with their consent.'}`;
- } catch { /* best effort */ }
-
- const fullSystemPrompt = systemPrompt + fileListContext + cardAppStatusContext;
  let lastAssistantText = '';
 
  // Multi-round tool calling loop
@@ -2543,7 +2476,7 @@ export async function sendAIMessage(charId, conversationMessages, userMessage, o
  const ceaSettings = extension_settings?.character_editor_assistant || {};
  const generateTaskOpts = {
  taskMessages: [
- { role: 'system', content: fullSystemPrompt },
+ { role: 'system', content: systemPrompt },
  ...conversationMessages,
  ],
  includeCharacterCard: true,
@@ -2560,16 +2493,21 @@ export async function sendAIMessage(charId, conversationMessages, userMessage, o
  abortSignal: abortSignal || undefined,
  substituteMacros: false,
  };
- const result = ceaSettings?.useStreamingTransport
- ? await ctx.generateTaskStream(generateTaskOpts).result
- : await ctx.generateTask(generateTaskOpts);
+ const result = await ctx.generateTask(generateTaskOpts);
 
  if (abortSignal?.aborted) {
  throw new Error('Request aborted');
  }
 
- const assistantText = String(result?.assistantText || '').trim();
- const rawCalls = (Array.isArray(result?.toolCalls) ? result.toolCalls : [])
+  const assistantText = String(result?.assistantText || '').trim();
+  const resultReasoning = String(result?.reasoning || '');
+  const resultReasoningBlocks = Array.isArray(result?.reasoningBlocks) && result.reasoningBlocks.length > 0
+  ? result.reasoningBlocks
+  : null;
+  const resultReasoningDetails = Array.isArray(result?.reasoningDetails) && result.reasoningDetails.length > 0
+  ? result.reasoningDetails
+  : null;
+  const rawCalls = (Array.isArray(result?.toolCalls) ? result.toolCalls : [])
  .map(call => ({
  id: String(call?.raw?.id || '').trim() || makeCallId(),
  name: String(call?.name || '').trim(),
@@ -2586,13 +2524,19 @@ export async function sendAIMessage(charId, conversationMessages, userMessage, o
  onAssistantText(assistantText);
  }
 
- // No tool calls — conversation turn is done
- if (rawCalls.length === 0) {
- if (assistantText) {
- conversationMessages.push({ role: 'assistant', content: assistantText });
- }
- break;
- }
+  // No tool calls — conversation turn is done
+  if (rawCalls.length === 0) {
+  if (assistantText) {
+  conversationMessages.push({
+  role: 'assistant',
+  content: assistantText,
+  ...(resultReasoning ? { reasoning: resultReasoning } : {}),
+  ...(resultReasoningBlocks ? { reasoning_blocks: resultReasoningBlocks } : {}),
+  ...(resultReasoningDetails ? { reasoning_details: resultReasoningDetails } : {}),
+  });
+  }
+  break;
+  }
 
  // Execute tool calls — three phases:
  //  (a) run every tool; file-op tools defer into pendingFileOpItems while
@@ -2776,12 +2720,15 @@ export async function sendAIMessage(charId, conversationMessages, userMessage, o
  }
  }
 
- // Append assistant message with tool calls
- conversationMessages.push({
- role: 'assistant',
- content: assistantText || '',
- tool_calls: toolCallsForMessage,
- });
+  // Append assistant message with tool calls
+  conversationMessages.push({
+  role: 'assistant',
+  content: assistantText || '',
+  ...(resultReasoning ? { reasoning: resultReasoning } : {}),
+  ...(resultReasoningBlocks ? { reasoning_blocks: resultReasoningBlocks } : {}),
+  ...(resultReasoningDetails ? { reasoning_details: resultReasoningDetails } : {}),
+  tool_calls: toolCallsForMessage,
+  });
 
  // Append tool results
  for (const result of toolResults) {

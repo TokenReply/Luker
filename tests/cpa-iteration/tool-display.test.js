@@ -7,8 +7,42 @@ import { jest } from '@jest/globals';
 // resolves without dragging the bundle in.
 jest.unstable_mockModule('../../public/lib.js', async () => {
     const { default: lodash } = await import('lodash');
-    return { lodash };
+    return {
+        lodash,
+        // skill-iter-studio-tools.js (pulled in transitively for the CPA skill
+        // toolset) imports `yaml` for skill_update_frontmatter. That handler
+        // never fires under these unit tests; stub the parse/stringify pair so
+        // the module link succeeds.
+        yaml: { parse: () => ({}), stringify: () => '' },
+    };
 });
+
+// public/script.js + simulation-review/index.js are pulled in by tools.js
+// (for the simulate-prompt → real generate + popup flow) and cascade into
+// browser-only runtime under jest. Mock both at the module boundary so the
+// tool-display registry import resolves cleanly. The Generate / eventSource /
+// event_types stubs are required by the shared dry-run-capture helper.
+jest.unstable_mockModule('../../public/script.js', () => ({
+    generateQuietPrompt: jest.fn(async () => 'mocked model reply'),
+    Generate: jest.fn(async () => undefined),
+    eventSource: { on: jest.fn(), makeLast: jest.fn(), removeListener: jest.fn() },
+    event_types: { CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready', GENERATION_WORLD_INFO_FINALIZED: 'generation_world_info_finalized' },
+    // tools.js statically imports skill-iter-studio-tools.js, which pulls in
+    // skills/api.js (wraps every fetch with getRequestHeaders). The skill
+    // handlers never fire during these tests, but module link requires the
+    // export to exist.
+    getRequestHeaders: jest.fn(() => ({})),
+}));
+jest.unstable_mockModule('../../public/scripts/iteration-library/simulation-review/index.js', () => ({
+    openSimulationReview: jest.fn(async () => ({
+        ok: true,
+        cancelled: false,
+        toolResultText: '<simulation_result kind="cpa" ok="true">mock</simulation_result>',
+        annotations: [],
+        chainText: '<simulation_result kind="cpa" ok="true">mock</simulation_result>',
+    })),
+    buildSimulationToolResult: jest.fn(() => '<simulation_result kind="cpa" ok="true">mock</simulation_result>'),
+}));
 
 let CPA_TOOL_DISPLAY;
 
@@ -157,5 +191,15 @@ describe('CPA — read-tool error result renders error summary (CPA-3)', () => {
         // We test by extracting the post-prefix tail and capping at 40.
         const match = out.match(/❌ (.+)/);
         expect(match?.[1]?.length).toBeLessThanOrEqual(40);
+    });
+
+    it('skill_search_content summarize counts hits from the real {hits} shape', () => {
+        const entry = CPA_TOOL_DISPLAY.skill_search_content;
+        const out = entry.summarize(
+            { name: 'demo-skill', query: 'foo' },
+            { hits: [{ path: 'SKILL.md', lineStart: 1, lineEnd: 3, snippet: '…foo…' }, { path: 'SKILL.md', lineStart: 4, lineEnd: 6, snippet: 'foo' }] },
+            identity,
+        );
+        expect(out).toMatch(/2 hits/);
     });
 });

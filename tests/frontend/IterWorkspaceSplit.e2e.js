@@ -50,11 +50,11 @@ async function ensureInlineDrawerOpen(page, hostId) {
 // auto-apply checkbox present) run unconditionally.
 async function ensureConnectionProfile(page) {
     const hasProfile = await page.evaluate(() => {
-        const ctx = window.SillyTavern?.getContext?.();
+        const ctx = window.Luker?.getContext?.();
         const profiles = ctx?.extensionSettings?.connectionManager?.profiles || [];
         return Array.isArray(profiles) && profiles.length > 0;
     });
-    test.skip(!hasProfile, 'no connection profile configured');
+    expect(hasProfile, 'PW_INCLUDE_INTEGRATION run requires a connection profile in the integration data dir').toBe(true);
 }
 
 test.describe('Iter-studio workspace split — CPA', () => {
@@ -281,11 +281,23 @@ test.describe('Iter-studio workspace split — CEA Character Iteration', () => {
     // selected character. Soft-skips if no character is loaded.
     async function ensureActiveCharacter(page) {
         const avatar = await page.evaluate(() => {
-            const ctx = window.SillyTavern?.getContext?.();
+            const ctx = window.Luker?.getContext?.();
             return String(ctx?.characters?.[ctx?.characterId]?.avatar || '').trim();
         });
-        test.skip(!avatar, 'no active character — cannot trigger CEA char iteration popup');
+        expect(avatar, 'PW_INCLUDE_INTEGRATION run requires an active character in the integration data dir').toBeTruthy();
         return avatar;
+    }
+
+    // After CHARACTER_REPLACED, the handler shows a confirm popup ("Open the
+    // character editor?") before mounting the iter-studio. We click its OK
+    // button to proceed; the cancel button maps to "Skip" and would suppress
+    // the studio entirely. Targets `.popup-button-ok` (the CONFIRM popup's
+    // affirmative class) so the locale-specific button label doesn't have to
+    // be threaded through.
+    async function acknowledgePostReplaceConfirmPopup(page) {
+        const okButton = page.locator('dialog.popup[open] .popup-button-ok').first();
+        await expect(okButton).toBeVisible({ timeout: 10000 });
+        await okButton.click();
     }
 
     test('CEA Char: workspace mounts with split layout + preview + auto-apply control', async ({ page }) => {
@@ -296,8 +308,8 @@ test.describe('Iter-studio workspace split — CEA Character Iteration', () => {
         // the current character's detail shape (matching main.js's reader:
         // `event.detail.character.avatar`).
         await page.evaluate(async (avatarId) => {
-            const ctx = window.SillyTavern?.getContext?.();
-            const settings = ctx?.extensionSettings?.['character-editor-assistant'];
+            const ctx = window.Luker?.getContext?.();
+            const settings = ctx?.extensionSettings?.['character_editor_assistant'];
             if (settings && typeof settings === 'object') {
                 settings.replaceLorebookSyncEnabled = true;
             }
@@ -308,10 +320,17 @@ test.describe('Iter-studio workspace split — CEA Character Iteration', () => {
             // handler reads via event.detail.character — the CustomEvent shape
             // is the canonical wire format used by ST internals.
             const evt = new CustomEvent(evtName, { detail: { character } });
-            await ctx?.eventSource?.emit?.(evtName, evt);
+            // Fire-and-forget: the handler is async and blocks on the confirm
+            // popup; awaiting here would deadlock because the page test step
+            // never returns control to Playwright to click the popup.
+            try { ctx?.eventSource?.emit?.(evtName, evt); } catch (e) { console.warn('emit threw', e); }
         }, avatar);
 
-        const popup = page.locator('.cea_charit_popup.luker-iter-workspace').first();
+        await acknowledgePostReplaceConfirmPopup(page);
+
+        // Unified editor popup — `.cea_editor_studio.luker-iter-workspace`.
+        // The older `.cea_charit_popup` class never existed for this surface.
+        const popup = page.locator('.cea_editor_studio.luker-iter-workspace').first();
         await expect(popup).toBeVisible({ timeout: 15000 });
 
         // Structural assertions: split grid + chat pane + preview pane + resizer.
@@ -321,7 +340,7 @@ test.describe('Iter-studio workspace split — CEA Character Iteration', () => {
         await expect(popup.locator('.luker-iter-workspace-resizer')).toHaveCount(1);
 
         // Auto-apply control is mounted in the composer row, unchecked by default.
-        const autoApply = popup.locator('[data-cea-charit-action="toggle-auto-apply"]');
+        const autoApply = popup.locator('[data-cea-editor-action="toggle-auto-apply"]');
         await expect(autoApply).toHaveCount(1);
         await expect(autoApply).not.toBeChecked();
 
@@ -349,8 +368,8 @@ test.describe('Iter-studio workspace split — CEA Character Iteration', () => {
         const avatar = await ensureActiveCharacter(page);
 
         await page.evaluate(async (avatarId) => {
-            const ctx = window.SillyTavern?.getContext?.();
-            const settings = ctx?.extensionSettings?.['character-editor-assistant'];
+            const ctx = window.Luker?.getContext?.();
+            const settings = ctx?.extensionSettings?.['character_editor_assistant'];
             if (settings && typeof settings === 'object') {
                 settings.replaceLorebookSyncEnabled = true;
             }
@@ -358,19 +377,23 @@ test.describe('Iter-studio workspace split — CEA Character Iteration', () => {
             const evtName = eventTypes.CHARACTER_REPLACED || 'character_replaced';
             const character = ctx?.characters?.find(c => String(c?.avatar) === avatarId) || { avatar: avatarId };
             const evt = new CustomEvent(evtName, { detail: { character } });
-            await ctx?.eventSource?.emit?.(evtName, evt);
+            try { ctx?.eventSource?.emit?.(evtName, evt); } catch (e) { console.warn('emit threw', e); }
         }, avatar);
 
-        const popup = page.locator('.cea_charit_popup.luker-iter-workspace').first();
+        await acknowledgePostReplaceConfirmPopup(page);
+
+        const popup = page.locator('.cea_editor_studio.luker-iter-workspace').first();
         await expect(popup).toBeVisible({ timeout: 15000 });
 
-        await popup.locator('[data-cea-charit-input]').fill('Add to the character description that she has bright green eyes.');
-        await popup.locator('[data-cea-charit-action="send"]').click();
+        await popup.locator('[data-cea-editor-input]').fill('Add to the character description that she has bright green eyes.');
+        await popup.locator('[data-cea-editor-action="send"]').click();
 
-        // Wait for pending edits to surface — CEA char emits fine-grained
+        // Wait for pending edits to surface — CEA editor emits fine-grained
         // `card.<field>` edits, so the preview's per-field change detection
         // runs against applyEdits directly (no empty-path fallback needed).
-        await expect(popup.locator('.cea_charit_pending')).toBeVisible({ timeout: 60000 });
+        // The pending banner uses the `hidden` attribute (not display:none),
+        // so we wait on `:not([hidden])` rather than visibility.
+        await expect(popup.locator('.cea_editor_pending:not([hidden])')).toBeVisible({ timeout: 60000 });
         await expect(popup.locator('[data-iter-preview-pane] .pending-change')).toBeVisible({ timeout: 5000 });
 
         await page.keyboard.press('Escape');

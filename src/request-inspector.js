@@ -16,6 +16,22 @@ function getBuffer(handle) {
  return buffers.get(handle);
 }
 
+/**
+ * Return a copy of the inspector ring buffer for a given user handle. Used by
+ * the debug-export endpoint to bundle every captured request — full
+ * `fullMessages` / `responseText` / `wireRequest`, no truncation. Caller owns
+ * the returned array (it's a shallow clone) but the entries themselves still
+ * point at the live objects, so don't mutate them.
+ *
+ * @param {string} handle
+ * @returns {object[]}
+ */
+export function getBufferForHandle(handle) {
+ const h = String(handle || '');
+ if (!h || !buffers.has(h)) return [];
+ return buffers.get(h).slice();
+}
+
 function pushEntry(handle, entry) {
  const buf = getBuffer(handle);
  buf.push(entry);
@@ -156,6 +172,19 @@ export function startInspection(request) {
  status: 'running',
  httpStatus: null,
  error: '',
+ // Normalized OpenAI-shape stop reason (stop/length/tool_calls/content_filter/…).
+ // For native providers we translate their vocabulary into OAI's on capture so
+ // list-scan filters and cross-provider stats stay comparable. `null` = never
+ // received (still running / failed before response / provider silent).
+ finishReason: null,
+ // Provider-original stop-reason string, verbatim, before any normalization.
+ // Claude=`stop_reason` (end_turn/max_tokens/tool_use/…), Gemini=`finishReason`
+ // (STOP/MAX_TOKENS/SAFETY/…), OpenRouter=`native_finish_reason` (upstream
+ // provider's string when OR proxies e.g. Groq/Together). Kept separate from
+ // `finishReason` because the raw value carries diagnostic info the OAI
+ // vocabulary erases (e.g. Gemini SAFETY → OAI `content_filter` loses which
+ // safety category tripped; Claude `pause_turn` has no OAI equivalent).
+ nativeFinishReason: null,
  };
 
  pushEntry(handle, entry);
@@ -168,7 +197,7 @@ export function startInspection(request) {
  * @param {import('express').Request} request
  * @returns {object|null}
  */
-function findEntry(request) {
+export function findEntry(request) {
  const handle = String(request?.user?.profile?.handle || '');
  const id = request?.__inspectorId;
  if (!handle || !id) return null;
@@ -191,6 +220,77 @@ function normalizeEvent(e) {
  if (typeof e === 'string') return e;
  if (e && typeof e.data === 'string') return e.data;
  return '';
+}
+
+// ---- Provider-error detection ----
+//
+// Some upstream providers return HTTP 200 with a body that carries an `error`
+// field instead of the usual choices/candidates payload — OpenAI-compatible
+// APIs sometimes surface rate-limit or context-length failures this way, and
+// SSE streams can inject `data: {"error":{...}}` frames mid-stream. Luker's
+// makersuite dispatch also constructs `{error:{message}}` payloads on its own
+// for Gemini's blocked-prompt / blocked-output branches so the client's
+// `data.error` handler fires with a descriptive message.
+//
+// These paths hit `completeInspection*` (dispatch signals "the fetch itself
+// succeeded, hand the payload to the inspector"), so without an `error`
+// field check they'd be marked status='success' with an empty response body
+// — a silent classification bug. The three helpers below are pure structural
+// checks: `error != null` and nothing else, no heuristics.
+
+/**
+ * True when a non-streaming payload carries a top-level `error` field. Handles
+ * both `error: 'string'` and `error: { message | code | type | ... }` shapes.
+ * @param {*} payload
+ * @returns {boolean}
+ */
+function hasProviderError(payload) {
+ return payload != null
+ && typeof payload === 'object'
+ && payload.error != null;
+}
+
+/**
+ * Scan SSE events (tail-first, since the terminal frame is where providers
+ * inject an `error` payload) and return the first frame's parsed `error`
+ * value if any. Returns `null` when no error frame is present.
+ * @param {Array<string|{data:string}>} events
+ * @returns {*|null}
+ */
+function findErrorFrameInStreamEvents(events) {
+ if (!Array.isArray(events) || events.length === 0) return null;
+ for (let i = events.length - 1; i >= 0; i--) {
+ const raw = normalizeEvent(events[i]);
+ if (!raw || raw === '[DONE]') continue;
+ let parsed;
+ try { parsed = JSON.parse(raw); } catch { continue; }
+ if (parsed?.luker) continue;
+ if (parsed?.error != null) return parsed.error;
+ }
+ return null;
+}
+
+/**
+ * Coerce a provider-error value into a display string. Prefers `.message`,
+ * falls back to `.code` / `.type`, then to `String(...)` for plain strings,
+ * finally `JSON.stringify(...)` for opaque objects. Never returns empty
+ * (falls back to `'error'` when the input is `{}`).
+ * @param {*} err
+ * @returns {string}
+ */
+function extractProviderErrorMessage(err) {
+ if (err == null) return 'error';
+ if (typeof err === 'string') return err;
+ if (typeof err !== 'object') return String(err);
+ if (typeof err.message === 'string' && err.message) return err.message;
+ if (typeof err.code === 'string' && err.code) return err.code;
+ if (typeof err.type === 'string' && err.type) return err.type;
+ try {
+ const s = JSON.stringify(err);
+ return s && s !== '{}' ? s : 'error';
+ } catch {
+ return 'error';
+ }
 }
 
 function extractUsageFromOAI(payload) {
@@ -232,6 +332,160 @@ function extractUsageFromGemini(payload) {
  cache_read: meta.cachedContentTokenCount ?? null,
  cache_write: null,
  };
+}
+
+// ---- Finish-reason extraction helpers ----
+
+// Claude stop_reason → OAI finish_reason. Kept in sync with the mapping used
+// on the response-normalization path (src/endpoints/backends/chat-completions.js
+// CLAUDE_STOP_REASON_TO_OAI) so inspector-normalized values match what the
+// client saw in `choices[0].finish_reason`. `pause_turn` and `refusal` have
+// no OAI vocabulary equivalent; leave them null on the normalized field and
+// rely on `nativeFinishReason` to carry the truth.
+const CLAUDE_STOP_TO_OAI = {
+ end_turn: 'stop',
+ stop_sequence: 'stop',
+ max_tokens: 'length',
+ tool_use: 'tool_calls',
+};
+
+// Gemini candidates[0].finishReason → OAI. Mirrors
+// GEMINI_FINISH_REASON_TO_OAI in the response normalizer. `OTHER`,
+// `MALFORMED_FUNCTION_CALL`, and `IMAGE_*` variants deliberately fall
+// through to null so the raw value is the sole source of truth for those.
+const GEMINI_FINISH_TO_OAI = {
+ STOP: 'stop',
+ MAX_TOKENS: 'length',
+ SAFETY: 'content_filter',
+ RECITATION: 'content_filter',
+ BLOCKLIST: 'content_filter',
+ PROHIBITED_CONTENT: 'content_filter',
+ SPII: 'content_filter',
+ LANGUAGE: 'content_filter',
+};
+
+// Cohere finish_reason → OAI. Mirrors COHERE_FINISH_REASON_TO_OAI.
+const COHERE_FINISH_TO_OAI = {
+ COMPLETE: 'stop',
+ STOP_SEQUENCE: 'stop',
+ MAX_TOKENS: 'length',
+ TOOL_CALL: 'tool_calls',
+ ERROR: null,
+};
+
+/**
+ * Pull finish/stop reason from a non-streaming response.
+ * Returns `{ finishReason, nativeFinishReason }` — either or both may be null
+ * when the provider didn't send one (rare) or the payload shape doesn't
+ * match the source. `nativeFinishReason` is preserved verbatim (Gemini's
+ * SAFETY casing matters; OpenRouter passes through arbitrary upstream tags).
+ *
+ * @param {object} payload OAI-normalized reply
+ * @param {object} [rawApiResponse] provider-native body (Claude/Gemini/Cohere)
+ * @param {string} source backend id from body.chat_completion_source
+ * @returns {{finishReason: string|null, nativeFinishReason: string|null}}
+ */
+function extractFinishReasonFromPayload(payload, rawApiResponse, source) {
+ let nativeFinishReason = null;
+ let finishReason = null;
+
+ if (source === 'claude' && rawApiResponse?.stop_reason) {
+ nativeFinishReason = String(rawApiResponse.stop_reason);
+ finishReason = CLAUDE_STOP_TO_OAI[nativeFinishReason] ?? null;
+ } else if ((source === 'makersuite' || source === 'vertexai') && Array.isArray(rawApiResponse?.candidates)) {
+ const raw = rawApiResponse.candidates[0]?.finishReason;
+ if (raw) {
+ nativeFinishReason = String(raw);
+ finishReason = GEMINI_FINISH_TO_OAI[nativeFinishReason] ?? null;
+ }
+ } else if (source === 'cohere' && rawApiResponse?.finish_reason) {
+ nativeFinishReason = String(rawApiResponse.finish_reason);
+ finishReason = COHERE_FINISH_TO_OAI[nativeFinishReason] ?? null;
+ }
+
+ // Fall back / augment from the OAI-shaped choices array. This is the
+ // primary path for OpenAI, DeepSeek, Mistral, xAI, AIMLAPI, OpenRouter,
+ // Azure, MiniMax, Chutes, ElectronHub, AI21, and any other OAI-compatible
+ // upstream that goes through the runner catch-all. OpenRouter also
+ // surfaces `native_finish_reason` on the choice — that's the upstream
+ // provider's original string (e.g. Groq's `length`, Together's `eos`),
+ // which is exactly what "native" means here even though the runner didn't
+ // see a separate raw body.
+ const choice = payload?.choices?.[0];
+ if (choice) {
+ if (!finishReason && choice.finish_reason) {
+ finishReason = String(choice.finish_reason);
+ }
+ if (!nativeFinishReason && choice.native_finish_reason) {
+ nativeFinishReason = String(choice.native_finish_reason);
+ } else if (!nativeFinishReason && choice.finish_reason) {
+ // For plain-OAI providers, native == normalized. Copy so the UI
+ // always has something to show when a reason exists at all.
+ nativeFinishReason = String(choice.finish_reason);
+ }
+ }
+
+ return { finishReason, nativeFinishReason };
+}
+
+/**
+ * Pull finish reason from SSE events. Walks in reverse — the finish-carrying
+ * frame is always at the tail of a well-formed stream (Claude message_delta,
+ * Gemini final candidates chunk, OAI final delta with finish_reason set).
+ *
+ * @param {Array<string|{data:string}>} events
+ * @param {string} source
+ * @returns {{finishReason: string|null, nativeFinishReason: string|null}}
+ */
+export function extractFinishReasonFromStreamEvents(events, source) {
+ if (!Array.isArray(events) || events.length === 0) {
+ return { finishReason: null, nativeFinishReason: null };
+ }
+
+ for (let i = events.length - 1; i >= 0; i--) {
+ const raw = normalizeEvent(events[i]);
+ if (!raw || raw === '[DONE]') continue;
+
+ let parsed;
+ try { parsed = JSON.parse(raw); } catch { continue; }
+ if (parsed?.luker) continue;
+
+ if (source === 'claude') {
+ // Anthropic streaming emits message_delta with the terminal
+ // stop_reason once the model releases the turn. Nothing else on
+ // the stream carries it.
+ if (parsed?.type === 'message_delta' && parsed?.delta?.stop_reason) {
+ const native = String(parsed.delta.stop_reason);
+ return { finishReason: CLAUDE_STOP_TO_OAI[native] ?? null, nativeFinishReason: native };
+ }
+ continue;
+ }
+
+ if (source === 'makersuite' || source === 'vertexai') {
+ const raw2 = parsed?.candidates?.[0]?.finishReason;
+ if (raw2) {
+ const native = String(raw2);
+ return { finishReason: GEMINI_FINISH_TO_OAI[native] ?? null, nativeFinishReason: native };
+ }
+ continue;
+ }
+
+ // OpenAI / OpenAI-compatible. finish_reason on the choice (either
+ // in delta or on the choice itself for providers that fold it in).
+ // Also pick up OpenRouter's `native_finish_reason` when present.
+ const choice = parsed?.choices?.[0];
+ if (!choice) continue;
+ const norm = choice.finish_reason ?? choice.delta?.finish_reason;
+ const nat = choice.native_finish_reason ?? choice.delta?.native_finish_reason;
+ if (norm || nat) {
+ return {
+ finishReason: norm ? String(norm) : null,
+ nativeFinishReason: nat ? String(nat) : (norm ? String(norm) : null),
+ };
+ }
+ }
+
+ return { finishReason: null, nativeFinishReason: null };
 }
 
 /**
@@ -338,13 +592,13 @@ function extractPartsFromStreamEvents(events, source) {
  if (!Array.isArray(events) || events.length === 0) return [];
 
  if (source === 'claude') {
- /** @type {Map<number, {type:string,text:string,name:string,id:string,inputJson:string}>} */
+ /** @type {Map<number, {type:string,text:string,name:string,id:string,inputJson:string,thinking:string,signature:string,data:string}>} */
  const blocks = new Map();
  const order = [];
  const ensureBlock = (idx) => {
  let b = blocks.get(idx);
  if (!b) {
- b = { type: 'text', text: '', name: '', id: '', inputJson: '' };
+ b = { type: 'text', text: '', name: '', id: '', inputJson: '', thinking: '', signature: '', data: '' };
  blocks.set(idx, b);
  order.push(idx);
  }
@@ -363,6 +617,9 @@ function extractPartsFromStreamEvents(events, source) {
  const b = ensureBlock(idx);
  b.type = cb.type || 'text';
  if (cb.type === 'text' && typeof cb.text === 'string') b.text = cb.text;
+ if (cb.type === 'thinking' && typeof cb.thinking === 'string') b.thinking = cb.thinking;
+ if (cb.type === 'thinking' && typeof cb.signature === 'string') b.signature = cb.signature;
+ if (cb.type === 'redacted_thinking' && typeof cb.data === 'string') b.data = cb.data;
  if (cb.name) b.name = cb.name;
  if (cb.id) b.id = cb.id;
  } else if (parsed?.type === 'content_block_delta') {
@@ -371,6 +628,8 @@ function extractPartsFromStreamEvents(events, source) {
  const d = parsed.delta;
  if (d?.type === 'text_delta' && typeof d.text === 'string') b.text += d.text;
  else if (d?.type === 'input_json_delta' && typeof d.partial_json === 'string') b.inputJson += d.partial_json;
+ else if (d?.type === 'thinking_delta' && typeof d.thinking === 'string') b.thinking += d.thinking;
+ else if (d?.type === 'signature_delta' && typeof d.signature === 'string') b.signature += d.signature;
  }
  }
 
@@ -382,6 +641,10 @@ function extractPartsFromStreamEvents(events, source) {
  if (b.text) parts.push({ type: 'text', text: b.text });
  } else if (b.type === 'tool_use') {
  parts.push({ type: 'tool_call', id: b.id, name: b.name, args: coerceToolArgs(b.inputJson) });
+ } else if (b.type === 'thinking') {
+ parts.push({ type: 'reasoning', kind: 'thinking', text: b.thinking, signature: b.signature });
+ } else if (b.type === 'redacted_thinking') {
+ parts.push({ type: 'reasoning', kind: 'redacted_thinking', data: b.data });
  }
  }
  return parts;
@@ -416,6 +679,10 @@ function extractPartsFromStreamEvents(events, source) {
 
  // OpenAI / OpenAI-compatible
  let textAccum = '';
+ let reasoningTextAccum = '';
+ /** @type {Map<string, object>} keyed by detail.id (fallback ordinal); preserves reasoning_details entries */
+ const reasoningDetails = new Map();
+ const reasoningDetailsOrder = [];
  /** @type {Map<number, {id:string,name:string,argsStr:string}>} */
  const toolCalls = new Map();
  const toolOrder = [];
@@ -427,6 +694,29 @@ function extractPartsFromStreamEvents(events, source) {
  toolOrder.push(idx);
  }
  return t;
+ };
+ const ingestReasoningDetails = (arr) => {
+ if (!Array.isArray(arr)) return;
+ for (const detail of arr) {
+ if (!detail || typeof detail !== 'object') continue;
+ const key = detail.id != null ? String(detail.id) : `__ordinal_${reasoningDetailsOrder.length}`;
+ if (!reasoningDetails.has(key)) {
+ reasoningDetails.set(key, { ...detail });
+ reasoningDetailsOrder.push(key);
+ } else {
+ // Streamed data payloads arrive fragmented across multiple deltas;
+ // append instead of overwrite. Metadata fields (type/id/format/index)
+ // are same-value across increments — last-write-wins is safe.
+ const existing = reasoningDetails.get(key);
+ for (const [k, v] of Object.entries(detail)) {
+ if (k === 'data' && typeof v === 'string' && typeof existing.data === 'string') {
+ existing.data = existing.data + v;
+ } else {
+ existing[k] = v;
+ }
+ }
+ }
+ }
  };
  for (const ev of events) {
  const raw = normalizeEvent(ev);
@@ -441,6 +731,9 @@ function extractPartsFromStreamEvents(events, source) {
  else if (Array.isArray(content)) {
  for (const p of content) if (p?.type === 'text' && typeof p.text === 'string') textAccum += p.text;
  }
+ if (typeof delta.reasoning_content === 'string') reasoningTextAccum += delta.reasoning_content;
+ if (typeof delta.reasoning === 'string') reasoningTextAccum += delta.reasoning;
+ if (Array.isArray(delta.reasoning_details)) ingestReasoningDetails(delta.reasoning_details);
  if (Array.isArray(delta.tool_calls)) {
  for (const tc of delta.tool_calls) {
  const idx = tc?.index ?? 0;
@@ -453,6 +746,14 @@ function extractPartsFromStreamEvents(events, source) {
  }
 
  const parts = [];
+ if (reasoningTextAccum) parts.push({ type: 'reasoning', kind: 'text', text: reasoningTextAccum });
+ if (reasoningDetailsOrder.length) {
+ parts.push({
+ type: 'reasoning',
+ kind: 'details',
+ details: reasoningDetailsOrder.map(k => reasoningDetails.get(k)),
+ });
+ }
  if (textAccum) parts.push({ type: 'text', text: textAccum });
  for (const idx of toolOrder) {
  const t = toolCalls.get(idx);
@@ -522,6 +823,19 @@ function extractPartsFromPayload(payload, source, rawApiResponse) {
  if (p.text) parts.push({ type: 'text', text: p.text });
  } else if (p?.type === 'tool_use') {
  parts.push({ type: 'tool_call', id: p.id || '', name: p.name || '', args: p.input ?? {} });
+ } else if (p?.type === 'thinking') {
+ parts.push({
+ type: 'reasoning',
+ kind: 'thinking',
+ text: typeof p.thinking === 'string' ? p.thinking : '',
+ signature: typeof p.signature === 'string' ? p.signature : '',
+ });
+ } else if (p?.type === 'redacted_thinking') {
+ parts.push({
+ type: 'reasoning',
+ kind: 'redacted_thinking',
+ data: typeof p.data === 'string' ? p.data : '',
+ });
  }
  }
  return parts;
@@ -543,7 +857,34 @@ function extractPartsFromPayload(payload, source, rawApiResponse) {
 
  const choice = payload?.choices?.[0];
  if (choice) {
- const msgContent = choice?.message?.content ?? choice?.text;
+ const msg = choice?.message || {};
+ if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) {
+ parts.push({ type: 'reasoning', kind: 'text', text: msg.reasoning_content });
+ } else if (typeof msg.reasoning === 'string' && msg.reasoning) {
+ parts.push({ type: 'reasoning', kind: 'text', text: msg.reasoning });
+ }
+ if (Array.isArray(msg.reasoning_details) && msg.reasoning_details.length) {
+ parts.push({ type: 'reasoning', kind: 'details', details: msg.reasoning_details });
+ }
+ if (Array.isArray(msg.reasoning_blocks) && msg.reasoning_blocks.length) {
+ for (const b of msg.reasoning_blocks) {
+ if (b?.type === 'thinking') {
+ parts.push({
+ type: 'reasoning',
+ kind: 'thinking',
+ text: typeof b.thinking === 'string' ? b.thinking : '',
+ signature: typeof b.signature === 'string' ? b.signature : '',
+ });
+ } else if (b?.type === 'redacted_thinking') {
+ parts.push({
+ type: 'reasoning',
+ kind: 'redacted_thinking',
+ data: typeof b.data === 'string' ? b.data : '',
+ });
+ }
+ }
+ }
+ const msgContent = msg.content ?? choice?.text;
  if (typeof msgContent === 'string' && msgContent) {
  parts.push({ type: 'text', text: msgContent });
  } else if (Array.isArray(msgContent)) {
@@ -553,7 +894,7 @@ function extractPartsFromPayload(payload, source, rawApiResponse) {
  }
  }
  }
- const tcs = choice?.message?.tool_calls;
+ const tcs = msg.tool_calls;
  if (Array.isArray(tcs)) {
  for (const tc of tcs) {
  parts.push({
@@ -564,7 +905,7 @@ function extractPartsFromPayload(payload, source, rawApiResponse) {
  });
  }
  }
- const fc = choice?.message?.function_call;
+ const fc = msg.function_call;
  if (fc) {
  parts.push({ type: 'tool_call', id: '', name: fc.name || '', args: coerceToolArgs(fc.arguments) });
  }
@@ -607,6 +948,19 @@ export function completeInspection(request, payload, rawApiResponse) {
  Object.assign(entry.usage, usage);
  entry.responseText = extractTextFromPayload(payload, source, rawApiResponse);
  entry.responseParts = extractPartsFromPayload(payload, source, rawApiResponse);
+
+ const fr = extractFinishReasonFromPayload(payload, rawApiResponse, source);
+ entry.finishReason = fr.finishReason;
+ entry.nativeFinishReason = fr.nativeFinishReason;
+
+ // HTTP 200 but body carries `{ error: {...} }` — provider signalled failure
+ // through the payload instead of a non-2xx status. Reclassify from success
+ // to error and surface the message; `httpStatus` stays 200 (truthful) so
+ // the UI shows the "HTTP OK, body was an error" case explicitly.
+ if (hasProviderError(payload)) {
+ entry.status = 'error';
+ entry.error = extractProviderErrorMessage(payload.error);
+ }
 }
 
 /**
@@ -635,6 +989,21 @@ export function completeInspectionFromStream(request, events, accumulatedText) {
  .filter(p => p.type === 'text')
  .map(p => p.text)
  .join('') || extractTextFromStreamEvents(events, entry.source);
+ }
+
+ const fr = extractFinishReasonFromStreamEvents(events, entry.source);
+ entry.finishReason = fr.finishReason;
+ entry.nativeFinishReason = fr.nativeFinishReason;
+
+ // SSE stream carried a `data: {"error":{...}}` frame — provider aborted
+ // mid-stream (rate limit, context length, policy trigger, upstream cut).
+ // Reclassify from success to error and surface the message; already
+ // accumulated deltas stay in responseText / responseParts so the user can
+ // see how far the model got before the stream broke.
+ const providerError = findErrorFrameInStreamEvents(events);
+ if (providerError != null) {
+ entry.status = 'error';
+ entry.error = extractProviderErrorMessage(providerError);
  }
 }
 
@@ -838,14 +1207,6 @@ export function extractImageMeta(source, body) {
             break;
     }
 
-    // Truncate long strings
-    if (typeof meta.prompt === 'string' && meta.prompt.length > 500) {
-        meta.prompt = meta.prompt.slice(0, 500);
-    }
-    if (typeof meta.negativePrompt === 'string' && meta.negativePrompt.length > 200) {
-        meta.negativePrompt = meta.negativePrompt.slice(0, 200);
-    }
-
     return meta;
 }
 
@@ -922,6 +1283,205 @@ export function failImageInspection(request, errorMessage, httpStatus) {
     entry.error = String(errorMessage || 'Unknown error');
 }
 
+// ---- Embedding / Rerank Inspection ----
+
+/**
+ * Deep-clone a text list into per-item records suitable for `inputTexts`.
+ * Inspector never truncates AI-facing content (matches how chat `fullMessages`
+ * and `wireRequest` snapshots preserve the entire request verbatim), so this
+ * intentionally keeps the full string. Ring-buffer growth is bounded by
+ * `RING_BUFFER_SIZE` at the entry level — see the top of this file.
+ *
+ * @param {string[]} texts
+ * @returns {{index:number, text:string}[]}
+ */
+function snapshotTexts(texts) {
+    if (!Array.isArray(texts)) return [];
+    return texts.map((t, i) => ({ index: i, text: String(t ?? '') }));
+}
+
+/**
+ * Extract normalized embedding / rerank metadata from a vectors router body
+ * or the kobold /embed body. `routeKind` disambiguates the body shape:
+ *   - 'insert' / 'query' / 'query-multi' / 'rerank': /api/vector/* bodies
+ *   - 'kobold-embed': /api/backends/kobold/embed body
+ *
+ * @param {string} routeKind
+ * @param {object} body
+ * @returns {object}
+ */
+export function extractEmbeddingMeta(routeKind, body = {}) {
+    const meta = {
+        routeKind,
+        operation: routeKind === 'rerank' ? 'rerank' : 'embed',
+        source: '',
+        model: '',
+        collectionId: null,
+        collectionIds: null,
+        inputCount: 0,
+        inputCharTotal: 0,
+        inputTexts: [],
+        query: '',
+        topK: null,
+        threshold: null,
+    };
+
+    switch (routeKind) {
+        case 'insert': {
+            meta.source = String(body.source || 'unknown');
+            meta.model = String(body.model || '');
+            meta.collectionId = body.collectionId != null ? String(body.collectionId) : null;
+            const items = Array.isArray(body.items) ? body.items : [];
+            const texts = items.map(it => String(it?.text ?? ''));
+            meta.inputCount = texts.length;
+            meta.inputCharTotal = texts.reduce((s, t) => s + t.length, 0);
+            meta.inputTexts = snapshotTexts(texts);
+            break;
+        }
+        case 'query': {
+            meta.source = String(body.source || 'unknown');
+            meta.model = String(body.model || '');
+            meta.collectionId = body.collectionId != null ? String(body.collectionId) : null;
+            const searchText = String(body.searchText ?? '');
+            meta.inputCount = 1;
+            meta.inputCharTotal = searchText.length;
+            meta.inputTexts = snapshotTexts([searchText]);
+            meta.topK = Number(body.topK) || null;
+            meta.threshold = Number(body.threshold) || 0;
+            break;
+        }
+        case 'query-multi': {
+            meta.source = String(body.source || 'unknown');
+            meta.model = String(body.model || '');
+            meta.collectionIds = Array.isArray(body.collectionIds)
+                ? body.collectionIds.map(String)
+                : null;
+            const searchText = String(body.searchText ?? '');
+            meta.inputCount = 1;
+            meta.inputCharTotal = searchText.length;
+            meta.inputTexts = snapshotTexts([searchText]);
+            meta.topK = Number(body.topK) || null;
+            meta.threshold = Number(body.threshold) || 0;
+            break;
+        }
+        case 'rerank': {
+            meta.source = String(body.source || 'unknown');
+            meta.model = String(body.model || '');
+            meta.query = String(body.query ?? '');
+            const documents = Array.isArray(body.documents) ? body.documents : [];
+            const docTexts = documents.map(d => (typeof d === 'string' ? d : String(d?.text ?? '')));
+            meta.inputCount = docTexts.length;
+            meta.inputCharTotal = docTexts.reduce((s, t) => s + t.length, 0);
+            meta.inputTexts = snapshotTexts(docTexts);
+            meta.topK = Number(body.topK) || null;
+            break;
+        }
+        case 'kobold-embed': {
+            meta.source = 'koboldcpp';
+            meta.model = '';
+            const items = Array.isArray(body.items) ? body.items.map(String) : [];
+            meta.inputCount = items.length;
+            meta.inputCharTotal = items.reduce((s, t) => s + t.length, 0);
+            meta.inputTexts = snapshotTexts(items);
+            break;
+        }
+        default:
+            meta.source = String(body.source || 'unknown');
+            meta.model = String(body.model || '');
+            break;
+    }
+
+    return meta;
+}
+
+/**
+ * Start tracking an embedding / rerank request. Attaches
+ * `request.__inspectorId` so provider layers can call
+ * `attachInspectionEndpoint` before their upstream `fetch`.
+ *
+ * @param {import('express').Request} request
+ * @param {object} meta from extractEmbeddingMeta()
+ */
+export function startEmbeddingInspection(request, meta) {
+    const handle = String(request?.user?.profile?.handle || '');
+    if (!handle) return;
+
+    const entry = {
+        id: randomUUID(),
+        type: 'embedding',
+        handle,
+        timestamp: Date.now(),
+        source: String(meta.source || 'unknown'),
+        operation: meta.operation === 'rerank' ? 'rerank' : 'embed',
+        routeKind: String(meta.routeKind || ''),
+        model: String(meta.model || ''),
+        endpoint: '',
+        apiKeyFingerprint: '',
+        collectionId: meta.collectionId ?? null,
+        collectionIds: Array.isArray(meta.collectionIds) ? meta.collectionIds.slice() : null,
+        inputCount: Number.isFinite(meta.inputCount) ? meta.inputCount : 0,
+        inputCharTotal: Number.isFinite(meta.inputCharTotal) ? meta.inputCharTotal : 0,
+        inputTexts: Array.isArray(meta.inputTexts) ? meta.inputTexts : [],
+        query: String(meta.query || ''),
+        topK: meta.topK ?? null,
+        threshold: meta.threshold ?? null,
+        wireRequest: null,
+        durationMs: null,
+        status: 'running',
+        httpStatus: null,
+        error: '',
+        resultCount: null,
+        vectorDim: null,
+        hits: null,
+    };
+
+    pushEntry(handle, entry);
+    request.__inspectorId = entry.id;
+    request.__inspectorTimestamp = entry.timestamp;
+}
+
+/**
+ * Complete an embedding / rerank inspection with success.
+ *
+ * `resultMeta` fields (all optional):
+ *   - `resultCount` — number of vectors / hits / reranked docs returned
+ *   - `vectorDim`   — dimensionality of the first returned vector (embed only)
+ *   - `hits`        — full list of returned hits (query / rerank);
+ *                     [{hash, score, text}], never truncated
+ *
+ * @param {import('express').Request} request
+ * @param {object} [resultMeta]
+ */
+export function completeEmbeddingInspection(request, resultMeta) {
+    const entry = findEntry(request);
+    if (!entry) return;
+
+    entry.status = 'success';
+    entry.durationMs = Date.now() - entry.timestamp;
+    entry.httpStatus = 200;
+    if (resultMeta) {
+        if (Number.isFinite(resultMeta.resultCount)) entry.resultCount = resultMeta.resultCount;
+        if (Number.isFinite(resultMeta.vectorDim)) entry.vectorDim = resultMeta.vectorDim;
+        if (Array.isArray(resultMeta.hits)) entry.hits = resultMeta.hits;
+    }
+}
+
+/**
+ * Mark an embedding / rerank inspection as failed.
+ * @param {import('express').Request} request
+ * @param {string} errorMessage
+ * @param {number} [httpStatus]
+ */
+export function failEmbeddingInspection(request, errorMessage, httpStatus) {
+    const entry = findEntry(request);
+    if (!entry) return;
+
+    entry.status = 'error';
+    entry.durationMs = Date.now() - entry.timestamp;
+    entry.httpStatus = httpStatus ?? null;
+    entry.error = String(errorMessage || 'Unknown error');
+}
+
 // ---- Express Router ----
 
 export const router = express.Router();
@@ -929,6 +1489,26 @@ export const router = express.Router();
 function buildSearchSnippet(entry) {
  if (entry.type === 'image') {
  return [entry.source, entry.model, entry.prompt, entry.negativePrompt, entry.error].filter(Boolean).join(' ');
+ }
+ if (entry.type === 'embedding') {
+ const inputText = Array.isArray(entry.inputTexts)
+ ? entry.inputTexts.map(s => s?.text || '').join(' ')
+ : '';
+ const hitsText = Array.isArray(entry.hits)
+ ? entry.hits.map(h => String(h?.text ?? '')).join(' ')
+ : '';
+ const combined = [
+ entry.source,
+ entry.model,
+ entry.operation,
+ entry.collectionId,
+ Array.isArray(entry.collectionIds) ? entry.collectionIds.join(' ') : '',
+ entry.query,
+ inputText,
+ hitsText,
+ entry.error,
+ ].filter(Boolean).join(' ');
+ return combined.length > 8192 ? combined.slice(0, 8192) : combined;
  }
  const messageText = Array.isArray(entry.fullMessages)
  ? entry.fullMessages.map(m => {
@@ -966,6 +1546,16 @@ router.get('/list', (req, res) => {
  base.height = e.height;
  base.outputFormat = e.outputFormat;
  base.outputSizeBytes = e.outputSizeBytes;
+ } else if (e.type === 'embedding') {
+ base.operation = e.operation;
+ base.routeKind = e.routeKind;
+ base.collectionId = e.collectionId;
+ base.inputCount = e.inputCount;
+ base.inputCharTotal = e.inputCharTotal;
+ base.query = (e.query || '').slice(0, 80);
+ base.topK = e.topK;
+ base.resultCount = e.resultCount;
+ base.vectorDim = e.vectorDim;
  } else {
  base.stream = e.stream;
  base.messageCount = e.messageCount;

@@ -35,7 +35,7 @@ function makeStore() {
             const k = String(ns ?? '').trim().toLowerCase();
             const part = partitionFor(options?.target);
             const v = part.get(k);
-            return v == null ? null : structuredClone(v);
+            return { ok: true, state: v == null ? null : structuredClone(v) };
         },
         async patchChatState(ns, ops, options) {
             const k = String(ns ?? '').trim().toLowerCase();
@@ -58,6 +58,12 @@ function makeStore() {
                 part.set(k, structuredClone(next));
             }
             return { ok: true, state: part.get(k) ?? null, updated: true };
+        },
+        async deleteChatState(ns, options) {
+            const k = String(ns ?? '').trim().toLowerCase();
+            const part = partitionFor(options?.target);
+            part.delete(k);
+            return { ok: true };
         },
         // Backwards-compatible alias for tests that pre-seed / inspect the
         // default-target partition directly.
@@ -126,8 +132,43 @@ const event_types = {
 };
 
 async function buildObjectPatchOperationsAsync(prev, next) {
-    const { compare } = await import('../../public/scripts/util/fast-json-patch.js');
-    return compare(prev ?? {}, next ?? {});
+    const { compare, applyPatch } = await import('../../public/scripts/util/fast-json-patch.js');
+    const operations = compare(prev ?? {}, next ?? {});
+    // Match production buildObjectPatchOperations (script.js:11514) which
+    // attaches a `test` op before each `replace`/`remove` so incremental
+    // patches assert the pre-op state and fail loudly on concurrent
+    // divergence. Without this the log's replay silently applies
+    // out-of-order patches on top of stale state — race scenarios that
+    // ought to crash replay just quietly produce garbage state instead.
+    const workingState = structuredClone(prev ?? {});
+    const guarded = [];
+    let lastTestedPath = null;
+    for (const op of operations) {
+        const isReplaceOrRemove = (op.op === 'replace' || op.op === 'remove')
+            && typeof op.path === 'string'
+            && op.path !== lastTestedPath;
+        if (isReplaceOrRemove) {
+            const parts = op.path.split('/').slice(1)
+                .map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
+            let cur = workingState;
+            let found = true;
+            for (const seg of parts) {
+                if (cur == null || typeof cur !== 'object' || !(seg in cur)) {
+                    found = false;
+                    break;
+                }
+                cur = cur[seg];
+            }
+            if (found) {
+                guarded.push({ op: 'test', path: op.path, value: structuredClone(cur) });
+                lastTestedPath = op.path;
+            }
+        }
+        guarded.push(op);
+        try { applyPatch(workingState, [op], false, true); } catch { /* keep list intact */ }
+        if (op.op === 'add' || op.op === 'remove') lastTestedPath = null;
+    }
+    return guarded;
 }
 
 function makeDeps(chatRef) {
@@ -140,6 +181,7 @@ function makeDeps(chatRef) {
             getChatState: store.getChatState.bind(store),
             patchChatState: store.patchChatState.bind(store),
             updateChatState: store.updateChatState.bind(store),
+            deleteChatState: store.deleteChatState.bind(store),
             buildObjectPatchOperationsAsync,
             eventSource,
             event_types,
@@ -183,27 +225,29 @@ describe('createFloorStateWithDeps — basic operations', () => {
         expect(fs.namespace).toBe('memory-graph');
     });
 
-    test('patch writes to data namespace and appends a commit', async () => {
+    test('patch appends a commit to the log (single-write semantics)', async () => {
         const chatRef = { value: [msg(0)] }; // one floor
         const { store, deps } = makeDeps(chatRef);
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
-        const ok = await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
-        expect(ok).toBe(true);
+        const result = await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        expect(result.ok).toBe(true);
 
-        expect(store._raw.get('foo')).toEqual({ x: 1 });
+        // Single-write: only the log is touched; data namespace is derived.
+        expect(store._raw.get('foo')).toBeUndefined();
+        expect((await fs.get()).state).toEqual({ x: 1 });
 
         const log = store._raw.get('foo__floor_log');
         expect(log.commits).toHaveLength(1);
         expect(log.commits[0]).toMatchObject({ floor: 0, swipeId: 0 });
     });
 
-    test('patch returns true on empty operations without writing', async () => {
+    test('patch returns ok on empty operations without writing', async () => {
         const chatRef = { value: [msg(0)] };
         const { store, deps } = makeDeps(chatRef);
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
-        expect(await fs.patch([])).toBe(true);
+        expect((await fs.patch([])).ok).toBe(true);
         expect(store._raw.get('foo')).toBeUndefined();
         expect(store._raw.get('foo__floor_log')).toBeUndefined();
     });
@@ -214,12 +258,14 @@ describe('createFloorStateWithDeps — basic operations', () => {
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
         await fs.update(() => ({ a: 1, b: { c: 2 } }));
-        expect(store._raw.get('foo')).toEqual({ a: 1, b: { c: 2 } });
+        expect((await fs.get()).state).toEqual({ a: 1, b: { c: 2 } });
 
         await fs.update((current) => ({ ...current, b: { c: 99 } }));
-        expect(store._raw.get('foo')).toEqual({ a: 1, b: { c: 99 } });
+        expect((await fs.get()).state).toEqual({ a: 1, b: { c: 99 } });
 
         expect(store._raw.get('foo__floor_log').commits).toHaveLength(2);
+        // Data namespace never written.
+        expect(store._raw.get('foo')).toBeUndefined();
     });
 
     test('update ignores reducer returning non-object', async () => {
@@ -227,10 +273,10 @@ describe('createFloorStateWithDeps — basic operations', () => {
         const { store, deps } = makeDeps(chatRef);
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
-        expect(await fs.update(() => null)).toBe(true);
-        expect(await fs.update(() => 'string')).toBe(true);
-        expect(await fs.update(() => [1, 2, 3])).toBe(true);
-        expect(store._raw.get('foo')).toBeUndefined();
+        expect((await fs.update(() => null)).ok).toBe(true);
+        expect((await fs.update(() => 'string')).ok).toBe(true);
+        expect((await fs.update(() => [1, 2, 3])).ok).toBe(true);
+        expect((await fs.get()).state).toBeNull();
     });
 
     test('get returns current state or null', async () => {
@@ -238,59 +284,104 @@ describe('createFloorStateWithDeps — basic operations', () => {
         const { deps } = makeDeps(chatRef);
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
-        expect(await fs.get()).toBeNull();
+        expect((await fs.get()).state).toBeNull();
         await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
-        expect(await fs.get()).toEqual({ x: 1 });
+        expect((await fs.get()).state).toEqual({ x: 1 });
+    });
+
+    test('getLogSize reflects the number of persisted commits', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        // Fresh namespace: no log sidecar yet.
+        expect(await fs.getLogSize()).toBe(0);
+
+        await fs.patch([{ op: 'add', path: '/a', value: 1 }]);
+        expect(await fs.getLogSize()).toBe(1);
+
+        chatRef.value.push(msg(0));
+        await fs.patch([{ op: 'add', path: '/b', value: 2 }]);
+        expect(await fs.getLogSize()).toBe(2);
+    });
+
+    test('getLogSize returns 0 after destroy', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.patch([{ op: 'add', path: '/a', value: 1 }]);
+        expect(await fs.getLogSize()).toBe(1);
+        await fs.destroy();
+        expect(await fs.getLogSize()).toBe(0);
+    });
+
+    test('getLogSize survives replay-empty state (log has commits but chat empty)', async () => {
+        // Regression: the whole point of the accessor is to distinguish
+        // "log genuinely empty" from "replay projected empty against a
+        // transient chat state". Log size must reflect on-disk truth
+        // regardless of chat contents.
+        const chatRef = { value: [msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        expect(await fs.getLogSize()).toBe(1);
+
+        // Chat array cleared (e.g. mid-load) — replay would return {},
+        // but the log sidecar on disk is untouched.
+        chatRef.value = [];
+        expect(await fs.getLogSize()).toBe(1);
     });
 });
 
 describe('event reactions', () => {
-    test('CHAT_CHANGED rematerializes from log against current chat', async () => {
+    test('CHAT_CHANGED re-replays log against current chat (cache invalidates)', async () => {
         // Build log under chat A, then switch chat to a fresh array and emit.
         const chatRef = { value: [msg(0), msg(0)] };
         const { store, eventSource, deps } = makeDeps(chatRef);
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
         await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
-        expect(store._raw.get('foo')).toEqual({ x: 1 });
+        expect((await fs.get()).state).toEqual({ x: 1 });
 
-        // Simulate switching to a different chat by replacing the array.
-        // For chat B, the log file *exists* but holds zero commits — this is
-        // the legitimate "all messages deleted" reset path. We seed an empty
-        // log explicitly (rather than deleting the namespace) so the
-        // never-written defensive shortcut doesn't kick in.
+        // Simulate switching to a different chat: drop the log (empty)
+        // and replace the chat array.
         store._raw.set('foo__floor_log', { version: 1, commits: [] });
         chatRef.value = [msg(0)]; // chat B has just one floor
 
         await eventSource.emit(event_types.CHAT_CHANGED);
         await fs.ready();
 
-        // Empty log → data namespace must be reset to {}.
-        expect(store._raw.get('foo')).toEqual({});
+        // Empty log → get() returns null state.
+        expect((await fs.get()).state).toBeNull();
     });
 
-    test('CHAT_CHANGED preserves data when log namespace was never written (defensive)', async () => {
-        // Defensive shortcut for un-migrated legacy data: if the log file has
-        // never been written (raw null), rematerialize must NOT clobber the
-        // data namespace. Otherwise structural events (CHAT_CHANGED, swipe,
-        // delete) on legacy chats would write {} over un-migrated payloads
-        // before the plugin's migration code has a chance to run. See
-        // floor-state.js rematerialize() for the matching skip.
+    test('one-time migration backs up legacy data namespace and deletes it', async () => {
+        // Legacy chats had data written to the namespace directly. The first
+        // fs.get() after this refactor must capture that legacy payload as
+        // a `__orphans` backup (the diff vs log replay) and remove the dead
+        // data sidecar so subsequent reads route purely through log replay.
         const chatRef = { value: [msg(0), msg(0)] };
-        const { store, eventSource, deps } = makeDeps(chatRef);
-        // Pre-seed the data namespace with un-migrated legacy payload, but
-        // leave the log namespace untouched (never written).
+        const { store, deps } = makeDeps(chatRef);
+        // Pre-seed legacy data payload + an empty log (= clean migration
+        // scenario where ALL of the data payload is drift).
         store._raw.set('foo', { version: 8, opLog: [{ seq: 1, ops: [] }], legacy: true });
+        store._raw.set('foo__floor_log', { version: 1, commits: [] });
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
-        await fs.ready();
 
-        await eventSource.emit(event_types.CHAT_CHANGED);
-        await fs.ready();
+        const result = await fs.get();
 
-        // Defensive skip preserved the legacy payload.
-        expect(store._raw.get('foo')).toEqual({ version: 8, opLog: [{ seq: 1, ops: [] }], legacy: true });
-        // Log namespace was never created.
-        expect(store._raw.has('foo__floor_log')).toBe(false);
+        // Legacy data was treated as drift since log was empty.
+        expect(result.state).toBeNull();
+        // Legacy data namespace removed.
+        expect(store._raw.has('foo')).toBe(false);
+        // Orphans backup captured.
+        const orphans = store._raw.get('foo__orphans');
+        expect(orphans).toBeTruthy();
+        expect(orphans.dataPayload).toEqual({ version: 8, opLog: [{ seq: 1, ops: [] }], legacy: true });
+        expect(Array.isArray(orphans.diff)).toBe(true);
+        expect(orphans.diff.length).toBeGreaterThan(0);
     });
 
     test('MESSAGE_DELETED truncates commits at or beyond new length', async () => {
@@ -315,26 +406,26 @@ describe('event reactions', () => {
         const log = store._raw.get('foo__floor_log');
         expect(log.commits).toHaveLength(1);
         expect(log.commits[0].floor).toBe(2);
-        expect(store._raw.get('foo')).toEqual({ a: 1 });
+        expect((await fs.get()).state).toEqual({ a: 1 });
     });
 
-    test('MESSAGE_DELETED to length 0 clears data namespace to {}', async () => {
+    test('MESSAGE_DELETED to length 0 leaves an empty log and null state', async () => {
         const chatRef = { value: [msg(0)] };
         const { store, eventSource, deps } = makeDeps(chatRef);
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
         await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
-        expect(store._raw.get('foo')).toEqual({ x: 1 });
+        expect((await fs.get()).state).toEqual({ x: 1 });
 
         chatRef.value = [];
         await eventSource.emit(event_types.MESSAGE_DELETED, 0);
         await fs.ready();
 
         expect(store._raw.get('foo__floor_log').commits).toHaveLength(0);
-        expect(store._raw.get('foo')).toEqual({});
+        expect((await fs.get()).state).toBeNull();
     });
 
-    test('MESSAGE_SWIPED switches data namespace to active swipe state', async () => {
+    test('MESSAGE_SWIPED replays log under the active swipe', async () => {
         // Floor 0 with swipe 0; record a commit on swipe 0.
         const chatRef = { value: [msg(0)] };
         const { store, eventSource, deps } = makeDeps(chatRef);
@@ -347,24 +438,25 @@ describe('event reactions', () => {
         await eventSource.emit(event_types.MESSAGE_SWIPED, 0);
         await fs.ready();
 
-        // Swipe-1 has no commits yet; rematerialized state must be empty.
-        expect(store._raw.get('foo')).toEqual({});
+        // Swipe-1 has no commits yet; replay against swipe 1 produces an
+        // empty target state (log has commits, but none survive the swipeMap).
+        expect((await fs.get()).state).toEqual({});
 
         // Plugin writes a different commit on swipe 1.
         await fs.patch([{ op: 'add', path: '/from1', value: true }]);
-        expect(store._raw.get('foo')).toEqual({ from1: true });
+        expect((await fs.get()).state).toEqual({ from1: true });
 
         // User swipes back to 0.
         chatRef.value[0].swipe_id = 0;
         await eventSource.emit(event_types.MESSAGE_SWIPED, 0);
         await fs.ready();
-        expect(store._raw.get('foo')).toEqual({ from0: true });
+        expect((await fs.get()).state).toEqual({ from0: true });
 
         // And again to 1.
         chatRef.value[0].swipe_id = 1;
         await eventSource.emit(event_types.MESSAGE_SWIPED, 0);
         await fs.ready();
-        expect(store._raw.get('foo')).toEqual({ from1: true });
+        expect((await fs.get()).state).toEqual({ from1: true });
     });
 
     test('MESSAGE_SWIPE_DELETED drops target swipe and shifts higher ones down', async () => {
@@ -399,7 +491,7 @@ describe('event reactions', () => {
         expect(swipeIds).toEqual([0, 1]);
 
         // Active swipe is now 1 (formerly swipe 2's content).
-        expect(store._raw.get('foo')).toEqual({ s2: 2 });
+        expect((await fs.get()).state).toEqual({ s2: 2 });
     });
 });
 
@@ -411,25 +503,29 @@ describe('ready gate', () => {
         await expect(fs.ready()).resolves.toBeUndefined();
     });
 
-    test('ready blocks while a rematerialize is running, then resolves', async () => {
+    test('ready blocks while a structural settle is running, then resolves', async () => {
         const chatRef = { value: [msg(0)] };
         const baseDeps = makeDeps(chatRef);
-        // Seed the log so rematerialize doesn't take the never-written defensive shortcut.
-        baseDeps.store._raw.set('foo__floor_log', { version: 1, commits: [] });
-        // Wrap updateChatState to add a small delay so we can observe pending state.
+        // Seed the log so handleMessageDeleted has something to truncate.
+        baseDeps.store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [{ floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/x', value: 1 }] }],
+        });
+        // Slow down updateChatState on log writes so we can observe pending.
         let resolveBlock;
         const blocker = new Promise((r) => { resolveBlock = r; });
-        const slowUpdate = async (ns, updater) => {
-            // Only block writes to the data namespace (rematerialize).
-            if (ns === 'foo') await blocker;
-            return baseDeps.deps.updateChatState(ns, updater);
+        const slowUpdate = async (ns, updater, options) => {
+            if (ns === 'foo__floor_log') await blocker;
+            return baseDeps.deps.updateChatState(ns, updater, options);
         };
         const deps = { ...baseDeps.deps, updateChatState: slowUpdate };
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
-        const emitPromise = baseDeps.eventSource.emit(event_types.CHAT_CHANGED);
+        // Truncate to 0 → handleMessageDeleted writes the log (blocked).
+        chatRef.value = [];
+        const emitPromise = baseDeps.eventSource.emit(event_types.MESSAGE_DELETED, 0);
         await flush();
-        // Now rematerialize is mid-flight. ready() should pend.
+        // Now the log-write is mid-flight. ready() should pend.
         let resolved = false;
         fs.ready().then(() => { resolved = true; });
         await flush();
@@ -452,16 +548,14 @@ describe('destroy', () => {
 
         fs.destroy();
         eventSource._unbindInstance(fs);
-        // After destroy, emitting events must not write anything.
-        const beforeFoo = store._raw.get('foo');
+        // After destroy, emitting events must not mutate the log.
         const beforeLog = store._raw.get('foo__floor_log');
 
         chatRef.value = [];
         await eventSource.emit(event_types.MESSAGE_DELETED, 0);
         await flush();
 
-        // No further writes happened.
-        expect(store._raw.get('foo')).toEqual(beforeFoo);
+        // Log namespace unchanged.
         expect(store._raw.get('foo__floor_log')).toEqual(beforeLog);
     });
 
@@ -471,17 +565,162 @@ describe('destroy', () => {
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
         fs.destroy();
 
-        expect(await fs.patch([{ op: 'add', path: '/x', value: 1 }])).toBe(false);
-        expect(await fs.update(() => ({ x: 1 }))).toBe(false);
-        expect(await fs.get()).toBeNull();
+        const patchRes = await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        expect(patchRes.ok).toBe(false);
+        expect(patchRes.reason).toBe('INSTANCE_DESTROYED');
+        const updateRes = await fs.update(() => ({ x: 1 }));
+        expect(updateRes.ok).toBe(false);
+        expect(updateRes.reason).toBe('INSTANCE_DESTROYED');
+        const getRes = await fs.get();
+        expect(getRes.ok).toBe(false);
+        expect(getRes.state).toBeNull();
+        expect(getRes.reason).toBe('INSTANCE_DESTROYED');
         expect(store._raw.size).toBe(0);
+    });
+
+    test('destroy({purge: true}) removes the log sidecar from disk', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        expect(store._raw.has('foo__floor_log')).toBe(true);
+
+        const result = await fs.destroy({ purge: true });
+        expect(result.ok).toBe(true);
+        expect(store._raw.has('foo__floor_log')).toBe(false);
+    });
+
+    test('destroy() without purge leaves the log sidecar intact', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        await fs.destroy();
+        expect(store._raw.has('foo__floor_log')).toBe(true);
     });
 });
 
-describe('initial rematerialize', () => {
-    test('replays existing log so data namespace reflects log on creation', async () => {
+describe('reset (log replacement)', () => {
+    test('reset() with non-empty commits replaces the log atomically', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        // Seed with some earlier history so we can verify it gets fully replaced.
+        await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        expect(store._raw.get('foo__floor_log').commits).toHaveLength(1);
+
+        const newCommits = [
+            { floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/y', value: 2 }] },
+            { floor: 1, swipeId: 0, patches: [{ op: 'add', path: '/z', value: 3 }] },
+        ];
+        const result = await fs.reset(newCommits);
+        expect(result.ok).toBe(true);
+
+        const log = store._raw.get('foo__floor_log');
+        expect(log.commits).toEqual(newCommits);
+        // Cache was invalidated; next get() replays the new log.
+        expect((await fs.get()).state).toEqual({ y: 2, z: 3 });
+    });
+
+    test('reset([]) clears the log to an empty replay', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        expect((await fs.get()).state).toEqual({ x: 1 });
+
+        const result = await fs.reset([]);
+        expect(result.ok).toBe(true);
+        expect(store._raw.get('foo__floor_log').commits).toEqual([]);
+        expect((await fs.get()).state).toBeNull();
+    });
+
+    test('reset() rejects a batch with an out-of-range floor and leaves the log untouched', async () => {
+        const chatRef = { value: [msg(0), msg(0)] }; // chat.length = 2
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        const before = JSON.stringify(store._raw.get('foo__floor_log'));
+
+        const result = await fs.reset([
+            { floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/a', value: 1 }] },
+            { floor: 5, swipeId: 0, patches: [{ op: 'add', path: '/b', value: 2 }] }, // out of range
+        ]);
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('VALIDATION_COMMIT');
+        expect(result.hint).toMatch(/out of range/);
+        // Log unchanged.
+        expect(JSON.stringify(store._raw.get('foo__floor_log'))).toBe(before);
+    });
+
+    test('reset() rejects malformed commits and leaves the log untouched', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        const r1 = await fs.reset([{ floor: -1, swipeId: 0, patches: [{ op: 'add', path: '/x', value: 1 }] }]);
+        expect(r1.ok).toBe(false);
+        expect(r1.reason).toBe('VALIDATION_COMMIT');
+        const r2 = await fs.reset([{ floor: 0, swipeId: 0, patches: [] }]); // empty patches
+        expect(r2.ok).toBe(false);
+        expect(r2.reason).toBe('VALIDATION_COMMIT');
+        const r3 = await fs.reset([{ floor: 0, swipeId: 0 }]); // missing patches
+        expect(r3.ok).toBe(false);
+        expect(r3.reason).toBe('VALIDATION_COMMIT');
+        expect(store._raw.get('foo__floor_log')).toBeUndefined();
+    });
+
+    test('reset() rejects non-array input', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        const r1 = await fs.reset(null);
+        expect(r1.ok).toBe(false);
+        expect(r1.reason).toBe('VALIDATION_ARGS');
+        const r2 = await fs.reset(undefined);
+        expect(r2.ok).toBe(false);
+        expect(r2.reason).toBe('VALIDATION_ARGS');
+        const r3 = await fs.reset({ commits: [] });
+        expect(r3.ok).toBe(false);
+        expect(r3.reason).toBe('VALIDATION_ARGS');
+    });
+
+    test('reset() returns INSTANCE_DESTROYED after destroy', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.destroy();
+        const result = await fs.reset([]);
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('INSTANCE_DESTROYED');
+    });
+
+    test('patch after reset chains onto the new history', async () => {
+        const chatRef = { value: [msg(0), msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.reset([
+            { floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/y', value: 2 }] },
+        ]);
+        await fs.patch([{ op: 'add', path: '/z', value: 3 }]);
+
+        const log = store._raw.get('foo__floor_log');
+        expect(log.commits).toHaveLength(2);
+        expect((await fs.get()).state).toEqual({ y: 2, z: 3 });
+    });
+});
+
+describe('lazy log replay', () => {
+    test('get() derives state from existing log on first call', async () => {
         // Pre-seed the log as if from a prior session; data namespace empty.
-        // After construction + ready(), data must reflect the log replay.
+        // First fs.get() must replay the log lazily.
         const chatRef = { value: [msg(0), msg(0)] };
         const { store, deps } = makeDeps(chatRef);
         store._raw.set('foo__floor_log', {
@@ -495,10 +734,10 @@ describe('initial rematerialize', () => {
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
         await fs.ready();
 
-        expect(store._raw.get('foo')).toEqual({ a: 1, b: 2 });
+        expect((await fs.get()).state).toEqual({ a: 1, b: 2 });
     });
 
-    test('respects current swipe map when replaying on creation', async () => {
+    test('respects current swipe map when replaying on first get()', async () => {
         // Log has commits across two swipes of floor 0; only the active swipe
         // should appear after replay.
         const chatRef = { value: [{ swipe_id: 1, mes: 'x' }] };
@@ -514,21 +753,23 @@ describe('initial rematerialize', () => {
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
         await fs.ready();
 
-        expect(store._raw.get('foo')).toEqual({ from1: true });
+        expect((await fs.get()).state).toEqual({ from1: true });
     });
 
-    test('skips initial write when log namespace is absent', async () => {
+    test('get() returns null when log namespace is absent', async () => {
         const chatRef = { value: [msg(0)] };
         const { store, deps } = makeDeps(chatRef);
 
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
         await fs.ready();
 
+        expect((await fs.get()).state).toBeNull();
+        // No writes were performed by construction.
         expect(store._raw.get('foo')).toBeUndefined();
         expect(store._raw.get('foo__floor_log')).toBeUndefined();
     });
 
-    test('skips initial write when log exists but has no commits', async () => {
+    test('get() returns null when log exists but has no commits', async () => {
         const chatRef = { value: [msg(0)] };
         const { store, deps } = makeDeps(chatRef);
         store._raw.set('foo__floor_log', { version: 1, commits: [] });
@@ -536,60 +777,162 @@ describe('initial rematerialize', () => {
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
         await fs.ready();
 
+        expect((await fs.get()).state).toBeNull();
         expect(store._raw.get('foo')).toBeUndefined();
-    });
-
-    test('init failure is swallowed and instance stays usable', async () => {
-        const chatRef = { value: [msg(0)] };
-        const base = makeDeps(chatRef);
-        // Pre-seed a log so init actually attempts to replay.
-        base.store._raw.set('foo__floor_log', {
-            version: 1,
-            commits: [{ floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/x', value: 1 }] }],
-        });
-        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-        try {
-            const deps = {
-                ...base.deps,
-                updateChatState: async (ns, updater) => {
-                    if (ns === 'foo') throw new Error('init boom');
-                    return base.deps.updateChatState(ns, updater);
-                },
-            };
-            const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
-            await fs.ready();
-
-            expect(warn).toHaveBeenCalledWith(
-                expect.stringContaining('initial rematerialize failed'),
-                expect.anything(),
-            );
-            // Instance is still alive — patch / get keep working.
-            expect(typeof fs.patch).toBe('function');
-        } finally {
-            warn.mockRestore();
-        }
     });
 });
 
-describe('concurrency: patch vs rematerialize', () => {
-    test('patch + concurrent CHAT_CHANGED leaves data in sync with log', async () => {
-        // Stall the appendCommit write so a concurrent CHAT_CHANGED rematerialize
-        // races with it. Whichever ordering wins, the final state must match
-        // computeTargetState(log) — i.e. the new commit must be reflected in
-        // the data namespace.
+describe('broken-log recovery via floor truncate', () => {
+    test('get() truncates commits at the broken floor, backs up to __orphans, and returns the recovered state', async () => {
+        // Two healthy commits on floor 0 + a stale-prev-base commit on floor 1
+        // that fails RFC 6902 `test`. fs.get() must back the full log up to
+        // foo__orphans (with brokenCommitIndex / brokenFloor / brokenLog),
+        // rewrite the log keeping only commits whose floor < 1, and return
+        // the replay of the survivors.
+        const chatRef = { value: [msg(0), msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [
+                { floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/x', value: 1 }] },
+                { floor: 0, swipeId: 0, patches: [{ op: 'replace', path: '/x', value: 2 }] },
+                {
+                    floor: 1, swipeId: 0, patches: [
+                        // Stale prev base: asserts /x === 1 but state has /x === 2 by now.
+                        { op: 'test', path: '/x', value: 1 },
+                        { op: 'replace', path: '/x', value: 99 },
+                    ],
+                },
+            ],
+        });
+
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+
+        expect((await fs.get()).state).toEqual({ x: 2 });
+
+        const orphans = store._raw.get('foo__orphans');
+        expect(orphans).toBeTruthy();
+        expect(orphans.recoveredFromBrokenLog).toBe(true);
+        expect(orphans.brokenCommitIndex).toBe(2);
+        expect(orphans.brokenFloor).toBe(1);
+        expect(typeof orphans.replayError).toBe('string');
+        expect(orphans.brokenLog.commits).toHaveLength(3);
+
+        // Log on disk now holds only the surviving commits (both on floor 0).
+        const rewritten = store._raw.get('foo__floor_log');
+        expect(rewritten.commits).toHaveLength(2);
+        rewritten.commits.forEach((c) => expect(c.floor).toBe(0));
+    });
+
+    test('truncate by floor also drops siblings of the broken commit on the same floor', async () => {
+        // Two writes targeting floor 2 (a race scenario). The first is the
+        // racing-early sibling (its patches happen to compose with the prior
+        // log), the second breaks on a stale `test`. Both should be discarded
+        // — preserving the "early" sibling would leave half-applied garbage
+        // attached to the in-flight floor.
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [
+                { floor: 1, swipeId: 0, patches: [{ op: 'add', path: '/x', value: 1 }] },
+                // Sibling that happens to compose (race winner that wrote n_259).
+                { floor: 2, swipeId: 0, patches: [{ op: 'add', path: '/y', value: 'sibling' }] },
+                // Race loser: bases on /x === 0 but x is already 1.
+                {
+                    floor: 2, swipeId: 0, patches: [
+                        { op: 'test', path: '/x', value: 0 },
+                        { op: 'replace', path: '/x', value: 2 },
+                    ],
+                },
+            ],
+        });
+
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+
+        // Only the floor-1 commit survives: the sibling on floor 2 goes too.
+        expect((await fs.get()).state).toEqual({ x: 1 });
+
+        const rewritten = store._raw.get('foo__floor_log');
+        expect(rewritten.commits).toHaveLength(1);
+        expect(rewritten.commits[0].floor).toBe(1);
+    });
+
+    test('returns null when the broken floor is 0 and nothing else survives', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [
+                { floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/x', value: 1 }] },
+                {
+                    floor: 0, swipeId: 0, patches: [
+                        { op: 'test', path: '/x', value: 999 },
+                        { op: 'replace', path: '/x', value: 2 },
+                    ],
+                },
+            ],
+        });
+
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+
+        expect((await fs.get()).state).toBeNull();
+
+        const rewritten = store._raw.get('foo__floor_log');
+        expect(rewritten.commits).toHaveLength(0);
+    });
+
+    test('subsequent get() calls hit the rewritten log without re-recovering', async () => {
+        const chatRef = { value: [msg(0), msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [
+                { floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/x', value: 1 }] },
+                {
+                    floor: 1, swipeId: 0, patches: [
+                        { op: 'test', path: '/x', value: 999 },
+                        { op: 'replace', path: '/x', value: 2 },
+                    ],
+                },
+            ],
+        });
+
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+
+        expect((await fs.get()).state).toEqual({ x: 1 });
+        const firstOrphan = store._raw.get('foo__orphans');
+        expect(firstOrphan).toBeTruthy();
+
+        // Mutate the orphans entry; if a second get() re-ran recovery it
+        // would overwrite this back to the original shape.
+        store._raw.set('foo__orphans', { ...firstOrphan, tampered: true });
+        expect((await fs.get()).state).toEqual({ x: 1 });
+        expect(store._raw.get('foo__orphans').tampered).toBe(true);
+    });
+});
+
+describe('concurrency: patch vs structural event', () => {
+    test('patch + concurrent CHAT_CHANGED leaves state derived from log', async () => {
+        // Stall the appendCommit write so a concurrent CHAT_CHANGED races with
+        // it. Whichever ordering wins, fs.get() must match computeTargetState
+        // applied to the final log — i.e. the committed mutation must show up.
         const chatRef = { value: [msg(0)] };
         const base = makeDeps(chatRef);
-        await base.deps.updateChatState; // touch to keep referenced
 
         let releaseAppend;
         let appendIntercepted = false;
         const block = new Promise((r) => { releaseAppend = r; });
-        const slowUpdate = async (ns, updater) => {
+        const slowUpdate = async (ns, updater, options) => {
             if (ns === 'foo__floor_log' && !appendIntercepted) {
                 appendIntercepted = true;
                 await block;
             }
-            return base.deps.updateChatState(ns, updater);
+            return base.deps.updateChatState(ns, updater, options);
         };
         const deps = { ...base.deps, updateChatState: slowUpdate };
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
@@ -597,7 +940,6 @@ describe('concurrency: patch vs rematerialize', () => {
 
         const patchPromise = fs.patch([{ op: 'add', path: '/x', value: 1 }]);
         await flush();
-        // CHAT_CHANGED races: handler reads the log before or after the commit lands.
         const emitPromise = base.eventSource.emit(event_types.CHAT_CHANGED);
         await flush();
 
@@ -607,24 +949,22 @@ describe('concurrency: patch vs rematerialize', () => {
 
         const log = base.store._raw.get('foo__floor_log');
         expect(log.commits).toHaveLength(1);
-        expect(base.store._raw.get('foo')).toEqual({ x: 1 });
+        expect((await fs.get()).state).toEqual({ x: 1 });
     });
 
     test('ready() waits for both an in-flight patch and a concurrent event', async () => {
-        // Counted ready gate: the gate must stay pending until BOTH the patch
-        // and the concurrent rematerialize end, not just whichever finishes first.
         const chatRef = { value: [msg(0)] };
         const base = makeDeps(chatRef);
 
         let releaseAppend;
         let appendIntercepted = false;
         const block = new Promise((r) => { releaseAppend = r; });
-        const slowUpdate = async (ns, updater) => {
+        const slowUpdate = async (ns, updater, options) => {
             if (ns === 'foo__floor_log' && !appendIntercepted) {
                 appendIntercepted = true;
                 await block;
             }
-            return base.deps.updateChatState(ns, updater);
+            return base.deps.updateChatState(ns, updater, options);
         };
         const deps = { ...base.deps, updateChatState: slowUpdate };
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
@@ -638,12 +978,39 @@ describe('concurrency: patch vs rematerialize', () => {
         let readyResolved = false;
         const readyPromise = fs.ready().then(() => { readyResolved = true; });
         await flush();
-        // Both patch and the handler are still in flight — gate must be pending.
         expect(readyResolved).toBe(false);
 
         releaseAppend();
         await Promise.all([patchPromise, emitPromise, readyPromise]);
         expect(readyResolved).toBe(true);
+    });
+
+    test('patch returns error envelope when appendCommit fails; state stays at pre-patch', async () => {
+        // Single-write semantics: if the only write (log append) fails, there
+        // is no half-state to recover from. fs.get() must still return the
+        // pre-patch value derived from the unchanged log.
+        const chatRef = { value: [msg(0)] };
+        const base = makeDeps(chatRef);
+        // Seed with a known committed state.
+        await (async () => {
+            const fs = createFloorStateWithDeps({ namespace: 'foo' }, base.deps);
+            await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+            expect((await fs.get()).state).toEqual({ x: 1 });
+        })();
+
+        const failingUpdate = async (ns, updater, options) => {
+            if (ns === 'foo__floor_log') {
+                return { ok: false, state: null, updated: false };
+            }
+            return base.deps.updateChatState(ns, updater, options);
+        };
+        const deps = { ...base.deps, updateChatState: failingUpdate };
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        const result = await fs.patch([{ op: 'add', path: '/y', value: 2 }]);
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('LOG_WRITE_FAILED');
+        expect((await fs.get()).state).toEqual({ x: 1 });
     });
 });
 
@@ -684,10 +1051,10 @@ describe('branch inheritance via CHAT_BRANCH_CREATED', () => {
         expect(store._rawFor(SOURCE).get('foo__floor_log').commits).toHaveLength(4);
     });
 
-    test('branch inheritance + subsequent CHAT_CHANGED produces correct data namespace', async () => {
+    test('branch inheritance + opening the branch produces correct replay state', async () => {
         // Full end-to-end: seed source, branch, "open" the new chat (swap chatRef
-        // to the truncated content + emit CHAT_CHANGED), and assert the data
-        // namespace on the target reflects only the surviving commits.
+        // to the truncated content + spawn a target-scoped instance), and assert
+        // fs.get() on the target reflects only the surviving commits.
         const chatRef = { value: [msg(0), msg(0), msg(0), msg(0)] };
         const { store, eventSource, deps } = makeDeps(chatRef);
         seedSourceLog(store, [
@@ -705,25 +1072,19 @@ describe('branch inheritance via CHAT_BRANCH_CREATED', () => {
             targetTarget: TARGET,
         });
 
-        // Caller flow: openChat(branch) swaps chat, emits CHAT_CHANGED. Mock that
-        // by replacing the deps' getChat to point at the branch's content (3 floors).
+        // Caller flow: openChat(branch) swaps chat to the truncated content.
         chatRef.value = [msg(0), msg(0), msg(0)];
-        // Target the branch's data namespace by routing the default partition's
-        // 'foo' through the TARGET partition. Easier: rebuild deps with TARGET
-        // as the default by remapping store calls.
         const branchDeps = {
             ...deps,
             getChatState: (ns, options) => deps.getChatState(ns, { ...options, target: options?.target ?? TARGET }),
             patchChatState: (ns, ops, options) => deps.patchChatState(ns, ops, { ...options, target: options?.target ?? TARGET }),
             updateChatState: (ns, updater, options) => deps.updateChatState(ns, updater, { ...options, target: options?.target ?? TARGET }),
+            deleteChatState: (ns, options) => deps.deleteChatState(ns, { ...options, target: options?.target ?? TARGET }),
         };
-        // Spawn a fresh instance scoped to the branch chat (mirrors what happens
-        // when the user opens the branch in a new session).
         const branchFs = createFloorStateWithDeps({ namespace: 'foo' }, branchDeps);
         await branchFs.ready();
 
-        // Initial rematerialize on creation already replays the inherited log.
-        expect(store._rawFor(TARGET).get('foo')).toEqual({ a: 1, b: 2 });
+        expect((await branchFs.get()).state).toEqual({ a: 1, b: 2 });
     });
 
     test('does nothing when source log is empty / absent', async () => {
@@ -844,17 +1205,17 @@ describe('explicit floor tagging', () => {
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
         await fs.ready();
 
-        const ok = await fs.patch(
+        const result = await fs.patch(
             [{ op: 'add', path: '/x', value: 1 }],
             { floor: 1 },
         );
-        expect(ok).toBe(true);
+        expect(result.ok).toBe(true);
 
         const log = store._raw.get('foo__floor_log');
         expect(log.commits).toHaveLength(1);
         // swipeId picked up from chat[1].swipe_id (= 2), not the tail's swipe.
         expect(log.commits[0]).toMatchObject({ floor: 1, swipeId: 2 });
-        expect(store._raw.get('foo')).toEqual({ x: 1 });
+        expect((await fs.get()).state).toEqual({ x: 1 });
     });
 
     test('patch with { floor, swipeId } honors both', async () => {
@@ -888,56 +1249,43 @@ describe('explicit floor tagging', () => {
     test('patch rejects out-of-range floor and writes nothing', async () => {
         const chatRef = { value: [msg(0)] };
         const { store, deps } = makeDeps(chatRef);
-        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-        try {
-            const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
-            await fs.ready();
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
 
-            const ok = await fs.patch(
-                [{ op: 'add', path: '/x', value: 1 }],
-                { floor: 5 },
-            );
-            expect(ok).toBe(false);
-            expect(store._raw.get('foo')).toBeUndefined();
-            expect(store._raw.get('foo__floor_log')).toBeUndefined();
-            expect(warn).toHaveBeenCalledWith(
-                expect.stringContaining('invalid floor/swipeId override'),
-                expect.anything(),
-            );
-        } finally {
-            warn.mockRestore();
-        }
+        const result = await fs.patch(
+            [{ op: 'add', path: '/x', value: 1 }],
+            { floor: 5 },
+        );
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('VALIDATION_COMMIT');
+        expect(result.hint).toMatch(/out of range/);
+        expect((await fs.get()).state).toBeNull();
+        expect(store._raw.get('foo__floor_log')).toBeUndefined();
     });
 
     test('patch rejects negative floor', async () => {
         const chatRef = { value: [msg(0)] };
         const { store, deps } = makeDeps(chatRef);
-        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-        try {
-            const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
-            await fs.ready();
-            expect(await fs.patch([{ op: 'add', path: '/x', value: 1 }], { floor: -1 })).toBe(false);
-            expect(store._raw.get('foo__floor_log')).toBeUndefined();
-        } finally {
-            warn.mockRestore();
-        }
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+        const result = await fs.patch([{ op: 'add', path: '/x', value: 1 }], { floor: -1 });
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('VALIDATION_COMMIT');
+        expect(store._raw.get('foo__floor_log')).toBeUndefined();
     });
 
     test('patch rejects negative swipeId on a valid floor', async () => {
         const chatRef = { value: [msg(0)] };
         const { store, deps } = makeDeps(chatRef);
-        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-        try {
-            const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
-            await fs.ready();
-            expect(await fs.patch(
-                [{ op: 'add', path: '/x', value: 1 }],
-                { floor: 0, swipeId: -1 },
-            )).toBe(false);
-            expect(store._raw.get('foo__floor_log')).toBeUndefined();
-        } finally {
-            warn.mockRestore();
-        }
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+        const result = await fs.patch(
+            [{ op: 'add', path: '/x', value: 1 }],
+            { floor: 0, swipeId: -1 },
+        );
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('VALIDATION_COMMIT');
+        expect(store._raw.get('foo__floor_log')).toBeUndefined();
     });
 
     test('update forwards the override to the underlying patch', async () => {
@@ -954,7 +1302,7 @@ describe('explicit floor tagging', () => {
         const log = store._raw.get('foo__floor_log');
         expect(log.commits).toHaveLength(1);
         expect(log.commits[0]).toMatchObject({ floor: 1, swipeId: 0 });
-        expect(store._raw.get('foo')).toEqual({ level: 1 });
+        expect((await fs.get()).state).toEqual({ level: 1 });
     });
 
     test('explicit floor commit survives MESSAGE_DELETED that spares it', async () => {
@@ -971,7 +1319,7 @@ describe('explicit floor tagging', () => {
         await fs.ready();
 
         expect(store._raw.get('foo__floor_log').commits).toHaveLength(1);
-        expect(store._raw.get('foo')).toEqual({ x: 1 });
+        expect((await fs.get()).state).toEqual({ x: 1 });
     });
 
     test('explicit floor commit dropped by MESSAGE_DELETED that removes its floor', async () => {
@@ -986,7 +1334,7 @@ describe('explicit floor tagging', () => {
         await fs.ready();
 
         expect(store._raw.get('foo__floor_log').commits).toHaveLength(0);
-        expect(store._raw.get('foo')).toEqual({});
+        expect((await fs.get()).state).toBeNull();
     });
 });
 
@@ -1001,8 +1349,8 @@ describe('multi-instance isolation', () => {
         await a.patch([{ op: 'add', path: '/foo', value: 'A' }]);
         await b.patch([{ op: 'add', path: '/foo', value: 'B' }]);
 
-        expect(store._raw.get('plugin-a')).toEqual({ foo: 'A' });
-        expect(store._raw.get('plugin-b')).toEqual({ foo: 'B' });
+        expect((await a.get()).state).toEqual({ foo: 'A' });
+        expect((await b.get()).state).toEqual({ foo: 'B' });
         expect(store._raw.get('plugin-a__floor_log').commits).toHaveLength(1);
         expect(store._raw.get('plugin-b__floor_log').commits).toHaveLength(1);
 
@@ -1012,119 +1360,35 @@ describe('multi-instance isolation', () => {
         await a.ready();
         await b.ready();
 
-        expect(store._raw.get('plugin-a')).toEqual({});
-        expect(store._raw.get('plugin-b')).toEqual({});
+        expect((await a.get()).state).toEqual({});
+        expect((await b.get()).state).toEqual({});
     });
 });
 
 describe('error tolerance', () => {
-    test('patch reconciles via rematerialize when patchChatState fails', async () => {
-        // Commit-first order: appendCommit lands successfully, then the
-        // data-namespace write fails. patch recovers by replaying the log
-        // (which now includes the new commit) so the data namespace catches up.
+    test('patch returns error envelope when commit log append fails (no state change)', async () => {
+        // Single-write semantics: a failed log append leaves the entire system
+        // untouched. No half-state to recover from. get() reflects the
+        // pre-patch log.
         const chatRef = { value: [msg(0)] };
         const base = makeDeps(chatRef);
         const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
         try {
             const deps = {
                 ...base.deps,
-                patchChatState: async () => false,
-            };
-            const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
-
-            const ok = await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
-            expect(ok).toBe(true);
-            expect(base.store._raw.get('foo__floor_log').commits).toHaveLength(1);
-            expect(base.store._raw.get('foo')).toEqual({ x: 1 });
-            expect(warn).toHaveBeenCalledWith(
-                expect.stringContaining('reconciling from log'),
-            );
-        } finally {
-            warn.mockRestore();
-        }
-    });
-
-    test('patch returns false when commit log append fails (no data write)', async () => {
-        // Commit-first order means a failed appendCommit short-circuits patch
-        // before any data-namespace write — neither side observes the operation.
-        const chatRef = { value: [msg(0)] };
-        const base = makeDeps(chatRef);
-        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-        try {
-            const deps = {
-                ...base.deps,
-                updateChatState: async (ns, updater) => {
+                updateChatState: async (ns, updater, options) => {
                     if (ns === 'foo__floor_log') return { ok: false, state: null, updated: false };
-                    return base.deps.updateChatState(ns, updater);
+                    return base.deps.updateChatState(ns, updater, options);
                 },
             };
             const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
-            const ok = await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
-            expect(ok).toBe(false);
-            expect(base.store._raw.get('foo')).toBeUndefined();
+            const result = await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+            expect(result.ok).toBe(false);
+            expect(result.reason).toBe('LOG_WRITE_FAILED');
+            expect((await fs.get()).state).toBeNull();
             expect(warn).toHaveBeenCalledWith(
                 expect.stringContaining('appendCommit failed'),
-                expect.anything(),
-            );
-        } finally {
-            warn.mockRestore();
-        }
-    });
-
-    test('rematerialize swallows store errors and warns', async () => {
-        const chatRef = { value: [msg(0)] };
-        const base = makeDeps(chatRef);
-        // Seed the log so rematerialize doesn't shortcut on never-written.
-        base.store._raw.set('foo__floor_log', { version: 1, commits: [] });
-        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-        try {
-            // Throw when writing the data namespace during rematerialize.
-            const deps = {
-                ...base.deps,
-                updateChatState: async (ns, updater) => {
-                    if (ns === 'foo') throw new Error('boom');
-                    return base.deps.updateChatState(ns, updater);
-                },
-            };
-            const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
-
-            // Trigger CHAT_CHANGED so rematerialize runs and hits the throw.
-            await base.eventSource.emit(event_types.CHAT_CHANGED);
-            await fs.ready();
-
-            expect(warn).toHaveBeenCalledWith(
-                expect.stringContaining('rematerialize failed'),
-                expect.anything(),
-            );
-            // The instance survived and stays usable.
-            expect(typeof fs.patch).toBe('function');
-        } finally {
-            warn.mockRestore();
-        }
-    });
-
-    test('rematerialize warns when updateChatState reports ok=false', async () => {
-        const chatRef = { value: [msg(0)] };
-        const base = makeDeps(chatRef);
-        // Seed the log so rematerialize doesn't shortcut on never-written.
-        base.store._raw.set('foo__floor_log', { version: 1, commits: [] });
-        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-        try {
-            const deps = {
-                ...base.deps,
-                updateChatState: async (ns, updater) => {
-                    if (ns === 'foo') return { ok: false, state: null, updated: false };
-                    return base.deps.updateChatState(ns, updater);
-                },
-            };
-            const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
-
-            await base.eventSource.emit(event_types.CHAT_CHANGED);
-            await fs.ready();
-
-            expect(warn).toHaveBeenCalledWith(
-                expect.stringContaining('rematerialize write failed'),
                 expect.anything(),
             );
         } finally {
@@ -1241,18 +1505,278 @@ describe('error tolerance', () => {
         const { store, deps } = makeDeps(chatRef);
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
-        expect(await fs.update(null)).toBe(false);
-        expect(await fs.update('not a function')).toBe(false);
-        expect(await fs.update(42)).toBe(false);
+        const r1 = await fs.update(null);
+        expect(r1.ok).toBe(false);
+        expect(r1.reason).toBe('VALIDATION_ARGS');
+        const r2 = await fs.update('not a function');
+        expect(r2.ok).toBe(false);
+        expect(r2.reason).toBe('VALIDATION_ARGS');
+        const r3 = await fs.update(42);
+        expect(r3.ok).toBe(false);
+        expect(r3.reason).toBe('VALIDATION_ARGS');
         expect(store._raw.size).toBe(0);
     });
 
-    test('update propagates reducer exceptions to caller', async () => {
+    test('update returns VALIDATION_ARGS envelope when reducer throws', async () => {
         const chatRef = { value: [msg(0)] };
         const { deps } = makeDeps(chatRef);
         const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
 
-        await expect(fs.update(() => { throw new Error('reducer boom'); }))
-            .rejects.toThrow('reducer boom');
+        const result = await fs.update(() => { throw new Error('reducer boom'); });
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('VALIDATION_ARGS');
+        expect(result.hint).toContain('reducer threw');
+        expect(result.hint).toContain('reducer boom');
+    });
+});
+
+describe('envelope shape', () => {
+    test('fs.patch with no chat returns {ok:true, updated:false}', async () => {
+        const chatRef = { value: [] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        const result = await fs.patch([{ op: 'add', path: '/x', value: 1 }]);
+        expect(result).toEqual({ ok: true, updated: false });
+    });
+
+    test('fs.patch with override floor below log tail returns VALIDATION_COMMIT', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        // First commit at floor=2 (tail)
+        const r1 = await fs.patch([{ op: 'add', path: '/a', value: 1 }]);
+        expect(r1.ok).toBe(true);
+        // Try to override with floor=0 — below tail
+        const r2 = await fs.patch(
+            [{ op: 'add', path: '/b', value: 2 }],
+            { floor: 0 },
+        );
+        expect(r2.ok).toBe(false);
+        expect(r2.reason).toBe('VALIDATION_COMMIT');
+        expect(r2.hint).toMatch(/floor=0 below log tail/);
+    });
+
+    test('fs.update with throwing reducer returns VALIDATION_ARGS', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        const result = await fs.update(() => { throw new Error('boom'); });
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('VALIDATION_ARGS');
+        expect(result.hint).toContain('reducer threw');
+        expect(result.hint).toContain('boom');
+    });
+
+    test('fs.destroy on already-destroyed returns {ok:true}', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        const r1 = await fs.destroy();
+        const r2 = await fs.destroy();
+        expect(r1).toEqual({ ok: true });
+        expect(r2).toEqual({ ok: true });
+    });
+
+    test('fs.update after destroy returns INSTANCE_DESTROYED', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.destroy();
+        const result = await fs.update(() => ({ x: 1 }));
+        expect(result.ok).toBe(false);
+        expect(result.reason).toBe('INSTANCE_DESTROYED');
+    });
+
+    test('fs.get on empty namespace returns {ok:true, state:null}', async () => {
+        const chatRef = { value: [msg(0)] };
+        const { deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        const result = await fs.get();
+        expect(result).toEqual({ ok: true, state: null });
+    });
+});
+
+describe('concurrency: all write ops must serialize', () => {
+    // The `update()` internal `updateQueue` only serializes fellow `update()`
+    // calls. Historically, `patch()`, `reset()`, `handleMessageDeleted`,
+    // `handleSwipeDeleted`, `handleBranchCreated` all wrote the log without
+    // going through that queue, so any concurrent `update()` in flight would
+    // race with them — the update's `test` ops (built against a
+    // pre-race base state) end up appended after the log was reshaped by
+    // the racing write, and replay throws on the stale test. The recovery
+    // path then truncates the whole broken floor to `__orphans`, wiping
+    // real user data.
+    //
+    // Contract these tests enforce: any second write must observe the first
+    // write's fully-persisted log, not a mid-write intermediate. Manifested
+    // as: no `__orphans` sidecar (no recovery ever triggered) and the final
+    // log's replay produces a coherent state.
+
+    function stallFirstLogWrite(base) {
+        let releaseAppend;
+        let stallCount = 0;
+        const block = new Promise((r) => { releaseAppend = r; });
+        const stallingUpdate = async (ns, updater, options) => {
+            if (ns === 'foo__floor_log' && stallCount === 0) {
+                stallCount++;
+                await block;
+            }
+            return base.deps.updateChatState(ns, updater, options);
+        };
+        return { stallingUpdate, releaseAppend: () => releaseAppend() };
+    }
+
+    test('fs.update × fs.reset — reset must wait for stalled update', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const base = makeDeps(chatRef);
+        // Seed one commit so fs.update generates test ops against known state.
+        base.store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [{ floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/counter', value: 5 }] }],
+        });
+
+        const { stallingUpdate, releaseAppend } = stallFirstLogWrite(base);
+        const deps = { ...base.deps, updateChatState: stallingUpdate };
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+
+        const updatePromise = fs.update(
+            (curr) => ({ ...curr, counter: (curr?.counter ?? 0) + 1 }),
+            { floor: 2 },
+        );
+        await flush();
+        const resetPromise = fs.reset([
+            { floor: 2, swipeId: 0, patches: [{ op: 'add', path: '/reset_baseline', value: true }] },
+        ]);
+        await flush();
+
+        releaseAppend();
+        await Promise.all([updatePromise, resetPromise]);
+        await fs.ready();
+
+        // Trigger replay so any broken-commit would surface + write __orphans.
+        const getResult = await fs.get();
+        expect(getResult.ok).toBe(true);
+        expect(base.store._raw.get('foo__orphans')).toBeUndefined();
+    });
+
+    test('fs.update × handleMessageDeleted — truncate must wait for stalled update', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const base = makeDeps(chatRef);
+        base.store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [{ floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/counter', value: 5 }] }],
+        });
+
+        const { stallingUpdate, releaseAppend } = stallFirstLogWrite(base);
+        const deps = { ...base.deps, updateChatState: stallingUpdate };
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        base.eventSource._bindInstance(fs);
+        await fs.ready();
+
+        // Update targets floor 2 (test /counter === 5 → replace 6).
+        const updatePromise = fs.update(
+            (curr) => ({ ...curr, counter: (curr?.counter ?? 0) + 1 }),
+            { floor: 2 },
+        );
+        await flush();
+
+        // Simulate "all messages deleted" mid-flight. Keep chatRef.value at
+        // length 3 so the update's { floor: 2 } stays in range; the event's
+        // newChatLength=0 is what handleMessageDeleted uses for truncation.
+        const deletePromise = base.eventSource.emit(event_types.MESSAGE_DELETED, 0);
+        await flush();
+
+        releaseAppend();
+        await Promise.all([updatePromise, deletePromise]);
+        await fs.ready();
+
+        const getResult = await fs.get();
+        expect(getResult.ok).toBe(true);
+        expect(base.store._raw.get('foo__orphans')).toBeUndefined();
+    });
+
+    test('fs.update × fs.patch (direct) — patch must wait for stalled update', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const base = makeDeps(chatRef);
+        base.store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [{ floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/counter', value: 5 }] }],
+        });
+
+        const { stallingUpdate, releaseAppend } = stallFirstLogWrite(base);
+        const deps = { ...base.deps, updateChatState: stallingUpdate };
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+
+        // Update: read {counter:5} → reducer {counter:6} → attach-tests wraps
+        // to [test /counter 5, replace 6]
+        const updatePromise = fs.update(
+            (curr) => ({ ...curr, counter: (curr?.counter ?? 0) + 1 }),
+            { floor: 2 },
+        );
+        await flush();
+
+        // Concurrent direct patch. Uses a bare `add` (no test) so the caller
+        // isn't asserting a stale prev value — the point of this test is that
+        // the patch must observe the update's committed state, not race with
+        // its in-flight write.
+        const patchPromise = fs.patch(
+            [{ op: 'add', path: '/other', value: 'from_patch' }],
+            { floor: 2 },
+        );
+        await flush();
+
+        releaseAppend();
+        await Promise.all([updatePromise, patchPromise]);
+        await fs.ready();
+
+        const getResult = await fs.get();
+        expect(getResult.ok).toBe(true);
+        expect(base.store._raw.get('foo__orphans')).toBeUndefined();
+        // Both writes must have landed cleanly.
+        expect(getResult.state).toEqual({ counter: 6, other: 'from_patch' });
+    });
+
+    test('fs.reset × handleSwipeDeleted — swipe cleanup must wait for stalled reset', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const base = makeDeps(chatRef);
+        base.store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [
+                { floor: 1, swipeId: 0, patches: [{ op: 'add', path: '/a', value: 1 }] },
+                { floor: 2, swipeId: 1, patches: [{ op: 'add', path: '/b', value: 2 }] },
+            ],
+        });
+
+        const { stallingUpdate, releaseAppend } = stallFirstLogWrite(base);
+        const deps = { ...base.deps, updateChatState: stallingUpdate };
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        base.eventSource._bindInstance(fs);
+        await fs.ready();
+
+        // Reset: overwrite log with a fresh baseline — will stall.
+        const resetPromise = fs.reset([
+            { floor: 2, swipeId: 0, patches: [{ op: 'add', path: '/baseline', value: 'reset' }] },
+        ]);
+        await flush();
+
+        // Concurrent swipe delete for the pre-reset log's floor-2 swipe-1 commit.
+        const swipePromise = base.eventSource.emit(event_types.MESSAGE_SWIPE_DELETED, { messageId: 2, swipeId: 1 });
+        await flush();
+
+        releaseAppend();
+        await Promise.all([resetPromise, swipePromise]);
+        await fs.ready();
+
+        // Serialization contract: after both writes complete, the log must
+        // contain exactly the reset baseline. If they raced, the swipe cleanup
+        // would have read the pre-reset log, filtered out the floor-2 swipe-1
+        // commit, and written a filtered-but-stale log which either clobbers
+        // or is clobbered by the reset — either way the final log won't be
+        // just the reset baseline.
+        const finalLog = base.store._raw.get('foo__floor_log');
+        expect(finalLog.commits).toHaveLength(1);
+        expect(finalLog.commits[0].patches[0].path).toBe('/baseline');
     });
 });

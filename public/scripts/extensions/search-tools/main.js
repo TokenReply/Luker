@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 
-import { eventSource, event_types, extension_prompt_roles, getRequestHeaders, saveSettings, saveSettingsDebounced } from '../../../script.js';
-import { extension_settings, getContext } from '../../extensions.js';
-import { addLocaleData, translate } from '../../i18n.js';
-import { SECRET_KEYS, secret_state } from '../../secrets.js';
-import { escapeHtml, getStringHash } from '../../utils.js';
-import { newWorldInfoEntryTemplate, setGlobalWorldInfoSelection, world_info_position } from '../../world-info.js';
 import { getChatCompletionConnectionProfiles } from '../connection-manager/profile-resolver.js';
 import {
     TOOL_PROTOCOL_STYLE,
@@ -27,7 +21,28 @@ import {
     persistFallbackManagedEntries,
     pickLatestValidSnapshot,
 } from './persistence.js';
-import { POPUP_TYPE, Popup } from '../../popup.js';
+import { registerSearchToolsOrchestrationTools } from './orchestrator-tools.js';
+
+const __ctx = Luker.getContext();
+const eventSource = __ctx.eventSource;
+const event_types = __ctx.eventTypes;
+const extension_prompt_roles = __ctx.constants.promptRoles;
+const getRequestHeaders = __ctx.getRequestHeaders;
+const saveSettings = __ctx.saveSettings;
+const saveSettingsDebounced = __ctx.saveSettingsDebounced;
+const extension_settings = __ctx.extensionSettings;
+const getContext = Luker.getContext;
+const addLocaleData = __ctx.addLocaleData;
+const translate = __ctx.translate;
+const SECRET_KEYS = __ctx.secrets.KEYS;
+const secret_state = __ctx.secrets.state;
+const escapeHtml = __ctx.escapeHtml;
+const getStringHash = __ctx.getStringHash;
+const newWorldInfoEntryTemplate = __ctx.worldInfoEntry.template;
+const setGlobalWorldInfoSelection = __ctx.worldInfoEntry.setGlobalSelection;
+const world_info_position = __ctx.constants.wiPosition;
+const POPUP_TYPE = __ctx.POPUP_TYPE;
+const Popup = __ctx.Popup;
 
 const MODULE_NAME = 'search_tools';
 const UI_BLOCK_ID = 'search_tools_settings';
@@ -332,7 +347,6 @@ const DEFAULT_SETTINGS = Object.freeze({
     lorebookDepth: 9999,
     lorebookRole: extension_prompt_roles.SYSTEM,
     lorebookEntryOrder: 9800,
-    useStreamingTransport: false,
 });
 const LOREBOOK_POSITION_SCHEMA_VERSION = 2;
 const SUPPORTED_WORLD_INFO_POSITIONS = Object.freeze([
@@ -353,6 +367,28 @@ let loadedChatStateKey = '';
 
 function i18n(text) {
     return translate(String(text || ''));
+}
+
+/**
+ * Map a state-error envelope reason to a localized user-facing message
+ * describing why a search-agent snapshot failed to persist. Used for
+ * hard-failure branches that surface to the UI status + throw.
+ */
+function persistSnapshotErrorMessage(reason) {
+    switch (reason) {
+        case 'CONFLICT':
+            return i18n('Failed to persist search agent snapshot (storage conflict).');
+        case 'HTTP_ERROR':
+            return i18n('Failed to persist search agent snapshot (server error).');
+        case 'TRANSPORT_ERROR':
+            return i18n('Failed to persist search agent snapshot (network error).');
+        case 'REPLAY_BROKEN':
+            return i18n('Failed to persist search agent snapshot (storage corrupted, reload chat).');
+        case 'LOG_WRITE_FAILED':
+            return i18n('Failed to persist search agent snapshot (disk write failed).');
+        default:
+            return i18n('Failed to persist search agent snapshot.');
+    }
 }
 
 function clampInteger(value, min, max, fallback) {
@@ -714,7 +750,14 @@ async function loadSearchToolsChatState(context, { force = false } = {}) {
         const migratedEntries = await loadLegacyManagedEntries(context);
         if (migratedEntries.length > 0) {
             latestManagedEntries = migratedEntries;
-            await persistFallbackManagedEntries(context, migratedEntries);
+            try {
+                await persistFallbackManagedEntries(context, migratedEntries);
+            } catch (e) {
+                // Bootstrap fallback is best-effort — if storage rejects it
+                // (server hiccup, transport, etc.) we keep the in-memory
+                // entries and let the next manual / agent write retry.
+                console.warn(`[search-tools] bootstrap fallback persist failed: ${e.message}`);
+            }
         }
     }
 }
@@ -1357,8 +1400,8 @@ async function requestToolCallsWithRetry(context, settings, {
     const systemText = String(systemPrompt || '').trim() || 'Use tool calls only.';
     const userText = String(userPrompt || '').trim() || 'Use tool calls only.';
     const taskMessages = [
-        ...(Array.isArray(historyMessages) ? historyMessages.map(message => ({ ...message })) : []),
         { role: 'system', content: systemText },
+        ...(Array.isArray(historyMessages) ? historyMessages.map(message => ({ ...message })) : []),
         { role: 'user', content: userText },
     ].filter(message => message && message.content !== undefined);
 
@@ -1420,9 +1463,7 @@ async function requestToolCallsWithRetry(context, settings, {
                 },
                 abortSignal: isAbortSignalLike(abortSignal) ? abortSignal : undefined,
             };
-            const result = settings?.useStreamingTransport
-                ? await context.generateTaskStream(generateTaskOpts).result
-                : await context.generateTask(generateTaskOpts);
+            const result = await context.generateTask(generateTaskOpts);
             throwIfAborted(abortSignal, 'Search agent aborted.');
             const rawCalls = Array.isArray(result?.toolCalls) ? result.toolCalls : [];
             const normalizedCalls = rawCalls.map(call => ({
@@ -1636,7 +1677,7 @@ async function ensureSharedLorebook(context, allowCreate = true) {
         return { bookName: SHARED_LOREBOOK_NAME, data: null, created: false };
     }
 
-    await context.saveWorldInfo(SHARED_LOREBOOK_NAME, { entries: {} }, true);
+    await context.saveWorldInfo(SHARED_LOREBOOK_NAME, { entries: {} }, true, { refreshEditor: true });
     const created = await context.loadWorldInfo(SHARED_LOREBOOK_NAME);
     return {
         bookName: SHARED_LOREBOOK_NAME,
@@ -1719,7 +1760,7 @@ async function syncSharedLorebookForCurrentChat(context = getContext()) {
     const lorebook = await ensureSharedLorebook(context, true);
     const data = lorebook.data && typeof lorebook.data === 'object' ? structuredClone(lorebook.data) : { entries: {} };
     applyManagedEntriesToLorebook(data, settings, latestManagedEntries);
-    await context.saveWorldInfo(SHARED_LOREBOOK_NAME, data, true);
+    await context.saveWorldInfo(SHARED_LOREBOOK_NAME, data, true, { refreshEditor: true });
     await refreshSharedLorebookVisibilityAndSelection(context, true);
     return { changed: true, bookName: SHARED_LOREBOOK_NAME };
 }
@@ -1989,9 +2030,28 @@ async function storeCompletedSearchAgentSnapshot(context, anchor, result) {
         }
     }
     ops.push({ op: 'add', path: `/${anchorPlayableFloor}`, value: nextSnapshot });
-    const ok = await fs.patch(ops, { floor: target.index, swipeId });
-    if (!ok) {
-        throw new Error(i18n('Failed to persist search agent snapshot.'));
+    const patchResult = await fs.patch(ops, { floor: target.index, swipeId });
+    if (!patchResult.ok) {
+        console.warn(`[search-tools] floor-state patch failed (reason=${patchResult.reason}, hint=${patchResult.hint})`);
+        // Anchor lost mid-write (user message deleted or no longer is_user
+        // after we re-checked target above) — drop the snapshot and stash
+        // the entries in the meta sidecar so the change survives a reload.
+        if (patchResult.reason === 'VALIDATION_TARGET' || patchResult.reason === 'VALIDATION_COMMIT') {
+            latestSearchAgentSnapshot = null;
+            latestManagedEntries = managedEntries;
+            try {
+                await persistFallbackManagedEntries(context, managedEntries);
+            } catch (e) {
+                console.warn(`[search-tools] meta sidecar fallback failed: ${e.message}`);
+            }
+            return null;
+        }
+        // Hard failure (storage conflict, transport, replay broken, etc.) —
+        // surface a reason-aware message to the UI and rethrow so the
+        // caller can stop the run.
+        const msg = persistSnapshotErrorMessage(patchResult.reason);
+        updateUiStatus(msg);
+        throw new Error(msg);
     }
 
     latestSearchAgentSnapshot = materializeSearchAgentSnapshot(chatKey, anchorPlayableFloor, nextSnapshot);
@@ -2000,46 +2060,66 @@ async function storeCompletedSearchAgentSnapshot(context, anchor, result) {
 }
 
 async function applyManualManagedEntriesUpdate(context, nextEntries) {
-    const normalized = normalizeStoredManagedEntries(nextEntries);
-    latestManagedEntries = normalized;
+    const snapshotBackup = latestSearchAgentSnapshot;
+    const entriesBackup = latestManagedEntries;
+    try {
+        const normalized = normalizeStoredManagedEntries(nextEntries);
+        latestManagedEntries = normalized;
 
-    if (latestSearchAgentSnapshot && typeof latestSearchAgentSnapshot === 'object') {
-        const updated = {
-            anchorHash: String(latestSearchAgentSnapshot.anchorHash || '').trim(),
-            updatedAt: new Date().toISOString(),
-            summary: normalizeWhitespace(latestSearchAgentSnapshot.summary || ''),
-            mutationCount: Math.max(0, Math.floor(Number(latestSearchAgentSnapshot.mutationCount || 0))),
-            managedEntryCount: normalized.length,
-            bookName: normalizeWhitespace(latestSearchAgentSnapshot.bookName || ''),
-            managedEntries: normalized,
-        };
-        const committed = await commitAnchorSnapshot(
-            context,
-            {
-                playableFloor: latestSearchAgentSnapshot.anchorPlayableFloor,
-                hash: latestSearchAgentSnapshot.anchorHash,
-            },
-            updated,
-        );
-        if (committed) {
-            latestSearchAgentSnapshot = materializeSearchAgentSnapshot(
-                getChatKey(context),
-                latestSearchAgentSnapshot.anchorPlayableFloor,
+        if (latestSearchAgentSnapshot && typeof latestSearchAgentSnapshot === 'object') {
+            const updated = {
+                anchorHash: String(latestSearchAgentSnapshot.anchorHash || '').trim(),
+                updatedAt: new Date().toISOString(),
+                summary: normalizeWhitespace(latestSearchAgentSnapshot.summary || ''),
+                mutationCount: Math.max(0, Math.floor(Number(latestSearchAgentSnapshot.mutationCount || 0))),
+                managedEntryCount: normalized.length,
+                bookName: normalizeWhitespace(latestSearchAgentSnapshot.bookName || ''),
+                managedEntries: normalized,
+            };
+            const commitResult = await commitAnchorSnapshot(
+                context,
+                {
+                    playableFloor: latestSearchAgentSnapshot.anchorPlayableFloor,
+                    hash: latestSearchAgentSnapshot.anchorHash,
+                },
                 updated,
             );
+            if (commitResult.ok) {
+                latestSearchAgentSnapshot = materializeSearchAgentSnapshot(
+                    getChatKey(context),
+                    latestSearchAgentSnapshot.anchorPlayableFloor,
+                    updated,
+                );
+            } else if (commitResult.reason === 'VALIDATION_TARGET' || commitResult.reason === 'VALIDATION_COMMIT') {
+                // Anchor no longer resolvable (user message was deleted or
+                // turned non-user) — drop the snapshot and fall back to the
+                // meta sidecar so the change survives a reload.
+                console.warn(`[search-tools] commitAnchorSnapshot anchor lost (reason=${commitResult.reason}, hint=${commitResult.hint})`);
+                latestSearchAgentSnapshot = null;
+                await persistFallbackManagedEntries(context, normalized);
+            } else {
+                // Hard failure (storage conflict, transport, replay broken,
+                // disk write failed, etc.) — keep the snapshot in place and
+                // surface to the caller. The outer try/catch restores
+                // in-memory state from snapshotBackup / entriesBackup so the
+                // UI and storage stay aligned.
+                console.error(`[search-tools] manual snapshot commit failed (reason=${commitResult.reason}, hint=${commitResult.hint})`);
+                throw new Error(i18n('Failed to update managed entries. See console for details.'));
+            }
         } else {
-            // Anchor no longer resolvable (user message was deleted or
-            // turned non-user) — drop the snapshot and fall back to the
-            // meta sidecar so the change survives a reload.
-            latestSearchAgentSnapshot = null;
             await persistFallbackManagedEntries(context, normalized);
         }
-    } else {
-        await persistFallbackManagedEntries(context, normalized);
-    }
 
-    await syncSharedLorebookForCurrentChat(context);
-    return normalized;
+        await syncSharedLorebookForCurrentChat(context);
+        return normalized;
+    } catch (err) {
+        // Restore in-memory state so the UI and storage stay aligned with
+        // what the user sees. The snapshotBackup / entriesBackup pair was
+        // captured before any mutation in this call.
+        latestSearchAgentSnapshot = snapshotBackup;
+        latestManagedEntries = entriesBackup;
+        throw err;
+    }
 }
 
 async function manuallyDeleteManagedEntries(context, entryIds = []) {
@@ -2098,7 +2178,7 @@ function buildManagedEntryCatalog(entries = []) {
     if (normalized.length === 0) {
         return '[]';
     }
-    return JSON.stringify(normalized.map(entry => ({
+    return JSON.stringify(normalized.slice().sort((a, b) => String(a?.entryId || '').localeCompare(String(b?.entryId || ''))).map(entry => ({
         entry_id: entry.entryId,
         title: entry.title,
         keywords: entry.keywords,
@@ -2135,9 +2215,6 @@ function buildSearchAgentUserPrompt(payload, {
 
     return [
         '# Search Agent Task',
-        isFinalStage
-            ? `Final stage after ${maxRounds} search rounds.`
-            : `Search round ${roundIndex} of ${maxRounds}.`,
         `Generation type: ${String(payload?.type || 'unknown')}.`,
         `Shared lorebook: ${bookName || '(not created yet)'}.`,
         '',
@@ -2325,7 +2402,7 @@ function updatePayloadWorldInfoFromResolution(payload, resolution) {
 }
 
 async function flushLorebookChanges(context, payload, bookName, data) {
-    await context.saveWorldInfo(bookName, data, true);
+    await context.saveWorldInfo(bookName, data, true, { refreshEditor: true });
     if (String(bookName || '').trim() === SHARED_LOREBOOK_NAME) {
         await refreshSharedLorebookVisibilityAndSelection(context, shouldActivateSharedLorebook(getSettings()));
     }
@@ -2534,7 +2611,13 @@ async function maybeRunPreRequestSearchAgent(payload) {
     }
 
     await loadSearchToolsChatState(context, { force: false });
+    if (payload?.signal?.aborted) {
+        return;
+    }
     await syncSharedLorebookForCurrentChat(context);
+    if (payload?.signal?.aborted) {
+        return;
+    }
     const chatKey = getChatKey(context);
     const generationType = String(payload?.type || '').trim().toLowerCase();
     const anchor = buildLastUserAnchor(context, payload.coreChat);
@@ -2601,6 +2684,7 @@ async function maybeRunPreRequestSearchAgent(payload) {
         if (runToken !== activeAgentRunToken) {
             return;
         }
+        throwIfAborted(effectivePayload?.signal, 'Search agent aborted.');
         await storeCompletedSearchAgentSnapshot(context, anchor, result);
         updateUiStatus(buildSearchAgentStatusText(result));
     } catch (error) {
@@ -2613,7 +2697,22 @@ async function maybeRunPreRequestSearchAgent(payload) {
             return;
         }
         console.warn(`[${MODULE_NAME}] Pre-request search agent failed`, error);
-        updateUiStatus(i18n('Search agent failed. Check console for details.'));
+        // If the failure was a snapshot-persistence throw, the error message
+        // already carries the reason-aware text from persistSnapshotErrorMessage;
+        // preserve it so the user sees why (storage conflict, network error,
+        // etc.) instead of a generic fallback. Every variant of that helper
+        // shares the same prefix in each locale, derived from the canonical
+        // localized "Failed to persist search agent snapshot." minus its
+        // trailing period — so localize once and strip the period to get the
+        // prefix that matches both English and translated locales.
+        const errorMsg = String(error?.message || '');
+        const snapshotKey = i18n('Failed to persist search agent snapshot.');
+        const snapshotPrefix = snapshotKey.replace(/[.。]\s*$/, '');
+        if (snapshotPrefix && errorMsg.startsWith(snapshotPrefix)) {
+            updateUiStatus(errorMsg);
+        } else {
+            updateUiStatus(i18n('Search agent failed. Check console for details.'));
+        }
     } finally {
         linkedAbort.cleanup();
         if (activeAgentAbortController === pluginAbortController) {
@@ -2645,8 +2744,8 @@ function registerLocaleData() {
         'Moderate': '中等',
         'Strict': '严格',
         'Default page excerpt max chars (0 = no truncation)': '默认网页摘录最大字符数（0=不截断）',
-        'Agent API preset (Connection profile)': 'Agent API 预设（连接配置）',
-        'Agent preset (params + prompt)': 'Agent 预设（参数+提示词）',
+        'Agent API preset (Connection profile)': 'Agent API 预设',
+        'Agent preset (params + prompt)': 'Agent 预设',
         'Include world info': '包含世界书信息',
         'Agent max rounds': 'Agent 最大轮数',
         'Tool call retry count': '工具调用重试次数',
@@ -2658,8 +2757,8 @@ function registerLocaleData() {
         'Before Example Messages': '示例消息前',
         'After Example Messages': '示例消息后',
         'At Chat Depth': '聊天深度',
-        'Injection depth (At Chat Depth only)': '注入深度（仅聊天深度位置）',
-        'Injection role (At Chat Depth only)': '注入角色（仅聊天深度位置）',
+        'Injection depth': '注入深度',
+        'Injection role': '注入角色',
         'Injection order': '注入顺序',
         'Search-stage agent system prompt': '搜索阶段 Agent 系统提示词',
         'Final-stage agent system prompt': '最终阶段 Agent 系统提示词',
@@ -2695,6 +2794,12 @@ function registerLocaleData() {
         'Delete {count} selected search entries? This cannot be undone for the current chat.': '删除已选中的 {count} 条搜索条目？当前聊天的此操作无法撤销。',
         'Remove ALL managed search entries from this chat? This cannot be undone.': '清空当前聊天的全部搜索条目？此操作无法撤销。',
         'Failed to update managed entries. See console for details.': '更新搜索条目失败，详情查看控制台。',
+        'Failed to persist search agent snapshot.': '保存搜索 Agent 快照失败。',
+        'Failed to persist search agent snapshot (storage conflict).': '保存搜索 Agent 快照失败（存储冲突）。',
+        'Failed to persist search agent snapshot (server error).': '保存搜索 Agent 快照失败（服务器错误）。',
+        'Failed to persist search agent snapshot (network error).': '保存搜索 Agent 快照失败（网络错误）。',
+        'Failed to persist search agent snapshot (storage corrupted, reload chat).': '保存搜索 Agent 快照失败（存储已损坏，请重新加载聊天）。',
+        'Failed to persist search agent snapshot (disk write failed).': '保存搜索 Agent 快照失败（磁盘写入失败）。',
     });
 
     addLocaleData('zh-tw', {
@@ -2716,8 +2821,8 @@ function registerLocaleData() {
         'Moderate': '中等',
         'Strict': '嚴格',
         'Default page excerpt max chars (0 = no truncation)': '預設網頁摘錄最大字元數（0=不截斷）',
-        'Agent API preset (Connection profile)': 'Agent API 預設（連線設定）',
-        'Agent preset (params + prompt)': 'Agent 預設（參數+提示詞）',
+        'Agent API preset (Connection profile)': 'Agent API 預設',
+        'Agent preset (params + prompt)': 'Agent 預設',
         'Include world info': '包含世界書資訊',
         'Agent max rounds': 'Agent 最大輪數',
         'Tool call retry count': '工具呼叫重試次數',
@@ -2729,8 +2834,8 @@ function registerLocaleData() {
         'Before Example Messages': '示例訊息前',
         'After Example Messages': '示例訊息後',
         'At Chat Depth': '聊天深度',
-        'Injection depth (At Chat Depth only)': '注入深度（僅聊天深度位置）',
-        'Injection role (At Chat Depth only)': '注入角色（僅聊天深度位置）',
+        'Injection depth': '注入深度',
+        'Injection role': '注入角色',
         'Injection order': '注入順序',
         'Search-stage agent system prompt': '搜尋階段 Agent 系統提示詞',
         'Final-stage agent system prompt': '最終階段 Agent 系統提示詞',
@@ -2766,6 +2871,12 @@ function registerLocaleData() {
         'Delete {count} selected search entries? This cannot be undone for the current chat.': '刪除已選中的 {count} 條搜尋條目？目前聊天的此操作無法復原。',
         'Remove ALL managed search entries from this chat? This cannot be undone.': '清空目前聊天的全部搜尋條目？此操作無法復原。',
         'Failed to update managed entries. See console for details.': '更新搜尋條目失敗，詳情請查看主控台。',
+        'Failed to persist search agent snapshot.': '儲存搜尋 Agent 快照失敗。',
+        'Failed to persist search agent snapshot (storage conflict).': '儲存搜尋 Agent 快照失敗（儲存衝突）。',
+        'Failed to persist search agent snapshot (server error).': '儲存搜尋 Agent 快照失敗（伺服器錯誤）。',
+        'Failed to persist search agent snapshot (network error).': '儲存搜尋 Agent 快照失敗（網路錯誤）。',
+        'Failed to persist search agent snapshot (storage corrupted, reload chat).': '儲存搜尋 Agent 快照失敗（儲存已損毀，請重新載入聊天）。',
+        'Failed to persist search agent snapshot (disk write failed).': '儲存搜尋 Agent 快照失敗（磁碟寫入失敗）。',
     });
 }
 
@@ -2819,8 +2930,26 @@ jQuery(() => {
     const context = getContext();
     registerTools(context);
     ensureUi();
+    // search-tools publishes its 2 read tools into the orchestrator's
+    // Layer-2 registry so any of the four orchestration modes can
+    // dispatch them. Deferred to APP_READY because search-tools is
+    // loaded at loading_order 109 — before orchestrator (110) — so the
+    // sync `getExtensionApi('orchestrator')` lookup inside
+    // `registerSearchToolsOrchestrationTools` would see no API yet if
+    // invoked from this jQuery ready handler. By APP_READY, every
+    // extension's top-level `registerExtensionApi` has already run.
+    // Silent no-op when orchestrator isn't installed.
+    eventSource.on(event_types.APP_READY, () => {
+        registerSearchToolsOrchestrationTools();
+    });
     void loadSearchToolsChatState(context, { force: true })
         .then(() => syncSharedLorebookForCurrentChat(context))
+        .catch((error) => {
+            // readLegacySearchToolsState now throws on transient legacy-index
+            // reads (storage envelope rejected); without a .catch this would
+            // become an unhandled rejection on boot.
+            console.warn(`[${MODULE_NAME}] boot load failed: ${error?.message || error}`);
+        })
         .finally(() => refreshUiStatusForCurrentChat());
 
     const wiAfterEvent = context?.eventTypes?.GENERATION_AFTER_WORLD_INFO_SCAN;

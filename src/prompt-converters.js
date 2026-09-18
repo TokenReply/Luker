@@ -40,6 +40,22 @@ const enableThoughtSignatures = !!getConfigValue('gemini.thoughtSignatures', tru
 
 /**
  * Extracts the character name, user name, and group member names from the request.
+ *
+ * SHAPE WARNING (for luker-dispatch callers): this helper only reads
+ * `request.body.*`. Chat-completion providers that live under
+ * `src/luker-dispatch/providers/chat-completions/` (COHERE, AI21, MINIMAX,
+ * MISTRALAI, ...) call this as `getPromptNames({ body })` — passing a
+ * bare `{ body }` object instead of the full Express `request`. If a future
+ * change makes this helper depend on any other request field
+ * (e.g. `request.user`, `request.query`, `request.headers`), those
+ * dispatch-side callers will SILENTLY read `undefined` and drop the field
+ * on the floor — no error, no warning, just missing data in the prompt.
+ *
+ * If you extend this helper beyond `body`, either:
+ *   (a) update every `getPromptNames({ body })` call site to pass the fields
+ *       you now need, or
+ *   (b) split the extra logic into a separate helper.
+ *
  * @param {import('express').Request} request Express request object
  * @returns {PromptNames} Prompt names
  */
@@ -226,7 +242,33 @@ export function convertClaudeMessages(messages, prefillString, useSysPrompt, use
 
     // Now replace all further messages that have the role 'system' with the role 'user'. (or all if we're not using one)
     const parse = (str) => typeof str === 'string' ? JSON.parse(str) : str;
+
+    // Extract and sanitize thinking / redacted_thinking blocks that must be echoed
+    // verbatim before tool_use blocks. Anthropic will 400 if the signature is missing
+    // or blocks are reordered when Extended Thinking + tool_use is in effect.
+    const extractReasoningBlocks = (raw) => {
+        if (!Array.isArray(raw)) return [];
+        const out = [];
+        for (const block of raw) {
+            if (!block || typeof block !== 'object') continue;
+            if (block.type === 'thinking') {
+                const preserved = { type: 'thinking', thinking: String(block.thinking || '') };
+                if (typeof block.signature === 'string' && block.signature.length > 0) {
+                    preserved.signature = block.signature;
+                }
+                out.push(preserved);
+            } else if (block.type === 'redacted_thinking' && typeof block.data === 'string' && block.data.length > 0) {
+                out.push({ type: 'redacted_thinking', data: block.data });
+            }
+        }
+        return out;
+    };
+
     messages.forEach((message) => {
+        const reasoningBlocks = message.role === 'assistant'
+            ? extractReasoningBlocks(message.reasoning_blocks)
+            : [];
+
         if (message.role === 'assistant' && message.tool_calls) {
             message.content = message.tool_calls.map((tc) => ({
                 type: 'tool_use',
@@ -293,18 +335,24 @@ export function convertClaudeMessages(messages, prefillString, useSysPrompt, use
                         content.text = `${message.name}: ${content.text}`;
                     }
 
-                    // If the text is empty, replace it with a zero-width space
-                    return { type: 'text', text: content.text || '\u200b' };
+                    return { type: 'text', text: content.text };
                 }
 
                 return content;
             });
         }
 
+        // Prepend reasoning blocks so thinking / redacted_thinking precede tool_use
+        // per Anthropic Extended Thinking contract.
+        if (reasoningBlocks.length > 0 && Array.isArray(message.content)) {
+            message.content = [...reasoningBlocks, ...message.content];
+        }
+
         // Remove offending properties
         delete message.name;
         delete message.tool_calls;
         delete message.tool_call_id;
+        delete message.reasoning_blocks;
     });
 
     // Images in assistant messages should be moved to the next user message
@@ -367,7 +415,32 @@ export function convertClaudeMessages(messages, prefillString, useSysPrompt, use
         });
     }
 
-    return { messages: mergedMessages, systemPrompt: systemPrompt };
+    // Anthropic rejects text blocks that are empty or whitespace-only. Drop
+    // such blocks, then drop any message left with zero content blocks, then
+    // re-merge adjacent same-role survivors that became neighbours.
+    const compactedMessages = [];
+    for (const message of mergedMessages) {
+        const keptContent = message.content.filter((content) => {
+            if (content.type !== 'text') return true;
+            return typeof content.text === 'string' && content.text.trim() !== '';
+        });
+        if (keptContent.length === 0) continue;
+        const last = compactedMessages[compactedMessages.length - 1];
+        if (last && last.role === message.role) {
+            last.content.push(...keptContent);
+        } else {
+            compactedMessages.push({ ...message, content: keptContent });
+        }
+    }
+
+    if (compactedMessages.length === 0) {
+        compactedMessages.push({
+            role: 'user',
+            content: [{ type: 'text', text: PROMPT_PLACEHOLDER }],
+        });
+    }
+
+    return { messages: compactedMessages, systemPrompt: systemPrompt };
 }
 
 /**
@@ -587,27 +660,24 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
             });
         }
 
-        // merge consecutive messages with the same role
-        if (index > 0 && message.role === contents[contents.length - 1].role) {
-            parts.forEach((part) => {
-                if (part.text) {
-                    const textPart = contents[contents.length - 1].parts.find(p => typeof p.text === 'string');
-                    if (textPart) {
-                        textPart.text += '\n\n' + part.text;
-                    } else {
-                        contents[contents.length - 1].parts.push(part);
-                    }
-                }
-                if (part.inlineData || part.functionCall || part.functionResponse || part.thoughtSignature || part.mediaResolution) {
-                    contents[contents.length - 1].parts.push(part);
-                }
-            });
-        } else {
-            contents.push({
-                role: message.role,
-                parts: parts,
-            });
-        }
+        // One input message = one output content entry. Consecutive same-role
+        // messages are NOT merged here. The Google API does not require
+        // alternating roles (see the Content type reference:
+        // https://ai.google.dev/api/caching -- `role` is described only as
+        // "Must be either 'user' or 'model'", with no sequence constraint).
+        // If a user wants to squash consecutive same-role messages, they can
+        // pick a prompt post-processing option ("Merge consecutive roles" /
+        // MERGE) in Settings; the generic postProcessPrompt runs in the
+        // handler preamble (src/endpoints/backends/chat-completions.js:
+        // 1162-1170) before this converter, so their choice is honored.
+        // Hard-coding a merge here would override that choice for Google
+        // users only, which was the historical behavior (introduced by
+        // upstream ST PR #1973, 2024-03-27, motivated by an unverified
+        // "gemini-1.5-pro was incoherent without merging" claim).
+        contents.push({
+            role: message.role,
+            parts: parts,
+        });
     });
 
     return { contents: contents, system_instruction: system_instruction };
@@ -1359,23 +1429,72 @@ export function embedOpenRouterMedia(messages, { audio = true, video = true } = 
 }
 
 /**
- * Adds reasoning_content field to messages with tool calls for DeepSeek models that require it.
- * DeepSeek reasoner (v1/v3) and V4 series (pro/flash) both require reasoning_content
- * to be passed back in multi-turn tool call sequences.
+ * Ensures every assistant message in an outbound DeepSeek payload carries a
+ * `reasoning_content` field. DeepSeek's `/beta` chat endpoint rejects any
+ * assistant message missing this field with "思考内容没回传" / "reasoning
+ * content required" errors — this covers the Chat Prefix Completion prefix
+ * message, prior assistant turns in a tool call transcript, and any earlier
+ * plain-content assistant turn while thinking mode is on. Widening the
+ * seed to every assistant message avoids narrow gating that has historically
+ * missed one of these branches.
+ *
+ * Rule:
+ *   - Only touch `role === 'assistant'` messages.
+ *   - Never overwrite an existing string `reasoning_content` (empty or not).
+ *   - If an ST/Luker-internal `reasoning` field is present (orchestrator
+ *     agents, real chat replays, etc.), promote it to `reasoning_content`
+ *     verbatim and delete `reasoning` (not part of the DeepSeek schema).
+ *   - Otherwise seed with a single space — the minimum non-empty payload
+ *     that satisfies DeepSeek's schema without adding meaningful tokens.
+ *
  * @param {object[]} messages Array of messages
  * @returns {void}
  */
-export function addReasoningContentToToolCalls(messages) {
+export function ensureDeepSeekReasoningContent(messages) {
     if (!Array.isArray(messages)) {
         return;
     }
 
     for (const message of messages) {
-        if (!Array.isArray(message.tool_calls) || 'reasoning_content' in message) {
+        if (!message || message.role !== 'assistant') {
             continue;
         }
 
-        message.reasoning_content = message.reasoning || '';
+        if (typeof message.reasoning_content === 'string') {
+            continue;
+        }
+
+        if (typeof message.reasoning === 'string' && message.reasoning.length > 0) {
+            message.reasoning_content = message.reasoning;
+            delete message.reasoning;
+            continue;
+        }
+
+        message.reasoning_content = ' ';
+    }
+}
+
+/**
+ * Renames the assistant `reasoning` field to `reasoning_content` on every assistant message.
+ * For providers that expect Preserved Thinking to be echoed on the `reasoning_content` field
+ * (e.g. Moonshot Kimi K2.6 with thinking.keep="all", K2.7-code, K3). Kimi requires the
+ * previous turns' reasoning_content to be preserved verbatim in the `messages` array or the
+ * model loses reasoning context. Applies to ALL assistant messages regardless of tool_calls
+ * presence — plain-text assistant turns also carry reasoning that must be echoed.
+ * @param {object[]} messages Array of messages
+ * @returns {void}
+ */
+export function renameAssistantReasoningToReasoningContent(messages) {
+    if (!Array.isArray(messages)) {
+        return;
+    }
+
+    for (const message of messages) {
+        if (!message || message.role !== 'assistant') continue;
+        if ('reasoning_content' in message) continue;
+        if (typeof message.reasoning !== 'string' || message.reasoning.length === 0) continue;
+        message.reasoning_content = message.reasoning;
+        delete message.reasoning;
     }
 }
 
@@ -1407,6 +1526,25 @@ export function addOpenRouterSignatures(messages, model) {
     }
 
     for (const message of messages) {
+        // OpenRouter's opaque encrypted-signature contract preserves the full multi-block
+        // ordering only via reasoning_details. When the response we're replaying already
+        // carries reasoning_details (populated by client-side streaming/non-streaming
+        // extract), pass it through verbatim so multi-thinking-block Claude/GPT/Grok
+        // routes don't collapse to a single signature.
+        if (Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) {
+            if (typeof message.signature === 'string') {
+                delete message.signature;
+            }
+            if (Array.isArray(message.tool_calls)) {
+                message.tool_calls.forEach((toolCall) => {
+                    if (typeof toolCall.signature === 'string') {
+                        delete toolCall.signature;
+                    }
+                });
+            }
+            continue;
+        }
+
         const details = [];
         const addDetail = (data, id) => {
             if (typeof data !== 'string' || data.length === 0) {

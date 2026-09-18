@@ -139,6 +139,7 @@ import {
     clearAllCharacterBoundPresets,
 } from './character/presets.js';
 import { getContext } from './st-context.js';
+import { getDisplayedModelOverride } from './model-display-sync.js';
 
 export {
     openai_messages_count,
@@ -2269,8 +2270,69 @@ function checkModerationError(data, { quiet = false } = {}) {
  * @param {ChatCompletionSettings} settings Chat completion settings
  * @returns {string} API model
  */
+// Sources whose model id is typed into a text input (the input is the source of
+// truth, the <select> next to it is only a picker). Keyed by chat completion
+// source so the send path can read back what the panel is actually showing.
+const SOURCE_MODEL_INPUT_SELECTOR = {
+    [chat_completion_sources.OPENAI]: '#openai_model_id',
+    [chat_completion_sources.CLAUDE]: '#claude_model_id',
+    [chat_completion_sources.MAKERSUITE]: '#google_model_id',
+    [chat_completion_sources.VERTEXAI]: '#vertexai_model_id',
+    [chat_completion_sources.MISTRALAI]: '#mistralai_model_id',
+    [chat_completion_sources.DEEPSEEK]: '#deepseek_model_id',
+    [chat_completion_sources.XAI]: '#xai_model_id',
+    [chat_completion_sources.MOONSHOT]: '#moonshot_model_id',
+    [chat_completion_sources.ZAI]: '#zai_model_id',
+    [chat_completion_sources.CUSTOM]: '#custom_model_id',
+};
+
+/**
+ * The model id shown in the API panel is the one the user picked, so it is the
+ * one we have to send. Settings can fall behind the panel: a stale cached bundle
+ * can leave the input handler unbound, and a half-applied connection profile
+ * leaves the field showing the new model while oai_settings still holds the old
+ * one. Either way every request goes out under a model the user never chose, and
+ * nothing says so. Read the field back at send time, send what is displayed, and
+ * write it into settings so the two stop disagreeing.
+ * @param {object} settings Settings object the caller resolved the model from.
+ * @param {string} resolved Model id resolved out of those settings.
+ * @returns {string} The model id to actually send.
+ */
+function preferDisplayedModel(settings, resolved) {
+    try {
+        // Preset snapshots and profile probes pass their own object; only the
+        // live settings object is the one backed by the visible panel.
+        if (settings !== oai_settings || typeof document === 'undefined') {
+            return resolved;
+        }
+        const selector = SOURCE_MODEL_INPUT_SELECTOR[settings.chat_completion_source];
+        if (!selector) {
+            return resolved;
+        }
+        const displayed = getDisplayedModelOverride(selector, resolved);
+        if (!displayed) {
+            return resolved;
+        }
+        const binding = INPUT_BASED_MODEL_BINDINGS.find(x => x.input === selector);
+        if (!binding) {
+            return resolved;
+        }
+        console.warn(`[model-sync] settings held "${resolved}" while the panel showed "${displayed}" - sending the displayed model and repairing settings.`);
+        settings[binding.key] = displayed;
+        saveSettingsDebounced();
+        return displayed;
+    } catch (error) {
+        console.error('[model-sync] failed to reconcile the displayed model', error);
+        return resolved;
+    }
+}
+
 export function getChatCompletionModel(settings = null) {
     settings = settings ?? oai_settings;
+    return preferDisplayedModel(settings, getChatCompletionModelFromSettings(settings));
+}
+
+function getChatCompletionModelFromSettings(settings) {
     const source = settings.chat_completion_source;
     switch (source) {
         case chat_completion_sources.CLAUDE:
@@ -2878,8 +2940,45 @@ function syncSourceModelInputs({ selectSelector, datalistSelector, modelList = [
     const selectEl = $select.get(0);
     if (savedId && $select.find(`option[value="${CSS.escape(savedId)}"]`).length > 0) {
         $select.val(savedId);
+        warnAboutUnavailableModel(savedId, false);
     } else if (selectEl) {
         selectEl.selectedIndex = -1;
+        // The endpoint answered with a model list and the configured id is not
+        // in it. Requests will still go out under that id and fail upstream, so
+        // say it out loud instead of leaving the picker blank.
+        warnAboutUnavailableModel(savedId, Array.isArray(modelList) && modelList.length > 0);
+    }
+}
+
+/** Model id the unavailability warning was last shown for, to keep it to once per id. */
+let lastUnavailableModelWarning = '';
+
+/**
+ * Tells the user when the configured model is missing from the endpoint's list.
+ * @param {string} modelId Configured model id.
+ * @param {boolean} unavailable Whether the endpoint returned a list without it.
+ * @returns {void}
+ */
+function warnAboutUnavailableModel(modelId, unavailable) {
+    if (!unavailable || !modelId) {
+        if (!unavailable) {
+            lastUnavailableModelWarning = '';
+        }
+        return;
+    }
+    if (lastUnavailableModelWarning === modelId) {
+        return;
+    }
+    lastUnavailableModelWarning = modelId;
+    console.warn(`[model-sync] "${modelId}" is not in the model list returned by this endpoint.`);
+    try {
+        toastr.warning(
+            t`Requests will still be sent under this id and will fail upstream. Pick a model from the list.`,
+            t`Model "${modelId}" is not offered by this endpoint`,
+            { timeOut: 12000, extendedTimeOut: 6000, preventDuplicates: true },
+        );
+    } catch {
+        // toastr may not be ready during early startup; the console line stands.
     }
 }
 

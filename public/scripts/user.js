@@ -44,6 +44,9 @@ const BACKUP_DEFAULT_SELECTION = Object.freeze({
     globalExtensions: false,
     vectors: false,
 });
+const BACKUP_SINGLE_UPLOAD_MAX_BYTES = 64 * 1024 * 1024;
+const BACKUP_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
+const BACKUP_UPLOAD_MAX_ATTEMPTS = 3;
 const DEFAULT_LOG_VIEW_LIMIT = 300;
 const MAX_LOG_VIEW_LIMIT = 5000;
 const MAX_LOG_VIEW_CHARS = 250000;
@@ -737,6 +740,10 @@ function getSelectedRestoreMode(rootElement) {
 }
 
 async function restoreUserData(handle, file, selection, mode, callback, { onProgress = null } = {}) {
+    if (file.size > BACKUP_SINGLE_UPLOAD_MAX_BYTES) {
+        return restoreUserDataInChunks(handle, file, selection, mode, callback, { onProgress });
+    }
+
     const formData = new FormData();
     formData.append('avatar', file);
     formData.append('handle', handle);
@@ -746,11 +753,122 @@ async function restoreUserData(handle, file, selection, mode, callback, { onProg
     const response = await uploadWithProgress('/api/users/restore-backup', formData, { onProgress });
     const data = response.json();
     if (!response.ok) {
-        throw new Error(data?.error || 'Failed to restore backup');
+        throw createBackupUploadError(response, data, 'Failed to restore backup');
     }
 
     callback?.(data);
     return data;
+}
+
+function createBackupUploadError(response, data, fallbackMessage) {
+    let message = data?.error;
+    if (!message && response?.status === 413) {
+        message = 'The backup is too large for a single upload. Reload Lorestage and try again to use chunked upload.';
+    }
+    if (!message && [401, 403].includes(response?.status)) {
+        message = 'Your session is no longer authorized. Sign in again, then retry the restore.';
+    }
+    if (!message && response?.status) {
+        message = `${fallbackMessage} (HTTP ${response.status})`;
+    }
+
+    const error = new Error(message || fallbackMessage);
+    error.status = Number(response?.status || 0);
+    return error;
+}
+
+function createBackupUploadId() {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+        return globalThis.crypto.randomUUID();
+    }
+
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+async function uploadBackupChunk(handle, file, uploadId, chunkIndex, chunkCount, onProgress) {
+    const start = chunkIndex * BACKUP_UPLOAD_CHUNK_BYTES;
+    const end = Math.min(file.size, start + BACKUP_UPLOAD_CHUNK_BYTES);
+    const chunk = file.slice(start, end);
+    let lastError;
+
+    for (let attempt = 1; attempt <= BACKUP_UPLOAD_MAX_ATTEMPTS; attempt++) {
+        try {
+            const formData = new FormData();
+            formData.append('avatar', chunk, file.name);
+            formData.append('handle', handle);
+            formData.append('uploadId', uploadId);
+            formData.append('fileName', file.name);
+            formData.append('fileSize', String(file.size));
+            formData.append('chunkIndex', String(chunkIndex));
+            formData.append('chunkCount', String(chunkCount));
+
+            const response = await uploadWithProgress('/api/users/restore-backup/chunk', formData, {
+                onProgress: ({ loaded, done }) => {
+                    const chunkLoaded = done ? chunk.size : Math.min(chunk.size, Number(loaded) || 0);
+                    onProgress?.({
+                        loaded: Math.min(file.size, start + chunkLoaded),
+                        total: file.size,
+                        done: done && chunkIndex === chunkCount - 1,
+                    });
+                },
+            });
+            const data = response.json();
+            if (!response.ok) {
+                throw createBackupUploadError(response, data, `Failed to upload backup chunk ${chunkIndex + 1}`);
+            }
+            return;
+        } catch (error) {
+            lastError = error;
+            const retryable = !error?.status || error.status >= 500;
+            if (!retryable || attempt === BACKUP_UPLOAD_MAX_ATTEMPTS) {
+                throw error;
+            }
+            await new Promise(resolve => setTimeout(resolve, attempt * 500));
+        }
+    }
+
+    throw lastError || new Error(`Failed to upload backup chunk ${chunkIndex + 1}`);
+}
+
+async function abortBackupChunkUpload(handle, uploadId) {
+    await fetch('/api/users/restore-backup/chunk/abort', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ handle, uploadId }),
+    }).catch(() => {});
+}
+
+async function restoreUserDataInChunks(handle, file, selection, mode, callback, { onProgress = null } = {}) {
+    const uploadId = createBackupUploadId();
+    const chunkCount = Math.ceil(file.size / BACKUP_UPLOAD_CHUNK_BYTES);
+
+    try {
+        for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
+            await uploadBackupChunk(handle, file, uploadId, chunkIndex, chunkCount, onProgress);
+        }
+
+        onProgress?.({ loaded: file.size, total: file.size, done: true });
+        const response = await fetch('/api/users/restore-backup/chunk/complete', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ handle, uploadId, mode, selection }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw createBackupUploadError(response, data, 'Failed to restore chunked backup');
+        }
+
+        callback?.(data);
+        return data;
+    } catch (error) {
+        await abortBackupChunkUpload(handle, uploadId);
+        throw error;
+    }
 }
 
 async function createLanMigrationLink(handle, selection) {

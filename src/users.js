@@ -288,10 +288,10 @@ export function cleanUploads() {
                 return;
             }
 
-            console.debug(`Cleaning uploads folder (${uploads.length} files)`);
-            uploads.forEach(file => {
-                const pathToFile = path.join(uploadsPath, file);
-                fs.unlinkSync(pathToFile);
+            console.debug(`Cleaning uploads folder (${uploads.length} entries)`);
+            uploads.forEach(entry => {
+                const uploadEntryPath = path.join(uploadsPath, entry);
+                fs.rmSync(uploadEntryPath, { recursive: true, force: true });
             });
         }
     } catch (err) {
@@ -1461,6 +1461,10 @@ export function getUserBackupTargets(directories, selection, options = {}) {
     }
 
     if (selection.characters) {
+        // The image metadata index also stores user-created background folders,
+        // folder thumbnails, and image-to-folder assignments. It is not merely
+        // a regenerable thumbnail cache, so keep it with backgrounds.
+        selectedFiles.add(path.join(directories.root, 'image-metadata.json'));
         selectedDirectories.add(directories.characters);
         selectedDirectories.add(directories.avatars);
         selectedDirectories.add(directories.backgrounds);

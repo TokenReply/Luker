@@ -83,7 +83,9 @@ echo "==> Validating Luker"
   node --check public/scripts/request-inspector.js
   node --check public/scripts/ws-fetch-proxy.js
   node --check src/util.js
+  node --check src/user-backup-chunks.js
   node --check src/users.js
+  node --check src/endpoints/users-private.js
   node --check src/endpoints/users-public.js
   node --check src/server-main.js
   node --check src/endpoints/files.js
@@ -92,8 +94,10 @@ echo "==> Validating Luker"
   if [[ "${SKIP_LINT:-0}" != "1" ]]; then
     npx eslint \
       src/util.js \
+      src/user-backup-chunks.js \
       public/scripts/user.js \
       src/users.js \
+      src/endpoints/users-private.js \
       src/endpoints/users-public.js \
       src/server-main.js \
       src/endpoints/files.js \

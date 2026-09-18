@@ -16,9 +16,17 @@ import { getUserAvatar, toKey, getPasswordHash, getPasswordSalt, createBackupArc
 import { SETTINGS_FILE, PUBLIC_DIRECTORIES, UPLOADS_DIRECTORY } from '../constants.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
 import { invalidateRecentChatIndex } from './chats.js';
+import { recreateStats } from './stats.js';
 import { color, Cache, getConfigValue, ensureDirectory, isValidUrl, normalizeZipEntryPath, trimTrailingSlash } from '../util.js';
 import { createLanMigrationOffer, LAN_MIGRATION_PATH_PREFIX } from '../lan-migration.js';
 import { listForUser, mergeReadIds } from '../announcements.js';
+import {
+    UserBackupChunkError,
+    assembleBackupUpload,
+    cleanupStaleBackupUploadSessions,
+    removeBackupUploadSession,
+    storeBackupUploadChunk,
+} from '../user-backup-chunks.js';
 
 const RESET_CACHE = new Cache(5 * 60 * 1000);
 const FULL_IMPORT_SELECTION = Object.freeze({
@@ -289,6 +297,17 @@ function addRestoreReportSample(report, entry, reason) {
     report.sampleSkippedEntries.push({ entry, reason });
 }
 
+function getNonTargetedRestoreReason(normalizedEntryPath) {
+    const fileName = path.posix.basename(normalizedEntryPath).toLowerCase();
+    if (fileName === 'content.log') {
+        return 'generated_content_index_not_restored';
+    }
+    if (fileName === 'stats.json') {
+        return 'derived_statistics_not_restored';
+    }
+    return 'path_not_in_selected_categories';
+}
+
 function buildRestoreCategoryTargets(directories, selection, options = {}) {
     const categories = [];
     for (const category of BACKUP_CATEGORY_ORDER) {
@@ -395,7 +414,7 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
                     const targetPath = resolveAllowedRestorePath(normalized, targetRoot, targetFiles, targetDirectories, directoryAliases);
                     if (!targetPath) {
                         report.skippedEntries += 1;
-                        addRestoreReportSample(report, normalized, 'path_not_in_selected_categories');
+                        addRestoreReportSample(report, normalized, getNonTargetedRestoreReason(normalized));
                         zipfile.readEntry();
                         return;
                     }
@@ -458,7 +477,7 @@ async function rollbackRestoreSnapshots(snapshots) {
     return results.filter((snap) => snap !== null);
 }
 
-async function restoreUserBackupArchive(uploadPath, directories, selection, mode, options = {}) {
+export async function restoreUserBackupArchive(uploadPath, directories, selection, mode, options = {}) {
     const restoreStart = Date.now();
     let uploadSize = 0;
     try {
@@ -654,6 +673,23 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
     const totalMs = Date.now() - restoreStart;
     console.info(`[user-backup] Restore done: mode=${mode} entries=${result.restoredCount}/${analysis.report.totalEntries} failed=${result.failedCount} analyze=${analyzeMs}ms snapshot=${snapshotMs}ms extract=${extractMs}ms discard=${discardMs}ms total=${totalMs}ms`);
     return result;
+}
+
+async function refreshDerivedDataAfterRestore(request, handle, directories, selection) {
+    await invalidateRecentChatIndex(request);
+
+    if (!selection.characters && !selection.chats) {
+        return;
+    }
+
+    try {
+        await recreateStats(handle, directories.chats, directories.characters);
+    } catch (error) {
+        // The restore itself succeeded. Statistics are derived from chats and
+        // characters and can be rebuilt later, so do not turn this into a
+        // destructive-looking restore failure.
+        console.warn(`[user-backup] Failed to rebuild derived statistics for ${handle}:`, error);
+    }
 }
 
 export const router = express.Router();
@@ -926,7 +962,7 @@ router.post('/restore-backup', async (request, response) => {
 
         const directories = handle === request.user.profile.handle ? request.user.directories : getUserDirectories(handle);
         const restoreResult = await restoreUserBackupArchive(uploadPath, directories, selection, mode, { includeGlobalExtensions: isAdminUser });
-        await invalidateRecentChatIndex(request);
+        await refreshDerivedDataAfterRestore(request, handle, directories, selection);
 
         return response.json({
             mode,
@@ -941,6 +977,121 @@ router.post('/restore-backup', async (request, response) => {
         if (uploadPath) {
             await fsPromises.rm(uploadPath, { force: true });
         }
+    }
+});
+
+router.post('/restore-backup/chunk', async (request, response) => {
+    let uploadPath = request.file?.path || '';
+
+    try {
+        const handle = String(request.body?.handle || '').trim();
+        if (!handle) {
+            return response.status(400).json({ error: 'Missing required fields' });
+        }
+
+        if (handle !== request.user.profile.handle && !request.user.profile.admin) {
+            return response.status(403).json({ error: 'Unauthorized' });
+        }
+
+        if (!request.file) {
+            return response.status(400).json({ error: 'No backup chunk uploaded' });
+        }
+
+        await cleanupStaleBackupUploadSessions(globalThis.DATA_ROOT);
+        const result = await storeBackupUploadChunk({
+            dataRoot: globalThis.DATA_ROOT,
+            handle,
+            uploadPath,
+            originalName: request.file.originalname,
+            fields: request.body,
+        });
+        uploadPath = '';
+        return response.json(result);
+    } catch (error) {
+        console.error('Backup chunk upload failed', error);
+        const statusCode = error instanceof UserBackupChunkError ? error.statusCode : 500;
+        const message = error instanceof UserBackupChunkError ? error.message : 'Failed to store backup upload chunk.';
+        return response.status(statusCode).json({ error: message });
+    } finally {
+        if (uploadPath) {
+            await fsPromises.rm(uploadPath, { force: true });
+        }
+    }
+});
+
+router.post('/restore-backup/chunk/complete', async (request, response) => {
+    let cleanupUpload = false;
+    let handle = '';
+    let uploadId = '';
+
+    try {
+        handle = String(request.body?.handle || '').trim();
+        uploadId = String(request.body?.uploadId || '').trim();
+        if (!handle || !uploadId) {
+            return response.status(400).json({ error: 'Missing required fields' });
+        }
+
+        if (handle !== request.user.profile.handle && !request.user.profile.admin) {
+            return response.status(403).json({ error: 'Unauthorized' });
+        }
+
+        const isAdminUser = Boolean(request.user?.profile?.admin);
+        const selection = sanitizeBackupSelectionForUser(parseBackupSelectionPayload(request.body.selection), isAdminUser);
+        if (!Object.values(selection).some(Boolean)) {
+            return response.status(400).json({ error: 'At least one restore category must be selected.' });
+        }
+
+        const mode = String(request.body.mode || 'merge').toLowerCase() === 'overwrite' ? 'overwrite' : 'merge';
+        const assembled = await assembleBackupUpload({ dataRoot: globalThis.DATA_ROOT, handle, uploadId });
+        cleanupUpload = true;
+
+        const directories = handle === request.user.profile.handle ? request.user.directories : getUserDirectories(handle);
+        const restoreResult = await restoreUserBackupArchive(assembled.archivePath, directories, selection, mode, { includeGlobalExtensions: isAdminUser });
+        await refreshDerivedDataAfterRestore(request, handle, directories, selection);
+
+        return response.json({
+            mode,
+            upload: {
+                chunked: true,
+                fileName: assembled.manifest.fileName,
+                fileSize: assembled.manifest.fileSize,
+                chunkCount: assembled.manifest.chunkCount,
+            },
+            ...restoreResult,
+        });
+    } catch (error) {
+        console.error('Chunked backup restore failed', error);
+        const message = error?.message || 'Chunked backup restore failed';
+        const statusCode = error instanceof UserBackupChunkError
+            ? error.statusCode
+            : message.includes('Archive does not match selected restore categories') ? 400 : 500;
+        return response.status(statusCode).json({ error: message });
+    } finally {
+        if (cleanupUpload && handle && uploadId) {
+            await removeBackupUploadSession({ dataRoot: globalThis.DATA_ROOT, handle, uploadId })
+                .catch(error => console.warn('Failed to clean up completed backup upload', error));
+        }
+    }
+});
+
+router.post('/restore-backup/chunk/abort', async (request, response) => {
+    try {
+        const handle = String(request.body?.handle || '').trim();
+        const uploadId = String(request.body?.uploadId || '').trim();
+        if (!handle || !uploadId) {
+            return response.status(400).json({ error: 'Missing required fields' });
+        }
+
+        if (handle !== request.user.profile.handle && !request.user.profile.admin) {
+            return response.status(403).json({ error: 'Unauthorized' });
+        }
+
+        await removeBackupUploadSession({ dataRoot: globalThis.DATA_ROOT, handle, uploadId });
+        return response.sendStatus(204);
+    } catch (error) {
+        const statusCode = error instanceof UserBackupChunkError ? error.statusCode : 500;
+        const message = error instanceof UserBackupChunkError ? error.message : 'Failed to cancel backup upload.';
+        return response.status(statusCode).json({ error: message });
     }
 });
 
@@ -978,7 +1129,7 @@ router.post('/lan-migration/import', async (request, response) => {
 
         const directories = handle === request.user.profile.handle ? request.user.directories : getUserDirectories(handle);
         const restoreResult = await restoreUserBackupArchive(downloadPath, directories, selection, mode, { includeGlobalExtensions: isAdminUser });
-        await invalidateRecentChatIndex(request);
+        await refreshDerivedDataAfterRestore(request, handle, directories, selection);
 
         return response.json({
             mode,
@@ -1021,7 +1172,7 @@ router.post('/import/data-zip', async (request, response) => {
         uploadPath = request.file.path;
         const mode = String(request.body.mode || 'merge').toLowerCase() === 'overwrite' ? 'overwrite' : 'merge';
         const restoreResult = await restoreUserBackupArchive(uploadPath, request.user.directories, FULL_IMPORT_SELECTION, mode, { includeGlobalExtensions: false });
-        await invalidateRecentChatIndex(request);
+        await refreshDerivedDataAfterRestore(request, request.user.profile.handle, request.user.directories, FULL_IMPORT_SELECTION);
 
         return response.json({
             mode,
